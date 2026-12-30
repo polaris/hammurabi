@@ -6,6 +6,7 @@
 #include <sim/client.h>
 #include <sim/client_packet.h>
 #include <sim/history.h>
+#include <sim/sim_string_makers.h> // IWYU pragma: keep
 #include <sim/types.h>
 
 #include <format>
