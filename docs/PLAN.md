@@ -1987,12 +1987,19 @@ the data.
 **Build:** `tests/sim/linearizability.{h,cpp}`, on top of `recorded_op` from step 5.3 (`tests/sim/history.h`):
 
 ```cpp
-[[nodiscard]] bool is_linearizable(std::span<const recorded_op> history);
+// The first key (in key order) whose operations admit no valid order; nullopt if the history is linearizable.
+[[nodiscard]] std::optional<std::string> non_linearizable_key(std::span<const recorded_op> history);
+[[nodiscard]] inline bool is_linearizable(std::span<const recorded_op> history) {
+    return !non_linearizable_key(history).has_value();
+}
 ```
+
+Returning the key, not only `false`, lets a failing chaos test print just the operations on that key.
 
 **How it works (Wing & Gong search, with memoization):**
 1. Split the history by key. Keys do not affect each other, so each key is checked alone; this keeps the
-   search small.
+   search small. This is allowed because linearizability is **local** (Herlihy & Wing, 1990): a history is
+   linearizable if and only if the operations on every single object are.
 2. For one key, the model is `std::optional<std::string>` (absent, or a value). Search for an order of the
    operations that:
    - (a) respects real time: if A returned before B was called, A comes first;
@@ -2003,7 +2010,17 @@ the data.
 4. Remember `(set of done operations, model state)` pairs that already failed, so the same dead end is
    never searched twice.
 5. Operations with unknown outcome may also be left out entirely. A timed-out write may simply never have
-   happened.
+   happened. In the search this needs no extra branch: an unknown operation has `ret = never`, so it never forces
+   another operation to wait for it, and the search succeeds as soon as every operation with a **known** result
+   is placed. The unknown ones left over happen later, or never.
+
+Details:
+- **Same tick, no order.** Time is counted in whole ticks, so two events in the same tick cannot be ordered:
+  A precedes B only if `A.ret < B.call`. Treating equal ticks as concurrent can never cause a false alarm.
+- **An independent model.** The function that applies one operation to the model is written apart from
+  `kv::state_machine`. A bug in the state machine is then not repeated in the checker that should catch it.
+- **Malformed histories throw** `std::invalid_argument`: a registration (not an operation on the data),
+  `call > ret`, and an unknown result whose `ret` is not `never`.
 
 **Example.** Ticks are in brackets `[call, return]`:
 
@@ -2021,10 +2038,13 @@ experience, which is the promise we actually make. It is the same idea as Jepsen
 in small.
 
 **Check:** `[linearizability]` unit tests of the checker itself, with hand-written histories:
-- Both examples above.
+- Both examples above, and equal ticks counting as concurrent.
 - A `cas` race.
 - Unknown outcomes that must, or must not, be assumed to have happened.
-- A history with a lost update must be rejected.
+- A history with a lost update must be rejected; so must the double execution of section 5.8, once a third
+  client has seen the first run.
+- The first bad key is reported; malformed histories throw.
+- A long history (400 operations, up to five overlapping) is checked in milliseconds.
 
 #### Step 5.5: Chaos tests with linearizability
 

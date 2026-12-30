@@ -14,6 +14,7 @@
 #include <sim/invariant_checker.h>
 #include <sim/network.h>
 #include <sim/random.h>
+#include <sim/sim_string_makers.h> // IWYU pragma: keep
 #include <sim/types.h>
 
 #include <algorithm>
@@ -125,11 +126,6 @@ hammurabi::raft::node_id require_leader(const hammurabi::sim::cluster& c) {
 }
 
 } // namespace
-
-template<>
-struct Catch::StringMaker<hammurabi::sim::recorded_op> {
-    static std::string convert(const hammurabi::sim::recorded_op& op) { return std::format("{}", op); }
-};
 
 template<>
 struct Catch::StringMaker<test_packet> {
