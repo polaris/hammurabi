@@ -27,11 +27,15 @@ public:
     std::expected<reply, rejection> apply(std::uint64_t index, const command& cmd);
     [[nodiscard]] result read(const get& op) const; // used by ReadIndex in phase 8
 
+    // Data and sessions: two copies that applied the same log are equal (the simulation checks this).
+    bool operator==(const state_machine&) const = default;
+
 private:
     struct session {
         std::uint64_t last_sequence = 0;
         result last_result{};
         std::uint64_t last_used = 0; // log index of the last request
+        bool operator==(const session&) const = default;
     };
 
     result execute(const get& op) const;

@@ -3,18 +3,20 @@
 #include <catch2/catch_tostring.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
+#include <hammurabi/kv/command.h>
+#include <hammurabi/kv/protocol.h>
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
+#include <sim/client.h>
 #include <sim/cluster.h>
+#include <sim/history.h>
 #include <sim/invariant_checker.h>
 #include <sim/network.h>
 #include <sim/random.h>
 #include <sim/types.h>
 
 #include <algorithm>
-#include <array>
-#include <bit>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -88,6 +90,32 @@ void calm(hammurabi::sim::network<hammurabi::raft::envelope>& net) {
     net.set_delay(1, 1);
 }
 
+// Adds clients and runs until all of them are done and every node has caught up. Then all state machines must be
+// equal, and every client must have recorded all its operations.
+std::vector<hammurabi::sim::recorded_op> run_clients(hammurabi::sim::cluster& c, std::size_t count,
+                                                     const hammurabi::sim::client_config& cfg = {}) {
+    for (std::size_t i = 0; i < count; ++i) {
+        c.add_client(cfg);
+    }
+    const bool done = c.run_until([&c]() -> bool { return c.clients_done(); }, 5000);
+    UNSCOPED_INFO(c.describe() << c.history());
+    REQUIRE(done);
+    REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 200));
+    CHECK(c.machines_agree());
+    auto ops = c.operations();
+    CHECK(ops.size() == count * cfg.operations);
+    return ops;
+}
+
+// Every operation got an answer, after it was called.
+void check_all_completed(const std::vector<hammurabi::sim::recorded_op>& ops) {
+    for (const auto& op : ops) {
+        CAPTURE(op);
+        CHECK(op.result.has_value());
+        CHECK(op.call <= op.ret);
+    }
+}
+
 hammurabi::raft::node_id require_leader(const hammurabi::sim::cluster& c) {
     if (const auto l = c.leader()) {
         return *l;
@@ -97,6 +125,11 @@ hammurabi::raft::node_id require_leader(const hammurabi::sim::cluster& c) {
 }
 
 } // namespace
+
+template<>
+struct Catch::StringMaker<hammurabi::sim::recorded_op> {
+    static std::string convert(const hammurabi::sim::recorded_op& op) { return std::format("{}", op); }
+};
 
 template<>
 struct Catch::StringMaker<test_packet> {
@@ -504,15 +537,15 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim]")
     constexpr std::size_t size = 5;
     constexpr tick_t chaos_ticks = 5000;
 
-    // Fewer seeds than the election chaos test: checking Log Matching on every step makes each seed about 0.6 s.
+    // Fewer seeds than the election chaos test: checking Log Matching on every step makes each seed about 0.85 s.
     const auto seed = GENERATE(from_range(chaos_seeds(20)));
     CAPTURE(seed);
 
     cluster c{size, seed};
     std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
     // Every command is distinct, so two entries of the same term at the same index differ if Raft mixes them up.
-    std::uint64_t next_command = 0;
-    std::uint64_t accepted = 0;
+    std::uint64_t next_key = 0;
+    std::uint64_t submitted = 0;
 
     // The cluster checks the invariants after every step and throws on a violation, with the history attached.
     while (c.now() < chaos_ticks) {
@@ -523,10 +556,9 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim]")
             // overwritten later.
             for (hammurabi::raft::node_id id = 1; id <= size; ++id) {
                 if (c.node(id).current_role() == role::leader && random_between(chaos, 0, 9) == 0) {
-                    const auto command = std::bit_cast<std::array<std::byte, sizeof(next_command)>>(next_command++);
-                    if (c.node(id).propose({command.begin(), command.end()})) {
-                        ++accepted;
-                    }
+                    // A sessionless get on a key never used before: a valid command, unlike any other.
+                    c.submit(id, hammurabi::kv::request{.op = hammurabi::kv::get{.key = std::to_string(next_key++)}});
+                    ++submitted;
                 }
             }
             c.step();
@@ -537,5 +569,44 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim]")
     const bool stable = c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 500);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(stable);
-    CHECK(accepted > 0); // otherwise the test only replicated no-ops
+    CHECK(submitted > 0); // otherwise the test only replicated no-ops
+}
+
+TEST_CASE("cluster: three clients without faults complete every operation", "[sim]") {
+    using namespace hammurabi::sim;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(10)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    check_all_completed(run_clients(c, 3));
+}
+
+TEST_CASE("cluster: clients retry through a lossy, duplicating client network", "[sim]") {
+    using namespace hammurabi::sim;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(10)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    // Only the client network: Raft itself runs undisturbed, so every request eventually gets through.
+    c.client_net().set_loss(100);
+    c.client_net().set_duplication(200);
+    c.client_net().set_delay(1, 3);
+    check_all_completed(run_clients(c, 3));
+}
+
+TEST_CASE("cluster: the same seed gives the same recorded history", "[sim]") {
+    using namespace hammurabi::sim;
+
+    const auto run = [] {
+        cluster c{3, 7};
+        c.client_net().set_loss(100);
+        c.client_net().set_duplication(200);
+        c.client_net().set_delay(1, 3);
+        return run_clients(c, 2);
+    };
+    const auto first = run();
+    CHECK_FALSE(first.empty());
+    CHECK(first == run());
 }

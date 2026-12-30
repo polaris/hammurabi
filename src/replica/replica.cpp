@@ -138,6 +138,9 @@ replica_output replica::take_output() {
         pending_.erase(waiting);
     }
 
+    out_.committed.insert(out_.committed.end(), std::make_move_iterator(raft_out.committed.begin()),
+                          std::make_move_iterator(raft_out.committed.end()));
+
     // No longer leader: whether a pending entry commits is now up to another leader, and its index
     // may never be reached. Send the client there now (a retry is safe with sessions, step 5.2).
     if (node_.current_role() != raft::role::leader) {

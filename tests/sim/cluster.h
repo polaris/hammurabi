@@ -1,10 +1,15 @@
 #ifndef HAMMURABI_SIM_CLUSTER_H
 #define HAMMURABI_SIM_CLUSTER_H
 
+#include "sim/client.h"
+#include "sim/client_packet.h"
+#include "sim/history.h"
 #include "sim/invariant_checker.h"
 #include "sim/network.h"
 
+#include <hammurabi/kv/protocol.h>
 #include <hammurabi/raft/node.h>
+#include <hammurabi/replica/replica.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -15,13 +20,17 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <vector>
 
 namespace hammurabi::sim {
 
+// A whole cluster of replicas, and the clients that use it, in one process. The cluster also plays the host of
+// phase 7: it hands client requests to the replicas and routes their answers back.
 class cluster {
 public:
     cluster(std::size_t size, std::uint64_t seed);
-    // Neither copyable nor movable: nodes hold raw pointers into storages_, and tests never need to move a cluster.
+    // Neither copyable nor movable: replicas hold raw pointers into storages_, and tests never need to move a
+    // cluster.
     cluster(const cluster&) = delete;
     cluster& operator=(const cluster&) = delete;
     cluster(cluster&&) = delete;
@@ -34,8 +43,22 @@ public:
     [[nodiscard]] std::optional<raft::node_id> leader() const;
     // Exactly one leader, everyone else a follower, all in the same term: rules out a stale leader.
     [[nodiscard]] bool has_stable_leader() const;
-    raft::node& node(raft::node_id id);
+    // A stable leader, and every node has committed (and so applied) its whole log, which ends where the leader's
+    // ends. Then all state machines must be equal.
+    [[nodiscard]] bool caught_up() const;
+    [[nodiscard]] bool machines_agree() const;
+    [[nodiscard]] const raft::node& node(raft::node_id id) const;
+    // Hands a request to a node's replica directly, as if a client had sent it. Nobody waits for the answer.
+    void submit(raft::node_id id, const kv::request& req);
+
+    // Adds a client and returns its id (1, 2, …). It starts at the next step.
+    std::uint32_t add_client(const client_config& cfg);
+    [[nodiscard]] bool clients_done() const;
+    // The recorded operations of all clients, ordered by call tick.
+    [[nodiscard]] std::vector<recorded_op> operations() const;
+
     network<raft::envelope>& net();
+    network<client_packet>& client_net();
     [[nodiscard]] tick_t now() const;
     [[nodiscard]] std::string history() const;
     [[nodiscard]] std::string describe() const; // role and term of every node, e.g. "1: follower t=7"
@@ -43,15 +66,28 @@ public:
 private:
     static constexpr std::size_t history_limit = 200;
 
+    // Who waits for the answer to a request a replica has not answered yet.
+    struct route {
+        endpoint client;
+        std::uint64_t op_number = 0;
+    };
+
     tick_t now_ = 0;
     std::mt19937_64 seeder_;
     network<raft::envelope> net_;
-    // Declared before nodes_ so it is destroyed after them: each node holds a raw pointer to its storage.
+    network<client_packet> client_net_;
+    std::map<raft::node_id, std::string> addresses_; // client address of each node: "n1", "n2", …
+    // Declared before replicas_ so it is destroyed after them: each replica holds a raw pointer to its storage.
     std::map<raft::node_id, std::unique_ptr<raft::memory_storage>> storages_;
-    std::map<raft::node_id, std::unique_ptr<raft::node>> nodes_;
+    std::map<raft::node_id, std::unique_ptr<replica>> replicas_;
+    std::vector<client> clients_; // client id = index + 1
+    std::map<request_id, route> routes_;
+    request_id next_request_id_ = 1;
     std::deque<std::string> history_;
     invariant_checker invariant_checker_;
 
+    void deliver(const client_packet& packet);
+    void distribute(raft::node_id id, replica_output output);
     void record(std::string line);
 };
 
