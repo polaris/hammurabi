@@ -17,6 +17,11 @@ function(hammurabi_target_sanitizers target)
     endif()
     target_compile_options(${target} PRIVATE -fsanitize=${HAMMURABI_SANITIZERS} -fno-omit-frame-pointer)
     target_link_options(${target} PRIVATE -fsanitize=${HAMMURABI_SANITIZERS})
+    if(HAMMURABI_FUZZ)
+        # Coverage instrumentation everywhere, the decoders' libraries included, so that libFuzzer can see which
+        # branches an input reached and steer towards new ones. Only decode_fuzzer links libFuzzer itself.
+        target_compile_options(${target} PRIVATE -fsanitize=fuzzer-no-link)
+    endif()
 endfunction()
 
 function(hammurabi_target_clang_tidy target)
