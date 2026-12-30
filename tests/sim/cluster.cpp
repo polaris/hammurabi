@@ -7,14 +7,18 @@
 #include "sim/types.h"
 
 #include <hammurabi/kv/protocol.h>
+#include <hammurabi/kv/state_machine.h>
 #include <hammurabi/raft/format.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
 #include <hammurabi/replica/replica.h>
 
 #include <algorithm>
+#include <cassert>
 #include <format>
 #include <iterator>
+#include <map>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <string_view>
@@ -39,34 +43,40 @@ std::string_view role_name(raft::role r) {
 
 } // namespace
 
-cluster::cluster(std::size_t size, std::uint64_t seed) : seeder_{seed}, net_{seeder_()}, client_net_{seeder_()} {
-    const auto members =
-        std::views::iota(raft::node_id{1}, static_cast<raft::node_id>(size) + 1) | std::ranges::to<std::vector>();
-
-    for (const auto id : members) {
+cluster::cluster(std::size_t size, std::uint64_t seed)
+: seeder_{seed}
+, net_{seeder_()}
+, client_net_{seeder_()}
+, members_{std::views::iota(raft::node_id{1}, static_cast<raft::node_id>(size) + 1) | std::ranges::to<std::vector>()} {
+    for (const auto id : members_) {
         addresses_.emplace(id, std::format("{}", endpoint::node(id)));
     }
-    for (const auto id : members) {
-        storages_.insert(std::make_pair(id, std::make_unique<raft::memory_storage>()));
-        replicas_.insert(std::make_pair(id, std::make_unique<replica>(
-                                                raft::config{
-                                                    .self = id,
-                                                    .members = members,
-                                                    .random_seed = seeder_(),
-                                                },
-                                                storages_[id].get(), addresses_)));
+    for (const auto id : members_) {
+        storages_.emplace(id, std::make_unique<raft::memory_storage>());
+        replicas_.emplace(id, make_replica(id));
     }
+}
+
+// A fresh seed on every start: a real server seeds from std::random_device, so a restarted node does not repeat
+// its election timeouts.
+std::unique_ptr<replica> cluster::make_replica(raft::node_id id) {
+    return std::make_unique<replica>(raft::config{.self = id, .members = members_, .random_seed = seeder_()},
+                                     storages_.at(id).get(), addresses_);
 }
 
 void cluster::step() {
     try {
         now_ += 1;
         for (const auto& packet : net_.deliver(now_)) {
+            const auto target = replicas_.find(packet.to);
+            if (target == replicas_.end()) {
+                record(std::format("t={} lost    {} (node down)", now_, packet));
+                continue;
+            }
             record(std::format("t={} deliver {}", now_, packet));
-            replicas_.at(packet.to)->receive(packet);
+            target->second->receive(packet);
         }
         for (const auto& packet : client_net_.deliver(now_)) {
-            record(std::format("t={} deliver {}", now_, packet));
             deliver(packet);
         }
         for (const auto& [id, r] : replicas_) {
@@ -99,12 +109,19 @@ void cluster::step() {
 // A packet from the client network: a request goes to a replica, under a fresh request id; a response to its client.
 void cluster::deliver(const client_packet& packet) {
     if (packet.to.role == endpoint::kind::client) {
+        record(std::format("t={} deliver {}", now_, packet));
         clients_.at(packet.to.id - 1).receive(packet, now_);
         return;
     }
+    const auto target = replicas_.find(packet.to.id);
+    if (target == replicas_.end()) {
+        record(std::format("t={} lost    {} (node down)", now_, packet));
+        return;
+    }
+    record(std::format("t={} deliver {}", now_, packet));
     const auto id = next_request_id_++;
-    routes_.emplace(id, route{.client = packet.from, .op_number = packet.op_number});
-    replicas_.at(packet.to.id)->submit(id, std::get<kv::request>(packet.body));
+    routes_.emplace(id, route{.client = packet.from, .op_number = packet.op_number, .node = packet.to.id});
+    target->second->submit(id, std::get<kv::request>(packet.body));
 }
 
 // One replica's output: Raft messages into the Raft network, committed entries to the invariant checker, answers
@@ -190,12 +207,37 @@ bool cluster::caught_up() const {
 }
 
 bool cluster::machines_agree() const {
+    if (replicas_.empty()) {
+        return true;
+    }
     const auto& first = replicas_.begin()->second->machine();
     return std::ranges::all_of(replicas_, [&first](const auto& entry) { return entry.second->machine() == first; });
 }
 
 const raft::node& cluster::node(raft::node_id id) const {
     return replicas_.at(id)->node();
+}
+
+const kv::state_machine& cluster::machine(raft::node_id id) const {
+    return replicas_.at(id)->machine();
+}
+
+void cluster::crash(raft::node_id id) {
+    assert(is_up(id));
+    replicas_.erase(id);
+    // The host process died with the replica, and so did its client connections.
+    std::erase_if(routes_, [id](const auto& entry) { return entry.second.node == id; });
+    record(std::format("t={} crash   node {}", now_, id));
+}
+
+void cluster::restart(raft::node_id id) {
+    assert(!is_up(id));
+    replicas_.emplace(id, make_replica(id));
+    record(std::format("t={} restart node {}", now_, id));
+}
+
+bool cluster::is_up(raft::node_id id) const {
+    return replicas_.contains(id);
 }
 
 void cluster::submit(raft::node_id id, const kv::request& req) {
@@ -249,8 +291,14 @@ std::string cluster::history() const {
 
 std::string cluster::describe() const {
     std::string result;
-    for (const auto& [id, r] : replicas_) {
-        result += std::format("{}: {} t={}\n", id, role_name(r->node().current_role()), r->node().current_term());
+    for (const auto id : members_) {
+        const auto r = replicas_.find(id);
+        if (r == replicas_.end()) {
+            result += std::format("{}: down\n", id);
+            continue;
+        }
+        const auto& n = r->second->node();
+        result += std::format("{}: {} t={}\n", id, role_name(n.current_role()), n.current_term());
     }
     return result;
 }

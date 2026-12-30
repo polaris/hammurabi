@@ -2088,10 +2088,16 @@ suite takes.
 **Goal:** Nodes can crash and restart in the simulation, and all invariants and linearizability still hold.
 
 **Build:**
-- `cluster::crash(id)` destroys the replica (all volatile state is gone) and drops its in-flight packets.
-- `cluster::restart(id)` creates a new replica from the **same** `memory_storage` (section 5.7).
-- The chaos tests now also crash and restart random nodes, at most a minority at the same time, so a
-  majority stays up.
+- `cluster::crash(id)` destroys the replica (all volatile state is gone). While the node is down, packets to it
+  are lost on arrival, on both networks. Packets it sent before the crash may still arrive: they had already
+  left the machine. The routes of requests it had not answered are forgotten, as if the host process had died
+  with its client connections; the clients time out and retry elsewhere.
+- `cluster::restart(id)` creates a new replica from the **same** `memory_storage` (section 5.7). It gets a fresh
+  random seed, as a real server does from `std::random_device`, so it does not repeat its election timeouts.
+- `cluster::is_up(id)`, and `cluster::machine(id)` for tests. The cluster keeps only running replicas, so
+  `leader()`, `caught_up()` and the invariant checks look at the nodes that are up.
+- The chaos tests (steps 3.2, 4.5 and 5.5) now also crash and restart random nodes, at most a minority at the
+  same time, so a majority stays up. Before the final checks, every crashed node is restarted.
 
 **Why this way:** The core already persists through `storage` since step 2.1. Here we prove that the node
 recovers correctly from what it persisted:
