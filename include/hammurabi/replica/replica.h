@@ -25,6 +25,9 @@ inline constexpr std::size_t max_payload_bytes = 1024;
 struct replica_output {
     std::vector<raft::envelope> messages;
     std::vector<std::pair<request_id, kv::response>> responses;
+    // The entries applied in this round, passed on from the node. The simulation checks them (State Machine
+    // Safety); the host ignores them.
+    std::vector<std::pair<raft::log_index, raft::log_entry>> committed;
 };
 
 class replica {
