@@ -1,0 +1,634 @@
+# Geführte Tour durch den Code von hammurabi
+
+Diese Tour führt in 17 Stationen durch den ganzen Code, von den Bytes auf der Leitung bis zu den Programmen und
+Tests. Sie ist der praktische Begleiter zum Systemhandbuch in [`docs/handbuch/`](handbuch/): Das Handbuch erklärt
+Raft, das Design und die Entscheidungen; die Tour zeigt, wo das alles im Code steht und in welcher Reihenfolge man
+es am besten liest.
+
+**So benutzt du die Tour**
+
+- Geh die Stationen der Reihe nach durch. Jede baut auf den vorigen auf; die Reihenfolge folgt den Schichten von
+  unten nach oben.
+- Jede Station nennt ihr *Ziel*, die Stellen zum *Lesen* (anklickbar, mit Zeilen), worauf du *achten* sollst,
+  und manchmal etwas zum *Ausprobieren*.
+- Am Ende jeder Station stehen Fragen. Beantworte sie erst selbst, bevor du die Antwort aufklappst.
+- Der Verweis „Handbuch, Kapitel N“ sagt, wo die Theorie dazu steht. Das Handbuch baust du mit
+  `typst compile --root . docs/handbuch/handbuch.typ`.
+- Ist Raft neu für dich, lies vorher die Kapitel 1 bis 6 des Handbuchs. Die Tour setzt den Algorithmus voraus und
+  zeigt, wie er im Code aussieht.
+- Rechne mit sechs bis acht Stunden für alles. Die Stationen 5 bis 7 (der Raft-Kern) sind die wichtigsten.
+
+Die Zeilenangaben gelten für den Stand dieses Dokuments; ein Skript prüft sie (siehe Ende).
+
+---
+
+## Station 0: Bauen, starten, ausprobieren
+
+**Ziel:** Das System einmal laufen sehen, bevor du den Code liest.
+
+```sh
+python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+conan profile detect --exist-ok
+conan install . --build=missing -s build_type=Debug -s compiler.cppstd=23 -c tools.cmake.cmaketoolchain:generator=Ninja
+cmake --preset conan-debug
+cmake --build --preset conan-debug
+ctest --preset conan-debug                 # alle 237 Tests
+ctest --preset conan-debug -L chaos        # nur die drei Chaos-Tests
+```
+
+```sh
+scripts/cluster.sh start 3
+cli=./build/Debug/apps/cli/hammurabi-cli
+$cli put city Babylon
+$cli cas city --expect Babylon Ur
+scripts/cluster.sh status
+scripts/cluster.sh kill 1          # ein Absturz; war 1 der Leader, wird neu gewählt
+$cli get city
+scripts/cluster.sh restart 1
+scripts/cluster.sh wipe            # alles anhalten und run/ löschen
+```
+
+**Ausprobieren:** Jeder Knoten schreibt nach `run/<id>.log`. Mit `tail -f run/2.log` siehst du nach `kill`, wie
+ein Knoten Candidate und dann Leader eines neuen Terms wird. Mehr zeigt `--verbose`, wenn du es in `start_node` in
+`scripts/cluster.sh` an den Aufruf des Servers anhängst.
+
+---
+
+## Station 1: Die Landkarte
+
+**Ziel:** Wissen, welche Bibliothek was tut und wer wen kennt. *Handbuch, Kapitel 7.*
+
+**Lesen**
+
+- [CMakeLists.txt](../CMakeLists.txt): Optionen, Abhängigkeiten, Unterverzeichnisse.
+- Die Bibliotheken und ihre Abhängigkeiten, je eine Zeile `target_link_libraries`:
+  [wire](../src/wire/CMakeLists.txt), [raft](../src/raft/CMakeLists.txt#L4), [kv](../src/kv/CMakeLists.txt#L5),
+  [replica](../src/replica/CMakeLists.txt#L4), [storage](../src/storage/CMakeLists.txt#L5),
+  [net](../src/net/CMakeLists.txt#L10).
+- [cmake/HammurabiTargetOptions.cmake](../cmake/HammurabiTargetOptions.cmake): Warnungen und Sanitizer pro Ziel,
+  immer `PRIVATE`.
+
+**Achte auf:** `wire` ist die Basis; `raft` und `kv` kennen sich nicht; `replica` verbindet beide; nur `net`
+linkt `asio::asio`.
+
+**Fragen**
+
+1. Warum hängt `hammurabi_storage` von `hammurabi_raft` ab, aber nicht von `hammurabi_kv`?
+2. Warum setzt `hammurabi_target_warnings` seine Optionen `PRIVATE`?
+
+<details><summary>Antworten</summary>
+
+1. Der Speicher schreibt Raft-Zustand: Term, Stimme und Log-Einträge. Was in einem Eintrag steht, ist für ihn
+   eine Folge von Bytes; Befehle muss er nicht verstehen.
+2. Damit die Warnungen nur beim Übersetzen dieser Bibliothek gelten und nicht an alle weitergereicht werden, die
+   sie benutzen, etwa an Tests mit eigenen Einstellungen.
+
+</details>
+
+---
+
+## Station 2: Bytes lesen und schreiben
+
+**Ziel:** Den Baukasten aller Formate verstehen. *Handbuch, Kapitel 9 und Anhang A.*
+
+**Lesen**
+
+- [`wire::writer`](../include/hammurabi/wire/codec.h#L34-L57): Zahlen big-endian mit `std::byteswap`,
+  Strings mit Längenpräfix.
+- [`wire::reader`](../include/hammurabi/wire/codec.h#L59-L98), dazu
+  [`finish`](../src/wire/codec.cpp#L70-L78) und [`take_bytes`](../src/wire/codec.cpp#L80-L91).
+- [`crc32`](../src/wire/crc32.cpp#L16-L41): die Tabelle entsteht zur Übersetzungszeit (`constexpr`).
+
+**Achte auf:** den *klebrigen Fehler*: Nach dem ersten Fehler liest der `reader` nichts mehr und liefert
+Nullwerte; geprüft wird einmal am Ende in `finish`.
+
+**Fragen**
+
+1. Was liefert `take_bytes(10)`, wenn nur noch 4 Bytes übrig sind, und was passiert bei den Aufrufen danach?
+2. Aus welchen Gründen kann `finish` eine Ablehnung melden?
+
+<details><summary>Antworten</summary>
+
+1. Eine leere Sicht; der Fehler `truncated` wird gespeichert. Jeder weitere Aufruf liefert sofort eine leere
+   Sicht, ohne Eingabe zu verbrauchen; `finish` meldet am Ende `truncated`.
+2. Mit dem gespeicherten ersten Fehler, etwa `truncated`, wenn Bytes fehlten, oder `invalid_value`, wenn ein Wert
+   ungültig war; oder mit `trailing_bytes`, wenn nach dem Lesen noch Bytes übrig sind.
+
+</details>
+
+---
+
+## Station 3: Raft-Typen und Nachrichten
+
+**Ziel:** Die Daten kennen, mit denen der Raft-Kern arbeitet. *Handbuch, Kapitel 4, 8 und 9.*
+
+**Lesen**
+
+- [`log_entry`](../include/hammurabi/raft/types.h#L16-L21) und die Typ-Aliase darüber.
+- [Die vier Nachrichten und der Umschlag](../include/hammurabi/raft/messages.h#L13-L52).
+- Kodierung: [`encode(envelope)`](../src/raft/codec.cpp#L117-L125),
+  [`read_entries`](../src/raft/codec.cpp#L70-L83),
+  [`decode_envelope`](../src/raft/codec.cpp#L146-L183).
+
+**Achte auf:** `operator== = default` in jeder Nachricht (Tests vergleichen ganze Nachrichten) und die geschweiften
+Initialisierungen in den `read_…`-Funktionen, die die Lesereihenfolge festlegen.
+
+**Fragen**
+
+1. Ein leeres Datagramm kommt an. Welchen Fehler meldet `decode_envelope`, und warum nicht `invalid_value`, obwohl
+   die gelesene Version 0 statt 2 ist?
+2. Warum prüft `read_entries` die Anzahl gegen `r.remaining() / min_encoded_entry_size`?
+
+<details><summary>Antworten</summary>
+
+1. `truncated`. Schon das Lesen der Version schlägt fehl und speichert `truncated`; der spätere Aufruf von
+   `fail(invalid_value)` ändert den gespeicherten ersten Fehler nicht.
+2. Jeder Eintrag braucht mindestens 13 Byte. Kündigt ein Absender mehr Einträge an, als in die übrigen Bytes
+   passen, lügt er; ohne die Prüfung würde `reserve` womöglich Gigabytes anfordern.
+
+</details>
+
+---
+
+## Station 4: Die Schnittstelle des Raft-Knotens
+
+**Ziel:** Verstehen, was ein `raft::node` bekommt, was er liefert und was er sich merkt. *Handbuch, Kapitel 7
+und 8.*
+
+**Lesen**
+
+- [`config`](../include/hammurabi/raft/node.h#L20-L27): Mitglieder, Timeouts in Ticks, Seed.
+- [`storage`](../include/hammurabi/raft/node.h#L40-L53) und
+  [`memory_storage`](../include/hammurabi/raft/node.h#L55-L67).
+- [`output`](../include/hammurabi/raft/node.h#L79-L87): Nachrichten, committete Einträge, fertige und gescheiterte
+  Leseanfragen.
+- [`class node`](../include/hammurabi/raft/node.h#L89-L173): öffentliche Funktionen, die drei Rollen
+  ([Zeilen 110–128](../include/hammurabi/raft/node.h#L110-L128)) und die Member
+  ([Zeilen 161–172](../include/hammurabi/raft/node.h#L161-L172)).
+
+**Achte auf:** Der Knoten hat keine Sockets, keine Uhr, keine Threads. Die einzige Wirkung nach außen sind Aufrufe
+von `storage`.
+
+**Fragen**
+
+1. Was ginge kaputt, wenn ein Treiber `take_output()` aufriefe und die `committed`-Einträge wegwürfe?
+2. Welche Member sind persistent, und woran erkennt man das im Header?
+
+<details><summary>Antworten</summary>
+
+1. Der Knoten hat sie als ausgegeben verbucht (`handed_out_`) und gibt sie nie wieder aus. Die Zustandsmaschine
+   übersprünge Befehle und liefe auseinander mit denen der anderen Server. Verlorene `messages` dagegen verkraftet
+   Raft wie verlorene Datagramme.
+2. `hard_` und `log_`; die Kommentare sagen „persistent“. Beide werden über `storage` geschrieben, bevor der
+   Knoten sich auf sie beruft.
+
+</details>
+
+---
+
+## Station 5: Die Wahl
+
+**Ziel:** Den Weg vom Timeout zum Leader im Code nachvollziehen. *Handbuch, Kapitel 3 und 8.*
+
+**Lesen, in dieser Reihenfolge**
+
+1. [Konstruktor](../src/raft/node.cpp#L38-L47): lädt Term, Stimme und Log.
+2. [`tick`](../src/raft/node.cpp#L49-L58): Heartbeat für den Leader, Timeout für alle anderen.
+3. [`become_candidate`](../src/raft/node.cpp#L376-L391): Term erhöhen, für sich stimmen, speichern, fragen.
+4. [`receive`](../src/raft/node.cpp#L60-L73): die Regel für höhere und niedrigere Terms, bevor irgendein Handler läuft.
+5. [`handle(request_vote)`](../src/raft/node.cpp#L93-L106): die Wahlregel.
+6. [`handle(request_vote_reply)`](../src/raft/node.cpp#L108-L113) und
+   [`become_leader_if_won`](../src/raft/node.cpp#L393-L397).
+7. [`become_leader`](../src/raft/node.cpp#L399-L414): `next_index`, `match_index`, No-op.
+8. [`adopt_term`](../src/raft/node.cpp#L362-L368), [`become_follower`](../src/raft/node.cpp#L370-L374),
+   [`reset_election_timer`](../src/raft/node.cpp#L416-L420).
+
+**Tests dazu:** [die Wahlregel als Tabelle](../tests/unit/raft_node_tests.cpp#L390-L426),
+[eine doppelte Antwort ist eine Stimme](../tests/unit/raft_node_tests.cpp#L520-L532).
+
+**Achte auf:** Zeile 97 vergleicht Paare: erst der letzte Term, dann der letzte Index. Zeile 102 speichert die
+Stimme, bevor die Antwort hinausgeht.
+
+**Fragen**
+
+1. Ein Candidate bekommt ein AppendEntries aus *seinem* Term. Was passiert, und wo steht das?
+2. Warum darf ein Server, der schon für B gestimmt hat, B noch einmal zusagen (`*hard_.voted_for == from`)?
+3. Wo genau entsteht die Zufälligkeit des Timeouts, und warum ist sie reproduzierbar?
+
+<details><summary>Antworten</summary>
+
+1. Er wird Follower: [`handle(append_entries)`](../src/raft/node.cpp#L115-L117) ruft `become_follower(from)`.
+   Ein Leader desselben Terms hat die Wahl schon gewonnen.
+2. Das ist dieselbe Stimme, nur eine verdoppelte oder wiederholte Anfrage. Eine zweite Zusage an denselben
+   Candidate kann keinen zweiten Leader erzeugen.
+3. In `reset_election_timer`: Der Timeout ist `election_timeout_ticks` plus `rng_()` modulo
+   `election_timeout_ticks`, also 15 bis 29 Ticks. `rng_` ist ein `std::mt19937_64` mit dem Seed aus `config`;
+   derselbe Seed ergibt dieselbe Folge.
+
+</details>
+
+---
+
+## Station 6: Die Replikation
+
+**Ziel:** Einen Befehl vom Vorschlag bis zum Commit verfolgen. *Handbuch, Kapitel 4, 5 und 8.*
+
+**Lesen, in dieser Reihenfolge**
+
+1. [`propose`](../src/raft/node.cpp#L265-L277): anhängen, Commit prüfen, sofort senden.
+2. [`send_append_entries`](../src/raft/node.cpp#L279-L303) und
+   [`broadcast_append_entries`](../src/raft/node.cpp#L305-L312): Stapel bis 1300 Byte.
+3. [`handle(append_entries)`](../src/raft/node.cpp#L115-L156): Konsistenzprüfung, vorhandene Einträge
+   überspringen, nur bei Konflikt abschneiden, Commit bis `last_verified`.
+4. [`truncate_log_from` und `append_to_log`](../src/raft/node.cpp#L158-L167): erst speichern, dann im Speicher ändern.
+5. [`handle(append_entries_reply)`](../src/raft/node.cpp#L175-L205): Fortschritt oder schnell zurück.
+6. [`maybe_advance_commit`](../src/raft/node.cpp#L207-L221): die Mehrheit über sortierte `match_index`-Werte, nur
+   Einträge des eigenen Terms.
+7. [`take_output`](../src/raft/node.cpp#L314-L332) und [`term_at`](../src/raft/node.cpp#L426-L428).
+
+**Tests dazu:** [ein verspätetes älteres AppendEntries schneidet nichts ab](../tests/unit/raft_node_tests.cpp#L655-L670),
+[Abbildung 8 des Papers](../tests/unit/raft_node_tests.cpp#L888-L925).
+
+**Fragen**
+
+1. Warum nutzt der Erfolgsfall in `handle(append_entries_reply)` `std::max` für `next_index` und reagiert nur,
+   wenn `match_index` wächst?
+2. In `maybe_advance_commit`: Warum ist `matched[majority() - 1]` der höchste Index, der auf einer Mehrheit liegt?
+3. Warum hängt der Leader in `propose` an und ruft `maybe_advance_commit`, obwohl noch kein Follower den Eintrag hat?
+
+<details><summary>Antworten</summary>
+
+1. Antworten können verdoppelt und vertauscht ankommen. Eine alte Erfolgsmeldung mit kleinerem `match_index`
+   darf `next_index` nicht zurücksetzen, und eine doppelte soll kein weiteres Senden auslösen.
+2. Die Liste enthält den `match_index` jedes Followers und den letzten Index des Leaders, absteigend sortiert. Der
+   Eintrag an Position `majority() - 1` ist auf mindestens `majority()` Servern vorhanden: auf ihm selbst und auf
+   allen davor.
+3. In einem Cluster aus einem einzigen Server ist der Leader allein die Mehrheit; dann ist der Eintrag sofort
+   committed. Bei mehr Servern ändert der Aufruf nichts.
+
+</details>
+
+---
+
+## Station 7: ReadIndex
+
+**Ziel:** Linearisierbares Lesen ohne Log-Eintrag verstehen. *Handbuch, Kapitel 6.*
+
+**Lesen**
+
+- [`request_read`](../src/raft/node.cpp#L223-L236): warten, bis ein Eintrag des eigenen Terms committed ist.
+- [`start_reads`](../src/raft/node.cpp#L238-L245): `read_index` merken, neue Runde, sofort senden.
+- [`confirmed`](../src/raft/node.cpp#L247-L251): der Leader und alle, die die Runde bestätigt haben.
+- [Die Leseanfragen in `maybe_advance_commit`](../src/raft/node.cpp#L215-L219) und in
+  [`take_output`](../src/raft/node.cpp#L314-L332).
+- [`fail_reads`](../src/raft/node.cpp#L253-L263), aufgerufen aus `become_follower`.
+
+**Test dazu:** [eine Leseanfrage zählt nur Bestätigungen ihrer Runde](../tests/unit/raft_node_tests.cpp#L1186-L1219).
+
+**Fragen**
+
+1. Warum ruft `start_reads` sofort `broadcast_append_entries` auf, statt auf den nächsten Heartbeat zu warten?
+2. Warum zählt auch eine *ablehnende* AppendEntries-Antwort als Bestätigung der Runde?
+
+<details><summary>Antworten</summary>
+
+1. Sonst wartete jede Leseanfrage bis zu einem Heartbeat-Intervall (5 Ticks) zusätzlich. So genügt eine
+   Nachrichtenrunde.
+2. Auch ein Follower, der ablehnt, antwortet im Term des Leaders und erkennt ihn damit als Leader an. Das ist
+   alles, was ReadIndex wissen muss; ob die Logs schon übereinstimmen, spielt dafür keine Rolle.
+
+</details>
+
+---
+
+## Station 8: Zustandsmaschine und Sessions
+
+**Ziel:** Sehen, wie Befehle ausgeführt und Wiederholungen erkannt werden. *Handbuch, Kapitel 6 und 9.*
+
+**Lesen**
+
+- [Die Operationen und `command`](../include/hammurabi/kv/command.h#L11-L48).
+- [`class state_machine`](../include/hammurabi/kv/state_machine.h#L21-L51).
+- [`state_machine::apply`](../src/kv/state_machine.cpp#L70-L115): Anmeldung, Befehle ohne Session, Wiederholungen,
+  Lücken.
+- [`evict_if_full`](../src/kv/state_machine.cpp#L121-L129) und [`execute(cas)`](../src/kv/state_machine.cpp#L153-L164).
+- Formate: [`encode(command)`](../src/kv/state_machine.cpp#L166-L172),
+  [`read_operation`](../src/kv/state_machine.cpp#L192-L208), [`request`](../include/hammurabi/kv/protocol.h#L22-L27),
+  [`decode_request`](../src/kv/protocol.cpp#L88-L103).
+
+**Fragen**
+
+1. Warum prüft `apply` `cmd.sequence != 0`, bevor es eine Wiederholung erkennt?
+2. Was antwortet `apply` auf Nummer 5, wenn die Session zuletzt Nummer 3 ausgeführt hat, und warum wird nichts
+   ausgeführt?
+3. Warum darf `evict_if_full` die ganze Map durchsuchen (O(n))?
+
+<details><summary>Antworten</summary>
+
+1. Direkt nach der Anmeldung ist `last_sequence` 0, und es gibt kein Ergebnis zum Wiederholen. Eine Anfrage mit
+   Nummer 0 würde sonst als „Wiederholung“ beantwortet, ohne je ausgeführt zu werden.
+2. `malformed`. Eine Lücke heißt, dass der Client falsch nummeriert; ein echter Client schickt erst Nummer 4.
+   Ausgeführt wird nur genau die nächste Nummer.
+3. Nur `register_client` lässt die Map wachsen, also läuft die Suche nur bei einer Anmeldung, nicht bei jedem
+   Befehl.
+
+</details>
+
+---
+
+## Station 9: Die Replica
+
+**Ziel:** Die Verbindung zwischen Raft, Zustandsmaschine und wartenden Clients verstehen. *Handbuch, Kapitel 9.*
+
+**Lesen**
+
+- [`class replica`](../include/hammurabi/replica/replica.h#L36-L66).
+- [`follows_session_rules`](../src/replica/replica.cpp#L41-L50): offensichtlich falsche Anfragen kommen gar nicht
+  erst ins Log.
+- [`submit`](../src/replica/replica.cpp#L84-L115): Leseanfragen über ReadIndex, Schreibzugriffe über `propose`.
+- [`take_output`](../src/replica/replica.cpp#L117-L185): erst anwenden, dann Leseanfragen beantworten, dann
+  aufräumen.
+- [`to_response`](../src/replica/replica.cpp#L195-L206): aus dem Leader-Hinweis wird mit `std::optional::transform`
+  eine Client-Adresse.
+
+**Test dazu:** [eine wartende Leseanfrage nach Verlust der Mehrheit](../tests/unit/replica_tests.cpp#L570-L590).
+
+**Fragen**
+
+1. Woran erkennt `take_output`, dass ein committeter Eintrag wirklich der ist, auf den ein Client wartet?
+2. Warum beantwortet `take_output` Leseanfragen erst *nach* der Schleife über die committeten Einträge?
+
+<details><summary>Antworten</summary>
+
+1. Am Term: `pending_` merkt sich Index *und* Term des Vorschlags. Ein Leader schreibt jeden Index nur einmal pro
+   Term; stimmt der Term überein, ist es derselbe Eintrag. Sonst hat ein anderer Leader ihn überschrieben, und der
+   Client bekommt „nicht Leader“.
+2. Der Knoten meldet eine Leseanfrage als bereit, sobald die Einträge bis zu ihrem `read_index` ausgegeben sind.
+   Diese Einträge müssen erst angewendet sein, sonst läse die Anfrage einen veralteten Zustand.
+
+</details>
+
+---
+
+## Station 10: Die Simulation
+
+**Ziel:** Verstehen, wie ein ganzer Cluster samt Netzfehlern in einem Prozess läuft und wie Fehler gefunden
+werden. *Handbuch, Kapitel 12.*
+
+**Lesen**
+
+- Das Netz: [`send`](../tests/sim/network.h#L121-L137) und [`deliver`](../tests/sim/network.h#L140-L150).
+- Der Cluster: [`step`](../tests/sim/cluster.cpp#L67-L107), [`distribute`](../tests/sim/cluster.cpp#L129-L153),
+  [`crash` und `restart`](../tests/sim/cluster.cpp#L225-L237).
+- Der Invariantenprüfer: [`observe_leader`](../tests/sim/invariant_checker.cpp#L10-L21),
+  [`check_log_matching`](../tests/sim/invariant_checker.cpp#L35-L50),
+  [`check_leader_completeness`](../tests/sim/invariant_checker.cpp#L52-L66).
+- Der simulierte Client: [`tick`](../tests/sim/client.cpp#L39-L53), [`receive`](../tests/sim/client.cpp#L55-L89),
+  [`abandon`](../tests/sim/client.cpp#L146-L161).
+- Der Linearisierbarkeitsprüfer: [die Spezifikation](../tests/sim/linearizability.cpp#L35-L65),
+  [die Suche](../tests/sim/linearizability.cpp#L100-L134),
+  [pro Schlüssel](../tests/sim/linearizability.cpp#L158-L173).
+- Chaos: [Fehlerlagen](../tests/sim/sim_tests.cpp#L76-L99), [Abstürze](../tests/sim/sim_tests.cpp#L118-L133),
+  [Invarianten unter Chaos](../tests/sim/sim_tests.cpp#L605-L653),
+  [Linearisierbarkeit unter Chaos](../tests/sim/sim_tests.cpp#L694-L733),
+  [die vergessene Stimme](../tests/sim/sim_tests.cpp#L824-L865).
+
+**Ausprobieren**
+
+```sh
+HAMMURABI_SEED=7 ./build/Debug/tests/sim/sim_tests "cluster: under chaos, the clients' history stays linearizable"
+```
+
+Baue absichtlich einen Fehler ein, etwa in [`handle(request_vote)`](../src/raft/node.cpp#L96-L97) `>=` durch `>`
+ersetzen oder `log_ok` ganz weglassen, und sieh zu, welcher Test ihn findet. Danach `git checkout src/`.
+
+**Fragen**
+
+1. Warum wird der Chaos-Generator mit `seed ^ 0x9E3779B97F4A7C15` gestartet und nicht mit `seed`?
+2. Warum gibt `abandon` nach einem aufgegebenen nummerierten Schreibzugriff die Session auf?
+3. Was zeigt der Test „die vergessene Stimme“ außer dem Fehler selbst?
+4. Der Test „chaos with proposals“ schlägt `put`s in einer Session vor, die nie angemeldet wurde. Warum genügt das,
+   und warum prüft er am Ende das Log des Leaders?
+
+<details><summary>Antworten</summary>
+
+1. Der Cluster leitet seine eigenen Generatoren schon aus `seed` ab. Mit demselben Startwert lieferte der
+   Chaos-Generator dieselbe Zahlenfolge, und Fehlerlagen und Timeouts hingen voneinander ab.
+2. Wurde der aufgegebene Zugriff nie ausgeführt, ließe die nächste Nummer eine Lücke, und die Zustandsmaschine
+   lehnte jede weitere Anfrage als `malformed` ab. Mit einer neuen Session beginnt die Nummerierung bei 1.
+3. Dass der Invariantenprüfer anschlägt. Ein Prüfer, der nie anschlägt, könnte auch nichts prüfen.
+4. Der Test braucht nur Einträge im Log, die sich voneinander unterscheiden; was die Zustandsmaschine antwortet
+   (`session_expired`), ist ihm gleich. Die Prüfung am Ende stellt sicher, dass wirklich Befehle repliziert wurden.
+   Früher schlug er `get`s ohne Session vor und prüfte nur, dass er etwas vorgeschlagen hatte. Seit ReadIndex
+   (Schritt 8.2) kamen diese `get`s nie ins Log, und der Test bestand mit No-ops allein (Handbuch, Kapitel 12).
+
+</details>
+
+---
+
+## Station 11: Persistenz
+
+**Ziel:** Sehen, wie Term, Stimme und Log einen Absturz überstehen. *Handbuch, Kapitel 10.*
+
+**Lesen**
+
+- [`class file`](../include/hammurabi/storage/file.h#L18-L43): der einzige Besitzer eines Dateideskriptors.
+- [`write_all`](../src/storage/file.cpp#L61-L72) und [`sync`](../src/storage/file.cpp#L94-L109)
+  (`F_FULLFSYNC` auf macOS).
+- [`encode_hard_state`](../src/storage/file_storage.cpp#L31-L44) und
+  [`decode_hard_state`](../src/storage/file_storage.cpp#L46-L65).
+- [`open_locked`](../src/storage/file_storage.cpp#L67-L74): ein Verzeichnis, ein Prozess.
+- [`load`](../src/storage/file_storage.cpp#L130-L162), [`save_hard_state`](../src/storage/file_storage.cpp#L164-L175),
+  [`append`](../src/storage/file_storage.cpp#L177-L188), [`truncate`](../src/storage/file_storage.cpp#L190-L197).
+
+**Test dazu:** [ein abgerissenes Ende](../tests/unit/file_storage_tests.cpp#L195-L240).
+
+**Ausprobieren:** `xxd run/data/1/hard_state` nach einem Cluster-Start, und mit Anhang A des Handbuchs Byte für
+Byte lesen.
+
+**Fragen**
+
+1. Warum schneidet `load` die Datei am letzten guten Datensatz ab (`truncate` und `sync`), statt die kaputten
+   Bytes nur zu überspringen?
+2. Warum wirft `load` bei einer kaputten `hard_state`, statt mit Term 0 zu beginnen?
+
+<details><summary>Antworten</summary>
+
+1. `append` schreibt ans Dateiende. Blieben die kaputten Bytes stehen, landeten neue Datensätze dahinter, und
+   beim nächsten Laden endete das Lesen wieder an der kaputten Stelle: Die neuen Einträge gingen verloren.
+2. Mit Term 0 und ohne Stimme könnte der Knoten in einem Term, in dem er schon gestimmt hat, ein zweites Mal
+   stimmen. Eine abgerissene `hard_state` ist durch das atomare Ersetzen unmöglich; ist sie kaputt, ist die
+   Platte beschädigt.
+
+</details>
+
+---
+
+## Station 12: Netz und Host
+
+**Ziel:** Verstehen, wie Asio, Koroutinen und der sans-I/O-Kern zusammenkommen. *Handbuch, Kapitel 11.*
+
+**Lesen**
+
+- [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55) und
+  [`receive`](../src/net/udp_transport.cpp#L57-L75).
+- [`frame_stream::read`](../src/net/frame_stream.cpp#L25-L46) und [`write`](../src/net/frame_stream.cpp#L48-L56).
+- [`class host`](../include/hammurabi/net/host.h#L38-L87), besonders die Reihenfolge der Member.
+- [Konstruktor](../src/net/host.cpp#L83-L98), [`stop`](../src/net/host.cpp#L106-L119),
+  [`spawn`](../src/net/host.cpp#L125-L133).
+- Die Koroutinen: [`tick_loop`](../src/net/host.cpp#L135-L148), [`receive_loop`](../src/net/host.cpp#L150-L162),
+  [`accept_loop`](../src/net/host.cpp#L164-L179), [`serve_client`](../src/net/host.cpp#L195-L223).
+- [`async_submit`](../src/net/host.cpp#L181-L193) und [`flush`](../src/net/host.cpp#L230-L250).
+
+**Fragen**
+
+1. Warum wartet `accept_loop` nach einem Fehler 100 ms, statt sofort weiterzumachen oder den Server anzuhalten?
+2. Warum baut `async_submit` eine eigene asynchrone Operation mit `asio::async_initiate`, statt einen Callback
+   entgegenzunehmen?
+3. Was passiert, wenn `submit` in `async_submit` wegen eines Plattenfehlers wirft?
+
+<details><summary>Antworten</summary>
+
+1. Ein Fehler wie „zu viele offene Dateien“ ist meist vorübergehend und kein Grund, den Knoten anzuhalten. Ohne
+   Pause liefe die Schleife ununterbrochen gegen denselben Fehler und verbrauchte die ganze CPU.
+2. So funktioniert sie mit jedem Completion Token; `serve_client` wartet mit `co_await … use_awaitable` darauf
+   wie auf jede Asio-Operation. Den Handler legt der Host typgelöscht als `asio::any_completion_handler` in
+   `waiting_` ab, bis die Replica antwortet.
+3. Die Exception verlässt `async_submit`, bevor ein Handler in `waiting_` liegt, also bleibt kein Handler zurück,
+   der nie aufgerufen würde. Sie läuft durch die Koroutine bis `spawn`, das sie weiterwirft, und beendet den
+   Server.
+
+</details>
+
+---
+
+## Station 13: Der Client
+
+**Ziel:** Leader-Suche, Wiederholungen und ehrliche Fehlermeldungen verstehen. *Handbuch, Kapitel 11.*
+
+**Lesen**
+
+- [`client::execute`](../src/net/client.cpp#L76-L104): erst anmelden, dann dieselbe Anfrage bis zur Antwort.
+- [`client::send`](../src/net/client.cpp#L106-L152): Server der Reihe nach, Leader-Hinweis, Pause.
+- [`client::try_server`](../src/net/client.cpp#L154-L183): ein Versuch.
+
+**Test dazu:** [eine verlorene Antwort](../tests/integration/client_tests.cpp#L126-L141).
+
+**Fragen**
+
+1. Warum läuft jeder Versuch als eigene Koroutine mit `asio::cancel_after`, statt jeder Operation einzeln eine
+   Frist zu geben?
+2. `send` meldet im Feld `sent`, ob die Anfrage ganz hinausging. Wozu braucht `execute` diese Information?
+
+<details><summary>Antworten</summary>
+
+1. So deckt eine einzige Frist den ganzen Versuch ab: Verbindungsaufbau, Schreiben und Warten auf die Antwort.
+   Läuft sie ab, bricht Asio genau die Operation ab, auf die der Versuch gerade wartet.
+2. Um `unavailable` von `outcome_unknown` zu unterscheiden: Ging ein Schreibzugriff nie ganz hinaus, hat er
+   sicher nicht gewirkt; ging er hinaus und kam keine Antwort, weiß niemand, ob er gewirkt hat.
+
+</details>
+
+---
+
+## Station 14: Programme und Skripte
+
+**Ziel:** Die Bedienung kennen und wissen, wo Optionen geprüft werden. *Handbuch, Kapitel 11.*
+
+**Lesen**
+
+- [`hammurabi-server`](../apps/server/main.cpp#L90-L126): Optionen, Signale, eine Exception beendet mit Code 1.
+- [`hammurabi-cli`](../apps/cli/main.cpp#L96-L167) und [`report`](../apps/cli/main.cpp#L56-L81): Unterbefehle,
+  Größenprüfung vor dem Senden, Exit-Codes.
+- [`scripts/cluster.sh`](../scripts/cluster.sh#L91-L113) (`cmd_start`) und die übrigen Befehle darunter.
+- [`scripts/smoke_test.sh`](../scripts/smoke_test.sh).
+
+**Fragen**
+
+1. Warum prüft die Kommandozeile die Größe von Schlüssel und Werten selbst, obwohl der Server sie auch prüft?
+2. Warum unterscheiden die Exit-Codes 1 und 2?
+
+<details><summary>Antworten</summary>
+
+1. Sie kann sofort und ohne Netz antworten; dieselbe Funktion `payload_bytes` und dieselbe Grenze
+   `max_payload_bytes` gelten auf beiden Seiten. Der Server prüft trotzdem, denn ihm kann jeder Client schreiben.
+2. Code 1 heißt: ausgeführt, die Antwort ist nur „nein“ (nicht gefunden, `cas` passte nicht). Code 2 heißt:
+   nicht ausgeführt, oder niemand weiß es. Ein Skript muss darauf verschieden reagieren.
+
+</details>
+
+---
+
+## Station 15: Qualitätssicherung
+
+**Ziel:** Fuzzing, Sanitizer und CI kennen. *Handbuch, Kapitel 12 und 13.*
+
+**Lesen**
+
+- [`check_round_trip`](../fuzz/decode_fuzzer.cpp#L24-L32) und
+  [`LLVMFuzzerTestOneInput`](../fuzz/decode_fuzzer.cpp#L36-L44).
+- [`make_corpus`](../fuzz/make_corpus.cpp): eine gültige Kodierung jeder Nachrichtenart.
+- [Die CI](../.github/workflows/ci.yml): die Matrix [`build`](../.github/workflows/ci.yml#L9),
+  [`fuzz`](../.github/workflows/ci.yml#L97) und [`format`](../.github/workflows/ci.yml#L151).
+- [`scripts/check.sh`](../scripts/check.sh): Format, Bauen, Testen in einem Befehl.
+
+**Fragen**
+
+1. Warum läuft der Fuzzer nicht als normaler `ctest`-Test?
+2. Was würde ohne `-fsanitize=fuzzer-no-link` auf den Bibliotheken passieren?
+
+<details><summary>Antworten</summary>
+
+1. Er braucht LLVM-Clang mit libFuzzer (GCC hat ihn nicht, Apple-Clang liefert ihn nicht mit) und läuft eine
+   feste Zeit, statt nach einem Durchlauf fertig zu sein. Deshalb hat er einen eigenen CMake-Schalter und einen
+   eigenen CI-Job.
+2. libFuzzer sähe nur die Zweige der kleinen Fuzzer-Datei, nicht die in den Decodern. Er wüsste nicht, welche
+   Eingabe neuen Code erreicht, und könnte nicht gezielt tiefer vordringen.
+
+</details>
+
+---
+
+## Station 16: Einmal durch alles
+
+**Ziel:** Einen Schreibzugriff von der Kommandozeile bis zur Platte und zurück verfolgen. Danach kannst du das
+System erklären.
+
+Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
+
+1. [CLI `main`](../apps/cli/main.cpp#L96-L167) baut die Operation und ruft
+   [`client::execute`](../src/net/client.cpp#L76-L104).
+2. `execute` meldet eine Session an und schickt dann die Anfrage mit Nummer 1 über
+   [`send`](../src/net/client.cpp#L106-L152) und [`try_server`](../src/net/client.cpp#L154-L183).
+3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L195-L223) den Frame, dekodiert die Anfrage und wartet
+   in [`async_submit`](../src/net/host.cpp#L181-L193).
+4. [`replica::submit`](../src/replica/replica.cpp#L84-L115) kodiert den Befehl und ruft
+   [`node::propose`](../src/raft/node.cpp#L265-L277).
+5. `propose` hängt den Eintrag über [`append_to_log`](../src/raft/node.cpp#L164-L167) an; das landet in
+   [`file_storage::append`](../src/storage/file_storage.cpp#L177-L188) mit einem `fsync`.
+6. [`send_append_entries`](../src/raft/node.cpp#L279-L303) erzeugt die Nachrichten; nach
+   [`flush`](../src/net/host.cpp#L230-L250) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
+   sie ab.
+7. Auf Knoten 2 nimmt [`receive_loop`](../src/net/host.cpp#L150-L162) das Datagramm an;
+   [`handle(append_entries)`](../src/raft/node.cpp#L115-L156) speichert den Eintrag und antwortet.
+8. Zurück auf Knoten 1: [`handle(append_entries_reply)`](../src/raft/node.cpp#L175-L205) erhöht `match_index`,
+   [`maybe_advance_commit`](../src/raft/node.cpp#L207-L221) erkennt die Mehrheit.
+9. [`replica::take_output`](../src/replica/replica.cpp#L117-L185) wendet den Eintrag mit
+   [`state_machine::apply`](../src/kv/state_machine.cpp#L70-L115) an und findet den wartenden Client in `pending_`.
+10. [`flush`](../src/net/host.cpp#L230-L250) postet den Handler, `serve_client` schreibt die Antwort, und
+    [`report`](../apps/cli/main.cpp#L56-L81) druckt „ok“.
+
+**Zum Schluss:** Erkläre jemandem in fünf Minuten, ohne Notizen,
+
+- warum ein Schreibzugriff erst nach dem Commit „ok“ bekommt und was „committed“ genau heißt,
+- wie die Wahlregel dafür sorgt, dass committete Einträge nie verloren gehen,
+- warum eine Wiederholung nach einem Timeout nicht doppelt wirkt,
+- warum ein `get` nicht einfach aus dem Zustand des Leaders antworten darf,
+- und warum du dem Code das alles glauben kannst: die Simulation, die Invarianten, der Linearisierbarkeitsprüfer.
+
+Wenn das gelingt, hat die Tour ihr Ziel erreicht.
+
+---
+
+*Die Links in diesem Dokument prüft `python3 -I scripts/check_tour_links.py`: Jede Datei muss existieren und jeder
+Zeilenbereich in ihr liegen.*
