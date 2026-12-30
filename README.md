@@ -165,6 +165,12 @@ hammurabi-cli ──TCP──▶ hammurabi-server
   format, and the key decisions with their reasons.
 - [docs/PLAN.md](docs/PLAN.md): the step-by-step plan the project was built from, with every decision and what
   changed while building it.
+- [docs/handbuch/](docs/handbuch/): a system handbook in German, written in Typst: Raft in detail, the design, the
+  architecture and the code, with diagrams and the reasons behind each decision. Build it with
+  `typst compile --root . docs/handbuch/handbuch.typ` (Typst 0.15; the packages fletcher and cetz are fetched on
+  first use).
+- [docs/TOUR.md](docs/TOUR.md): a guided tour through the code in German, station by station from the wire format
+  to the programs, with questions and answers. It goes with the handbook.
 
 ## Known limitations
 
