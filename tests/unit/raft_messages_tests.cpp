@@ -47,7 +47,7 @@ TEST_CASE("messages are formatted", "[raft][format]") {
                                                            .prev_log_term = 10,
                                                            .entries = {},
                                                            .leader_commit = 0}}) ==
-          "3→5 AppendEntries{term=3, prev=6/10, entries=0, commit=0}");
+          "3→5 AppendEntries{term=3, prev=6/10, entries=0, commit=0, round=0}");
 
     CHECK(std::format("{}", envelope{.from = 3,
                                      .to = 5,
@@ -56,19 +56,19 @@ TEST_CASE("messages are formatted", "[raft][format]") {
                                                            .prev_log_term = 10,
                                                            .entries = {log_entry{}, log_entry{}},
                                                            .leader_commit = 0}}) ==
-          "3→5 AppendEntries{term=3, prev=6/10, entries=2, commit=0}");
+          "3→5 AppendEntries{term=3, prev=6/10, entries=2, commit=0, round=0}");
 
     CHECK(std::format("{}", envelope{.from = 3,
                                      .to = 5,
                                      .msg =
                                          append_entries_reply{
                                              .term = 3, .success = false, .match_index = 0, .last_log_index = 1}}) ==
-          "3→5 AppendEntriesReply{term=3, rejected, match=0, last=1}");
+          "3→5 AppendEntriesReply{term=3, rejected, match=0, last=1, round=0}");
 
     CHECK(std::format("{}", envelope{.from = 3,
                                      .to = 5,
                                      .msg =
                                          append_entries_reply{
                                              .term = 3, .success = true, .match_index = 0, .last_log_index = 1}}) ==
-          "3→5 AppendEntriesReply{term=3, ok, match=0, last=1}");
+          "3→5 AppendEntriesReply{term=3, ok, match=0, last=1, round=0}");
 }

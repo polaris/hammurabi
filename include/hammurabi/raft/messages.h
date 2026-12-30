@@ -4,6 +4,7 @@
 #include <hammurabi/raft/types.h>
 
 #include <concepts>
+#include <cstdint>
 #include <variant>
 #include <vector>
 
@@ -28,6 +29,7 @@ struct append_entries {
     term_t prev_log_term = 0;
     std::vector<log_entry> entries{};
     log_index leader_commit = 0;
+    std::uint64_t round = 0; // the leader's heartbeat round, echoed in the reply (ReadIndex, step 8.1)
     bool operator==(const append_entries&) const = default;
 };
 
@@ -36,6 +38,7 @@ struct append_entries_reply {
     bool success = false;
     log_index match_index = 0;    // on success: last index known to match the leader
     log_index last_log_index = 0; // on failure: helps the leader skip back faster
+    std::uint64_t round = 0;      // the round of the append_entries this answers, success or not
     bool operator==(const append_entries_reply&) const = default;
 };
 

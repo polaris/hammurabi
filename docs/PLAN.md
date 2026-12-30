@@ -2650,12 +2650,33 @@ Had A been cut off with only B, the read would never be confirmed, which is exac
 heartbeat sent *before* the read arrived proves nothing about the moment after the read arrived. The round
 number links each reply to a specific heartbeat. Only rounds ≥ the read's round count.
 
+Changes while building it:
+- `read_id` is a `std::uint64_t` chosen by the caller, like `request_id` in the replica.
+- The raft `wire_version` goes from 1 to 2, because `append_entries` and its reply grew a field. Followers
+  echo the round in **every** reply, the stale-term rejection included.
+- Reads that arrive before the first commit of the term wait in `reads_before_commit`. When
+  `maybe_advance_commit` commits the first entry of the term, they all start together with one round.
+  After that, each read gets its own round and its own broadcast. Several reads in one event could share a
+  round; that optimization is left out to keep the code short.
+- Waiting reads live in a `std::deque` in `leader_state`. Rounds and read indexes only grow along it, so
+  `take_output()` hands reads out from the front and stops at the first one that is not ready.
+- `become_follower` calls `fail_reads()`. In this implementation a leader stops leading only through a
+  higher term, which always ends in `become_follower`.
+- **Limit:** a leader cut off from the majority does not notice by itself (no "check quorum"). Its reads stay
+  unconfirmed until it hears the higher term; until then the client times out and asks another server.
+  Correct, but slow for that client.
+
 **Check:** `[read_index]` tests:
 - A one-node cluster: the read is ready immediately.
 - Three nodes: not ready before a majority echoes the round; ready after.
 - Not ready before the no-op is committed.
 - In the simulation: an isolated old leader never makes a read ready.
 - A leader that steps down fails its waiting reads.
+
+Added while building it: a follower refuses with a leader hint; an echo of an older round confirms nothing;
+a rejection reply counts; a later round confirms earlier reads in order. The isolated-leader test runs five
+`raft::node`s with a message filter in the unit tests rather than in the simulation, since only the node's
+own output shows whether a read became ready.
 
 #### Step 8.2: Use ReadIndex in the replica
 
