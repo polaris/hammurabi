@@ -329,6 +329,8 @@ libFuzzer gibt es nur mit LLVM-Clang; GCC hat ihn nicht, und Apple-Clang liefert
   caption: [Die CI-Jobs in `.github/workflows/ci.yml`. Jeder der ersten fünf baut mit Warnungen als Fehlern, führt alle `ctest`-Tests aus und danach den Smoke-Test.],
 ) <tab-ci>
 
+Zwei Betriebssysteme in der CI sind kein Selbstzweck. Ein Test von `frame_stream` hing nur unter Linux: Asio liest dort mit epoll, unter macOS mit kqueue, und nach dem Ende eines TCP-Stroms verhalten sich die beiden verschieden (@kap-netz).
+
 #fragen(
   [Warum entscheidet das simulierte Netz alle Fehler beim Senden? Was wäre anders, wenn es eine Teilung erst beim Zustellen prüfte?],
   [Warum genügt es, Log Matching bis zum Anker zu prüfen?],

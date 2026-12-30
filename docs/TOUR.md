@@ -472,7 +472,7 @@ Byte lesen.
 
 - [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55) und
   [`receive`](../src/net/udp_transport.cpp#L57-L75).
-- [`frame_stream::read`](../src/net/frame_stream.cpp#L25-L46) und [`write`](../src/net/frame_stream.cpp#L48-L56).
+- [`frame_stream::read`](../src/net/frame_stream.cpp#L25-L55) und [`write`](../src/net/frame_stream.cpp#L57-L65).
 - [`class host`](../include/hammurabi/net/host.h#L38-L87), besonders die Reihenfolge der Member.
 - [Konstruktor](../src/net/host.cpp#L83-L98), [`stop`](../src/net/host.cpp#L106-L119),
   [`spawn`](../src/net/host.cpp#L125-L133).
@@ -486,6 +486,8 @@ Byte lesen.
 2. Warum baut `async_submit` eine eigene asynchrone Operation mit `asio::async_initiate`, statt einen Callback
    entgegenzunehmen?
 3. Was passiert, wenn `submit` in `async_submit` wegen eines Plattenfehlers wirft?
+4. Warum liefert `frame_stream::read` nach dem ersten Fehler sofort `closed`, ohne den Socket noch einmal zu lesen?
+   Und warum fiel das Problem, das diese Regel löst, nur unter Linux auf?
 
 <details><summary>Antworten</summary>
 
@@ -497,6 +499,12 @@ Byte lesen.
 3. Die Exception verlässt `async_submit`, bevor ein Handler in `waiting_` liegt, also bleibt kein Handler zurück,
    der nie aufgerufen würde. Sie läuft durch die Koroutine bis `spawn`, das sie weiterwirft, und beendet den
    Server.
+4. Nach `too_large` steht der Rest des Frames noch im Strom; ein weiteres Lesen hielte Nutzlast für einen Kopf.
+   Nach dem Ende des Stroms käme ein zweites Lesen unter Linux nie zurück. Asio benutzt epoll dort
+   flankengesteuert: Nach einem Lesen von 0 Bytes wartet es auf die nächste Meldung des Kernels, und hat die
+   Gegenseite aufgelegt, kommt keine mehr. Unter macOS (kqueue) versucht Asio das Lesen sofort und bekommt wieder
+   das Ende des Stroms. Ein Test, der nach einem abgeschnittenen Frame zweimal liest, hing deshalb nur in der CI
+   unter Linux. `serve_client` und der Client lesen nach einem Fehler nie weiter; im Betrieb hing also nichts.
 
 </details>
 
