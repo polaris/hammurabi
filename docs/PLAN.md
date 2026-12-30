@@ -2593,6 +2593,23 @@ scripts/cluster.sh wipe        # stop and delete run/ (only for the whole cluste
 processes, real signals and the real CLI meet. Only `wipe` deletes data directories, and only for the
 whole cluster at once. Deleting the data of a single node would make it a "new member" (section 5.7).
 
+Changes while building it:
+- **`kill` sends SIGKILL**, a real crash; `stop` sends SIGTERM and waits up to 5 s before it kills.
+- `run/size` remembers N. `start` refuses while nodes run, and refuses a different N for an existing
+  `run/`: that would be a membership change (out of scope).
+- A node counts as running if its pid is alive **and** its command line contains `hammurabi-server`, so a
+  reused pid is never killed by mistake. (`ps -o args=`, not `comm=`: Linux cuts `comm` off after 15
+  characters.) Nodes start under `nohup`, so closing the terminal does not stop them.
+- Environment variables: `HAMMURABI_SERVER`, `HAMMURABI_CLI`, `HAMMURABI_RUN_DIR`, `HAMMURABI_RAFT_BASE`,
+  `HAMMURABI_CLIENT_BASE`. The smoke test uses a temporary run directory and ports 17001…/18001…, so it does
+  not disturb a cluster started by hand.
+- The smoke test finds the leader in the logs (the node whose last role change made it leader, in the highest
+  term). Beyond the plan, it checks `cas`, exit code 1 for a missing key, and two more things: after the old
+  leader restarts, another node is killed, so every majority needs the restarted node; finally the whole
+  cluster is stopped and started again, and all values must still be there.
+- CI: a step at the end of every build job (the sanitizer job included), not a separate job, because the
+  binaries are already built there.
+
 **Check:** `scripts/cluster.sh start 5`, then a few CLI commands, `kill` the leader, more commands,
 `restart`, `stop`. `scripts/smoke_test.sh` passes locally and in CI.
 
