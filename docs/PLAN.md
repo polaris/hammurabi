@@ -51,8 +51,11 @@ project that builds and tests that pass.
   example and you write the rest. Harder ideas are explained with concrete examples.
 - From step 0.2 on, every step ends with `scripts/check.sh` passing (see [6.5](#65-the-standard-check)).
   Steps may name extra checks.
-- Commit after every step, with the message `Step X.Y: <title of the step>`. Commits between steps use a prefix:
-  `feat:`, `fix:`, `refactor:`, `style:`, `test:`, `chore:`, `docs:`.
+- Commit after every step. Every commit follows [Conventional Commits](https://www.conventionalcommits.org/):
+  `type(scope): description`, with the types `feat`, `fix`, `refactor`, `perf`, `style`, `test`, `docs`, `build`,
+  `ci` and `chore`. A step's commit names the step at the end, for example
+  `feat(replica): answer gets with ReadIndex (step 8.2)`. Until 2026-12-30 step commits read
+  `Step X.Y: <title of the step>`; that day the whole history was rewritten to the new format.
 
 ---
 
@@ -156,7 +159,7 @@ The old code is still valuable as a list of mistakes the new design must make im
 |---|---|
 | `set_state<follower>()` destroys the current state object and then reads its member `server_` (use-after-free, `raft.cpp:282`). | Roles are values in a `std::variant` owned by the node. Changing role assigns a new value; no object deletes itself. |
 | Votes from older terms are counted; duplicated replies count twice (`raft.cpp:310`). | Votes are a `std::set<node_id>`, and replies with a different term are ignored. |
-| Majority is computed from `peers_.size()`; it is wrong for even cluster sizes (`raft.cpp:328`). | One function, `majority() = members.size() / 2 + 1`, unit-tested for sizes 1–7. |
+| Majority is computed from `peers_.size()`; it is wrong for even cluster sizes (`raft.cpp:328`). | One function, `majority() = members.size() / 2 + 1`, used for every majority decision. (Planned as unit-tested for sizes 1–7; it is private, and the simulation covers clusters of 1, 3, 5 and 7 nodes.) |
 | Votes are granted without checking whether the candidate's log is up to date (§5.4.1). | Explicit rule in step 2.2, with table-driven tests. |
 | Index arithmetic mixes a dummy entry at index 0 with 1-based indices; out-of-bounds read. | One convention: index `i` lives at `log_[i - 1]`, and `term_at(0) == 0`. Small helpers do all index math. |
 | Replies carry no sender, so the leader cannot track followers. | Every message travels in an `envelope{from, to, message}`. |
@@ -1550,8 +1553,8 @@ fits in one 1400-byte datagram, and a long backlog is sent in several batches.
 
 **Build:** `send_append_entries` adds entries while `encoded_size` (step 1.3) keeps the total within the
 budget. The budget counts entries only; the header and fixed fields add 46 bytes, so the largest message is
-1300 + 46 = 1346 bytes. It always sends at least one entry. `propose` returns `command_too_large` when
-`encoded_size(entry) > max_append_bytes`.
+1300 + 46 = 1346 bytes (54 and 1354 bytes since step 8.1 added the `u64` read round). It always sends at least
+one entry. `propose` returns `command_too_large` when `encoded_size(entry) > max_append_bytes`.
 
 The success branch of `handle(append_entries_reply)` now also sends the next batch:
 
