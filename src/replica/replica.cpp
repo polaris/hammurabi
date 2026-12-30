@@ -44,8 +44,8 @@ bool follows_session_rules(const kv::request& req) {
     if (req.client_id == 0) {
         return sessionless && req.sequence == 0;
     }
-    // A real client never registers again, and numbers its requests from 1. Sequence 0 right after
-    // registering would equal last_sequence and be answered as a "retry".
+    // A real client never registers again, and numbers its requests from 1. Whatever else arrives is a client bug;
+    // rejecting it here keeps it out of the log.
     return !std::holds_alternative<kv::register_client>(req.op) && req.sequence >= 1;
 }
 
