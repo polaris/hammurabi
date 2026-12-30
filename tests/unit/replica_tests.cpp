@@ -529,14 +529,81 @@ TEST_CASE("a request that breaks the session rules answers malformed and adds no
     CHECK(out.responses.front().second == kv::response{kv::rejection::malformed});
 }
 
-TEST_CASE("a get without a session goes through the log", "[replica]") {
+TEST_CASE("a get without a session is answered through ReadIndex, without a log entry", "[replica][read_index]") {
     test_cluster c;
     auto& leader = c.replicas.at(c.elect_leader().leader);
     auto client = c.register_client(leader);
     REQUIRE(c.request(leader, client, kv::put{.key = "x", .value = "1"}) == ok);
+    const auto log_length = leader.node().log().size();
 
-    CHECK(c.request(leader, kv::request{.op = kv::get{.key = "x"}}) ==
-          kv::response{kv::result{.code = kv::status::ok, .value = "1"}});
+    for (int i = 0; i < 100; ++i) {
+        REQUIRE(c.request(leader, kv::request{.op = kv::get{.key = "x"}}) ==
+                kv::response{kv::result{.code = kv::status::ok, .value = "1"}});
+    }
+    CHECK(c.request(leader, kv::request{.op = kv::get{.key = "missing"}}) ==
+          kv::response{kv::result{.code = kv::status::not_found}});
+    CHECK(leader.node().log().size() == log_length); // 101 gets, not one entry
+}
+
+TEST_CASE("a get inside a session still goes through the log and uses up its sequence number", "[replica]") {
+    test_cluster c;
+    auto& leader = c.replicas.at(c.elect_leader().leader);
+    auto client = c.register_client(leader);
+    const auto log_length = leader.node().log().size();
+
+    REQUIRE(c.request(leader, client, kv::get{.key = "x"}) == kv::response{kv::result{.code = kv::status::not_found}});
+    CHECK(leader.node().log().size() == log_length + 1);
+    // The next number is accepted, so the get really took its sequence number.
+    CHECK(c.request(leader, client, kv::put{.key = "x", .value = "1"}) == ok);
+}
+
+TEST_CASE("a get at a follower answers not_leader with the leader's client address", "[replica][read_index]") {
+    test_cluster c;
+    const auto elected = c.elect_leader();
+    auto& follower = c.replicas.at(elected.followers.front());
+    const auto leader_address = c.addresses.at(c.replicas.at(elected.leader).node().id());
+
+    CHECK(c.request(follower, kv::request{.op = kv::get{.key = "x"}}) ==
+          kv::response{kv::not_leader{.leader_address = leader_address}});
+}
+
+TEST_CASE("a get waiting for its confirmation answers not_leader when the leader loses its majority",
+          "[replica][read_index]") {
+    test_cluster c;
+    const auto elected = c.elect_leader();
+    auto& old_leader = c.replicas.at(elected.leader);
+    const auto old_id = old_leader.node().id();
+
+    // Cut the leader off: its get cannot be confirmed, and the others elect a new leader.
+    c.isolated.insert(old_id);
+    const auto id = c.submit(old_leader, kv::request{.op = kv::get{.key = "x"}});
+    c.run_for(100);
+    CHECK_FALSE(c.responses.contains(id)); // no answer at all is fine; a stale one would not be
+
+    // Healed, the old leader hears the new term, steps down and sends the client to the new leader.
+    c.heal();
+    c.run_for(20);
+    REQUIRE(c.responses.contains(id));
+    const auto* redirect = std::get_if<kv::not_leader>(&c.responses.at(id));
+    REQUIRE(redirect != nullptr);
+    CHECK(redirect->leader_address != c.addresses.at(old_id));
+}
+
+TEST_CASE("a single-node cluster answers a get at the next take_output", "[replica][read_index]") {
+    raft::memory_storage store;
+    const raft::config cfg{.self = 1, .members = {1}};
+    replica r(cfg, &store, {{1, "a"}});
+    single_replica_elect(r, cfg);
+    (void)r.take_output();
+    auto client = single_replica_register(r);
+    r.submit(1, client.next(kv::put{.key = "x", .value = "42"}));
+    (void)r.take_output();
+
+    r.submit(2, kv::request{.op = kv::get{.key = "x"}});
+    const auto out = r.take_output();
+    REQUIRE(out.responses.size() == 1);
+    CHECK(out.responses.front() ==
+          std::pair<request_id, kv::response>{2, kv::result{.code = kv::status::ok, .value = "42"}});
 }
 
 TEST_CASE("a retried cas at the new leader answers ok, not cas_failed", "[replica]") {

@@ -48,11 +48,17 @@ private:
         raft::term_t term;
         request_id id;
     };
+    struct waiting_read {
+        request_id id;
+        kv::get op;
+    };
     // node_ must stay declared before client_addresses_: the constructor checks the addresses while
     // building node_, and only then moves them into client_addresses_.
     raft::node node_;
     kv::state_machine machine_;
     std::map<raft::log_index, pending> pending_;
+    std::map<raft::read_id, waiting_read> reads_; // gets waiting for ReadIndex (step 8.2)
+    raft::read_id next_read_id_ = 1;
     std::map<raft::node_id, std::string> client_addresses_;
     replica_output out_;
 

@@ -2687,10 +2687,27 @@ own output shows whether a read became ready.
 - On `reads_ready`, the replica answers with `machine_.read(get)`. On `reads_failed`, it answers `not_leader`.
 - The CLI no longer registers for `get`.
 
+Changes while building it:
+- **Only a get without a session uses ReadIndex.** A get inside a session (client id ≠ 0) still goes through
+  the log. Otherwise its sequence number would never be used up, and the session's next request would look
+  like a gap (malformed). Our clients send gets without a session anyway.
+- The replica picks its own `read_id`s (a counter) and keeps `read_id → (request id, get)`. It answers
+  `reads_ready` after applying `committed`, as the node's contract requires, and answers `reads_failed` with
+  `not_leader` and the hint, like a pending write after a step-down.
+- The CLI already sent gets without registering (step 7.4); nothing changed there.
+- **The experiment, repeated.** The "naive read" (a leader answers from its state machine at once) fails
+  the linearizability chaos test for 2 of 40 seeds. Seed 1: `cas "c3.10"→"c3.11"` returns `ok` at tick 976;
+  a get that starts at tick 992 returns `"c3.10"`. That old leader was cut off and did not know it yet.
+  With ReadIndex, all 40 seeds pass.
+
 **Check:**
 - `[replica]` test: 100 gets do not change the log length.
 - `-L chaos`: linearizability holds with ReadIndex reads.
 - Repeat the "naive read" experiment from step 5.5. It must fail, while the ReadIndex version passes.
+
+Added while building it: a get inside a session goes through the log and uses up its number; a get at a
+follower answers `not_leader`; a get at a leader that is cut off gets no answer while the leader is cut off,
+then `not_leader` once it hears the new term; a single-node cluster answers a get at once.
 
 ---
 
