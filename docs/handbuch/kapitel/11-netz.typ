@@ -1,0 +1,215 @@
+#import "../vorlage.typ": *
+
+= Netz, Host und Programme <kap-netz>
+
+Dieses Kapitel beschreibt die äußere Schale: wie Server sich über UDP Nachrichten schicken, wie Clients über TCP mit ihnen sprechen, wie der Host alles auf einem Thread zusammenhält, wie der Client den Leader findet und Fehler meldet, und wie man das Ganze mit den beiden Programmen und den Skripten bedient. Alles hier steckt in `hammurabi_net`, der einzigen Bibliothek, die Asio kennt.
+
+== Asio in Kürze
+
+Asio ist eine Bibliothek für asynchrone Ein- und Ausgabe. Wer ihre Grundbegriffe kennt, kann den Code dieses Kapitels lesen:
+
+- *`io_context`* ist die Ereignisschleife. `io_context::run()` läuft, bis keine Arbeit mehr da ist, und ruft dabei die Handler fertiger Operationen auf.
+- *Asynchrone Operationen* wie `async_receive_from` oder `async_read` kehren sofort zurück. Ist die Operation fertig, ruft Asio einen *Completion Handler*. Was der Handler ist, bestimmt ein *Completion Token*.
+- *Koroutinen.* Mit dem Token `asio::use_awaitable` wird aus der Operation etwas, worauf man mit `co_await` warten kann. Der Code liest sich dann wie gewöhnlicher, sequentieller Code, obwohl der Thread während des Wartens anderes erledigt.
+- *`asio::as_tuple(use_awaitable)`* liefert Fehler als Wert, `auto [error, n] = co_await …`, statt sie als Exception zu werfen.
+- *`co_spawn`* startet eine Koroutine; ihr Completion Handler erfährt, ob sie mit einer Exception endete.
+
+== UDP zwischen den Servern
+
+#entscheidung(
+  [UDP für Raft, TCP für Clients],
+  lage: [Server tauschen viele kleine Nachrichten aus; ein Client schickt eine Anfrage und wartet auf genau eine Antwort.],
+  optionen: [Überall TCP; überall UDP mit eigener Zuverlässigkeit; UDP zwischen Servern, TCP für Clients.],
+  wahl: [UDP zwischen Servern, TCP mit Längenpräfix für Clients.],
+  grund: [Raft ist für ein Netz gebaut, das Nachrichten verliert, verdoppelt, verzögert und vertauscht (@tab-netzfehler). Eine eigene Zuverlässigkeitsschicht wäre überflüssig, und UDP braucht keine Verbindungen: ein Socket für alles. Clients dagegen wollen eine geordnete, zuverlässige Verbindung, und Werte könnten größer sein als ein Datagramm.],
+  preis: [Ein Datagramm über der Paketgröße des Netzes wird fragmentiert und geht ganz verloren, wenn ein Fragment fehlt. Daher die Grenzen von 1400 Byte pro Datagramm und 1 KiB pro Befehl (@kap-log). Und UDP prüft keine Absender; hammurabi vergleicht nur die Adresse.],
+)
+
+`udp_transport` hat drei Aufgaben: senden, empfangen und schließen. Beim Senden muss der Puffer leben, bis die Operation fertig ist, also länger als die Funktion. Ein `shared_ptr` im Handler hält ihn so lange fest:
+
+#auszug("src/net/udp_transport.cpp", "void udp_transport::send(const raft::envelope& env, const asio::ip::udp::endpoint& to) {")
+
+Ein Sendefehler wird nur protokolliert. Für Raft ist er dasselbe wie eine verlorene Nachricht, und die wiederholt der nächste Heartbeat.
+
+#auszug("src/net/udp_transport.cpp", "asio::awaitable<std::pair<raft::envelope, asio::ip::udp::endpoint>> udp_transport::receive() {")
+
+Der Puffer fasst 65 507 Byte, die größte mögliche UDP-Nutzlast. So schneidet er nie ein Datagramm ab, und eines, das sich nicht dekodieren lässt, ist wirklich kaputt; es wird verworfen. Manche Fehler eines UDP-Sockets betreffen nur ein einzelnes früheres Paket, etwa eine ICMP-Meldung „Port nicht erreichbar“, weil ein anderer Server gerade nicht läuft. Diese überspringt `receive`. Jeder andere Fehler heißt, dass der Socket selbst kaputt ist; er wird geworfen und beendet den Server (@kap-architektur).
+
+Die `receive_loop` des Hosts nimmt nur Datagramme an, die an diesen Knoten gerichtet sind und von der konfigurierten Adresse des Absenders kommen (`from_member`). Das schützt vor Fehlkonfiguration, etwa einem Server aus einem anderen Cluster auf demselben Port, nicht vor Angreifern.
+
+== TCP für Clients: Frames
+
+TCP liefert einen Strom von Bytes, keine Nachrichten. `frame_stream` setzt die Grenzen wieder ein: Jede Nachricht ist ein *Frame* aus einer `u32`-Länge und den Bytes.
+
+#figure(
+  feldbild((([Länge], 4), ([Anfrage oder Antwort], "n"))),
+  caption: [Ein Frame. Die Länge ist höchstens 64 KiB.],
+) <abb-frame>
+
+#auszug("src/net/frame_stream.cpp", "asio::awaitable<std::expected<std::vector<std::byte>, frame_error>> frame_stream::read() {")
+
+Die Länge wird geprüft, *bevor* Speicher reserviert wird: Ein Kopf, der ein Gigabyte ankündigt, kostet nichts. `async_read` ist erst fertig, wenn der Puffer voll ist oder ein Fehler auftritt; halbe Frames gibt es also nicht. Fehler kommen als Wert zurück (`frame_error::closed` oder `too_large`), denn ein Client, der auflegt, ist Alltag. `write` schickt Kopf und Nutzlast mit einem einzigen Aufruf, ohne sie erst in einen gemeinsamen Puffer zu kopieren.
+
+== Der Host im Detail
+
+@kap-architektur hat den Host als Ganzes gezeigt (@abb-host). Hier folgen die Einzelheiten.
+
+=== Aufbau und Reihenfolge der Member
+
+#auszug("include/hammurabi/net/host.h", "// Declared in this order on purpose", zeilen: 4)
+
+C++ baut Member in der Reihenfolge ihrer Deklaration und zerstört sie in umgekehrter Reihenfolge. Die Replica hält einen Zeiger auf den Speicher; der Speicher muss also vor ihr entstehen und nach ihr verschwinden. Der Konstruktor lädt über die Replica Term, Stimme und Log und meldet, wenn `load` ein abgerissenes Ende abgeschnitten hat.
+
+=== Der Takt
+
+#auszug("src/net/host.cpp", "asio::awaitable<void> host::tick_loop() {")
+
+`next += tick_duration` hält einen festen Takt: Ein Tick, der zu spät kommt, verschiebt nicht alle folgenden. Nach einer langen Pause aber, etwa einem Laptop im Ruhezustand, würde der Takt alle verpassten Ticks auf einmal nachholen. Für den Knoten sähe das aus wie eine lange Stille des Leaders, und er würde eine Wahl beginnen. Zeile 142 lässt deshalb verpasste Ticks fallen.
+
+=== Eine eigene asynchrone Operation
+
+`serve_client` muss auf die Antwort der Replica warten, die vielleicht viele Ticks später kommt. Dafür baut der Host mit `asio::async_initiate` eine eigene asynchrone Operation:
+
+#auszug("src/net/host.cpp", "template<typename CompletionToken>", nach: "void host::spawn", zeilen: 13)
+
+Die Lambda startet die Operation: Sie gibt der Anfrage eine `request_id`, übergibt sie der Replica und legt den Handler in `waiting_` ab. `asio::any_completion_handler` verpackt den Handler typgelöscht, damit Handler verschiedener Herkunft in derselben `std::map` liegen können. Zuerst kommt `submit`, dann das Ablegen: Wirft `submit` wegen eines Plattenfehlers, bleibt kein Handler zurück, der nie aufgerufen würde. Das abschließende `flush()` liefert Antworten, die sofort feststehen, etwa „nicht Leader“.
+
+#auszug("src/net/host.cpp", "asio::awaitable<void> host::serve_client(asio::ip::tcp::socket socket) {")
+
+- *Zeilen 202–204:* Nach jedem `co_await` prüft die Koroutine `stopped_`. Ein angehaltener Server antwortet nicht mehr, wie ein abgestürzter.
+- *Zeilen 205–211:* Ein zu großer Frame bekommt `too_large`, dann wird aufgelegt: Der Rest des Frames steht noch im Strom, und niemand liest ihn.
+- *Zeilen 212–215:* Eine Anfrage, die sich nicht dekodieren lässt, bekommt `malformed`, aber die Verbindung bleibt offen, denn der Frame drumherum war gültig.
+
+=== `flush` und die Reentranz
+
+#auszug("src/net/host.cpp", "void host::flush() {")
+
+Der wichtigste Satz dieser Funktion steht in Zeile 244: Der Handler wird *gepostet*, nicht aufgerufen. Riefe `flush` ihn direkt auf, liefe die Koroutine des Clients sofort weiter, mitten in der Schleife über `out.responses`. Sie schriebe die Antwort, läse den nächsten Frame und könnte über `async_submit` erneut `flush` aufrufen, während das äußere `flush` noch über `waiting_` läuft. `asio::post` stellt den Handler stattdessen in die Warteschlange des `io_context`; er läuft, nachdem `flush` fertig ist.
+
+#figure(
+  sequenz(
+    (([`flush`], farbe.follower), ([Handler], farbe.client), ([`serve_client`], farbe.candidate)),
+    (
+      (bei: 0, text: [Schleife über die Antworten], farbe: farbe.follower),
+      (von: 0, nach: 1, text: [direkt aufgerufen], farbe: farbe.fehler),
+      (von: 1, nach: 2, text: [Koroutine läuft weiter], farbe: farbe.fehler),
+      (bei: 2, text: [schreibt, liest nächsten Frame, `async_submit`], farbe: farbe.candidate),
+      (von: 2, nach: 0, text: [`flush()` noch einmal], farbe: farbe.fehler),
+      (bei: 0, text: [`waiting_` ändert sich unter der äußeren Schleife], farbe: farbe.fehler),
+    ),
+    breite: 3.6,
+  ),
+  caption: [Was passierte, wenn `flush` Handler direkt aufriefe. Mit `asio::post` läuft der Handler erst nach dem Ende von `flush`.],
+) <abb-reentranz>
+
+=== Anhalten
+
+`stop()` schließt alle Sockets und bricht den Timer ab. Asio ruft dabei keinen Handler aus `close()` heraus auf; die wartenden Operationen enden später mit `operation_aborted`. Die Schleifen sehen dann `stopped_` und enden; Exceptions, die dabei entstehen, schluckt der Handler von `spawn`, weil `stopped_` gesetzt ist. Der Speicher bleibt, wie er ist, wie nach einem Absturz. Die Integrationstests nutzen das, um Server anzuhalten und neu zu starten.
+
+== Der Client
+
+`net::client` führt eine Operation aus, findet dabei den Leader und wiederholt, bis er eine Antwort hat oder die Zeit abgelaufen ist:
+
+#auszug("src/net/client.cpp", "asio::awaitable<std::expected<kv::result, client_error>> client::execute(kv::operation op) {")
+
+Ein Schreibzugriff meldet zuerst eine Session an und schickt dann die Anfrage mit Nummer 1, so oft wie nötig mit derselben Nummer. Ein `get` geht ohne Session. Das Ergebnis ist entweder ein `kv::result` oder einer von vier Fehlern:
+
+#figure(
+  table(
+    columns: (1.3fr, 3fr),
+    table.header[Fehler][Bedeutung],
+    [`unavailable`], [Kein Server hat rechtzeitig geantwortet, und die Operation hat *sicher nicht* gewirkt: Sie war ein `get`, oder die Anfrage ging nie vollständig hinaus, oder schon die Anmeldung scheiterte.],
+    [`outcome_unknown`], [Kein Server hat rechtzeitig geantwortet, aber ein Schreibzugriff *könnte* gewirkt haben. Ebenso nach `session_expired` (@kap-clients).],
+    [`too_large`], [Schlüssel und Werte sind zusammen größer als 1 KiB; nichts wurde ausgeführt.],
+    [`protocol_error`], [Der Server verstand die Anfrage nicht, oder die Antwort ergab keinen Sinn; vermutlich verschiedene Versionen.],
+  ),
+  caption: [Die Fehler des Clients. Der Unterschied zwischen den ersten beiden ist für den Aufrufer entscheidend: Nach `unavailable` darf er dieselbe Operation einfach noch einmal versuchen, nach `outcome_unknown` muss er erst nachsehen.],
+) <tab-client-fehler>
+
+Die Schleife über die Server steckt in `send`:
+
+#auszug("src/net/client.cpp", "asio::awaitable<client::send_result> client::send(kv::request request, std::chrono::steady_clock::time_point deadline) {")
+
+Jeder Versuch läuft als eigene Koroutine, gestartet mit `co_spawn` und dem Token `asio::cancel_after(timeout, …)`. So deckt *eine* Frist von 500 ms den ganzen Versuch ab: Verbindungsaufbau, Schreiben und Warten auf die Antwort. Läuft sie ab, bricht Asio genau die Operation ab, auf die der Versuch gerade wartet. Antwortet ein Follower mit einem Hinweis auf den Leader, geht der Client sofort dorthin; ohne Hinweis, etwa während einer Wahl, wartet er 50 ms und versucht den nächsten Server. Ein Server, der geantwortet hat, wird beim nächsten Mal zuerst gefragt.
+
+#figure(
+  {
+  show raw: set text(size: 7pt)
+  set text(size: 8.5pt)
+  diagram(
+    spacing: (8mm, 7mm),
+    node-stroke: 0.6pt,
+    node-corner-radius: 3pt,
+    node((1, 0), [① nächster Server: der Leader,\ falls bekannt, sonst reihum], fill: hell(farbe.client), stroke: farbe.client, width: 50mm, name: <n>),
+    node((0, 0), [Frist von 5 s vorbei:\ `unavailable` oder `outcome_unknown`], fill: hell(farbe.fehler), stroke: farbe.fehler, width: 48mm, name: <f>),
+    node((1, 1), [② ein Versuch, höchstens 500 ms], fill: hell(farbe.netz), stroke: farbe.netz, width: 50mm, name: <v>),
+    node((0, 2), [Ergebnis: fertig], fill: hell(farbe.disk), stroke: farbe.disk, width: 34mm, name: <a>),
+    node((1, 2), [nicht Leader, mit Hinweis:\ sofort dorthin, weiter mit ①], fill: hell(farbe.follower), stroke: farbe.follower, width: 46mm, name: <h>),
+    node((2, 2), [keine Antwort, kein Hinweis:\ 50 ms Pause, weiter mit ①], fill: hell(farbe.candidate), stroke: farbe.candidate, width: 46mm, name: <k>),
+    edge(<n>, <f>, "-|>"),
+    edge(<n>, <v>, "-|>"),
+    edge(<v>, <a>, "-|>"),
+    edge(<v>, <h>, "-|>"),
+    edge(<v>, <k>, "-|>"),
+  )
+  },
+  caption: [Wie der Client den Leader findet. Vor jedem Versuch prüft er, ob die Gesamtfrist abgelaufen ist.],
+) <abb-client-ablauf>
+
+`try_server` fängt eine einzige Exception: `operation_aborted`. Sie entsteht, wenn die Frist genau zwischen zwei Operationen abläuft; dann wirft das nächste `co_await`, statt eine Operation zu beginnen. Alle anderen Netzfehler kommen als Wert zurück.
+
+== Die Programme
+
+*`hammurabi-server`* startet einen Knoten. Jeder Server bekommt die Liste aller Mitglieder, sich selbst eingeschlossen:
+
+```sh
+hammurabi-server --id 1 --data-dir run/data/1 \
+  --node 1=127.0.0.1:7001:8001 --node 2=127.0.0.1:7002:8002 --node 3=127.0.0.1:7003:8003
+```
+
+Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. `--tick-ms` ändert die Länge eines Ticks (Standard 10), `--verbose` schaltet Debug-Meldungen ein. `SIGINT` und `SIGTERM` halten den Server geordnet an. Jede Exception aus dem Host, etwa ein Plattenfehler oder ein belegter Port, landet in `main`, wird ausgegeben und beendet den Prozess mit Code 1.
+
+*`hammurabi-cli`* führt eine Operation aus: `get KEY`, `put KEY VALUE`, `delete KEY` oder `cas KEY NEW` mit `--expect VALUE` oder `--expect-absent`. `--servers` nennt die Client-Adressen (Standard: der Cluster von `cluster.sh`), `--timeout-ms` die Gesamtfrist. Der Exit-Code sagt Skripten, was geschah:
+
+#figure(
+  table(
+    columns: (0.6fr, 3fr),
+    table.header[Code][Bedeutung],
+    [0], [ausgeführt; `get` druckt den Wert, die anderen „ok“],
+    [1], [ausgeführt, aber die Antwort ist „nein“: Schlüssel nicht gefunden, oder `cas` passte nicht],
+    [2], [nicht ausgeführt, oder niemand weiß es: kein Server antwortete, oder die Antwort ging verloren],
+    [≥ 100], [Fehler in der Bedienung, gemeldet von CLI11, etwa 105 für einen ungültigen Wert (auch für Schlüssel und Werte über 1 KiB, die die Kommandozeile schon vor dem Senden ablehnt) und 106 für eine fehlende Option],
+  ),
+  caption: [Exit-Codes von `hammurabi-cli`.],
+) <tab-exit>
+
+== Skripte
+
+`scripts/cluster.sh` betreibt einen lokalen Cluster, ein Prozess pro Knoten, mit Daten unter `run/data/<id>`:
+
+#figure(
+  table(
+    columns: (1.4fr, 3fr),
+    table.header[Befehl][Wirkung],
+    [`start N`], [N Knoten; Raft-Ports 7001 …, Client-Ports 8001 …],
+    [`stop`], [alle Knoten mit `SIGTERM` anhalten],
+    [`status`], [welche Knoten laufen, mit ihren Ports],
+    [`kill ID`], [einen Knoten mit `SIGKILL` töten: ein Absturz],
+    [`restart ID`], [ihn mit demselben Datenverzeichnis neu starten],
+    [`servers`], [der Wert für `--servers` von `hammurabi-cli`],
+    [`wipe`], [alles anhalten und `run/` löschen, nur für den ganzen Cluster],
+  ),
+  caption: [Die Befehle von `cluster.sh`. Das Verzeichnis eines einzelnen Knotens zu löschen, ist nicht vorgesehen: Er käme als neues Mitglied zurück, das seine Stimmen und sein Log vergessen hat.],
+) <tab-cluster>
+
+`scripts/smoke_test.sh` prüft das Zusammenspiel mit echten Prozessen und Signalen: drei Knoten starten; schreiben, lesen, `cas`; ein fehlender Schlüssel ergibt Code 1; den Leader töten und weiterschreiben; den alten Leader neu starten und einen anderen Knoten töten, sodass jede Mehrheit den neu gestarteten braucht; zuletzt den ganzen Cluster anhalten und neu starten, und alle Werte müssen noch da sein.
+
+#fragen(
+  [Warum hält `udp_transport::send` die Bytes in einem `shared_ptr`, den der Handler kopiert?],
+  [Welche Fehler eines UDP-Sockets überspringt `receive`, welche beenden den Server, und warum?],
+  [Warum prüft `frame_stream::read` die Länge, bevor es den Puffer anlegt?],
+  [Warum muss `storage_` in `host` vor `replica_` deklariert sein?],
+  [Was würde passieren, wenn `tick_loop` nach einer Pause von zehn Sekunden alle verpassten Ticks nachholte?],
+  [Warum postet `flush` die Handler? Beschreibe, was ohne `asio::post` passieren könnte.],
+  [Wann meldet der Client `unavailable`, wann `outcome_unknown`? Was darf der Aufrufer jeweils tun?],
+)

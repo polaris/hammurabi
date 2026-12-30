@@ -1,0 +1,62 @@
+#import "../vorlage.typ": *
+
+= Glossar <anh-glossar>
+
+Die meisten Fachbegriffe zu Raft sind englisch, und viele Gespräche darüber auch. Die Tabelle nennt beide Wörter, sofern das Handbuch ein deutsches verwendet, und verweist auf das Kapitel, das den Begriff erklärt.
+
+#show table.cell.where(x: 0): set text(weight: "bold")
+
+#figure(
+  table(
+    columns: (1.9fr, 1.5fr, 4fr, 0.7fr),
+    table.header[Begriff][Englisch][Bedeutung][Kap.],
+    [Abgerissenes Ende], [torn write], [Ein Datensatz, den ein Absturz während des Schreibens unvollständig hinterlassen hat; er kann nur am Ende einer Datei stehen.], [10],
+    [Anker], [anchor], [In der Prüfung von Log Matching: der höchste Index, an dem zwei Logs einen Eintrag desselben Terms haben.], [12],
+    [AppendEntries], [], [Nachricht des Leaders, die Einträge überträgt und als Heartbeat dient.], [4],
+    [Candidate], [candidate], [Ein Server, der eine Wahl begonnen hat und Stimmen sammelt.], [3],
+    [Client-ID], [client id], [Die Kennung einer Session: der Log-Index ihres `register`-Eintrags.], [6],
+    [Commit-Index], [commit index], [Der höchste Index, von dem ein Server weiß, dass er committed ist.], [4],
+    [committed], [committed], [Ein Eintrag, der auf einer Mehrheit liegt und nie mehr verloren geht; nur Einträge des eigenen Terms werden durch Zählen committed.], [4],
+    [Completion Handler], [completion handler], [Die Funktion, die Asio aufruft, wenn eine asynchrone Operation fertig ist.], [11],
+    [Election Safety], [], [Höchstens ein Leader pro Term.], [5],
+    [Election Timeout], [election timeout], [Die zufällige Wartezeit, nach der ein Follower ohne Nachricht vom Leader eine Wahl beginnt; hier 15 bis 29 Ticks.], [3],
+    [Epoche], [epoch], [Ein Abschnitt eines Chaos-Tests von 50 bis 300 Ticks mit fester Fehlerlage.], [12],
+    [Follower], [follower], [Ein Server, der dem Leader folgt und auf Nachrichten nur antwortet.], [3],
+    [Frame], [frame], [Eine Nachricht auf einer TCP-Verbindung, mit ihrer Länge davor.], [11],
+    [Fuzzing], [fuzzing], [Testen mit Millionen zufällig veränderter Eingaben, gesteuert von der erreichten Abdeckung.], [12],
+    [Hard State], [hard state], [Term und Stimme eines Servers; beides muss gespeichert sein, bevor er darauf hin handelt.], [5],
+    [Heartbeat], [heartbeat], [Ein AppendEntries ohne neue Einträge, das die Follower vom Leben des Leaders überzeugt; hier alle 5 Ticks.], [3],
+    [Invariante], [invariant], [Eine Eigenschaft, die in jedem Zustand gelten muss, etwa Election Safety.], [12],
+    [Konsens], [consensus], [Die Einigung mehrerer Server auf einen Wert oder eine Folge von Werten trotz Ausfällen.], [2],
+    [Koroutine], [coroutine], [Eine Funktion, die an einem `co_await` pausieren und später weiterlaufen kann.], [11],
+    [Leader], [leader], [Der eine Server eines Terms, der Einträge annimmt und verteilt.], [3],
+    [Leader Append-Only], [], [Ein Leader überschreibt und löscht nie Einträge seines eigenen Logs.], [5],
+    [Leader Completeness], [], [Jeder committete Eintrag steht im Log jedes späteren Leaders.], [5],
+    [Lebendigkeit], [liveness], [Die Zusage, dass irgendwann etwas Gutes geschieht; Raft gibt sie nur unter zeitlichen Bedingungen.], [2],
+    [Linearisierbarkeit], [linearizability], [Jede Operation wirkt, als geschähe sie in einem Augenblick zwischen ihrem Start und ihrem Ende, auf einer einzigen Kopie.], [6],
+    [Linearisierungspunkt], [linearization point], [Der Augenblick, in dem eine Operation in einer linearisierbaren Ausführung wirkt.], [6],
+    [Log], [log], [Die Folge der Einträge eines Servers, nummeriert ab 1.], [4],
+    [Log Matching], [], [Haben zwei Logs an einem Index Einträge desselben Terms, sind sie bis dahin gleich.], [4],
+    [Mehrheit], [majority, quorum], [Mehr als die Hälfte der Server: $floor(n\/2) + 1$.], [2],
+    [No-op], [no-op], [Ein leerer Eintrag, den ein neuer Leader sofort anhängt, um ältere Einträge zu committen.], [4],
+    [PreVote], [pre-vote], [Eine unverbindliche Vorabfrage vor einer Wahl; nicht in hammurabi.], [14],
+    [ReadIndex], [read index], [Linearisierbares Lesen ohne Log-Eintrag: Der Leader merkt sich den Commit-Index und lässt sich sein Amt von einer Mehrheit bestätigen.], [6],
+    [Replica], [replica], [In hammurabi die Schicht, die Raft-Knoten und Zustandsmaschine verbindet.], [9],
+    [RequestVote], [], [Nachricht eines Candidates, die um eine Stimme bittet.], [3],
+    [Runde], [round], [Eine Nummer in jedem Heartbeat; eine Antwort mit ihr bestätigt das Amt des Leaders für Leseanfragen davor.], [6],
+    [Sans-I/O], [sans I/O], [Ein Entwurf, in dem die Logik keine Ein- und Ausgabe macht, sondern Ereignisse bekommt und sagt, was zu tun ist.], [7],
+    [Seed], [seed], [Die Zahl, aus der ein Zufallsgenerator seine Folge bildet; derselbe Seed ergibt denselben Lauf.], [12],
+    [Session], [session], [Die Gedächtnisstütze der Zustandsmaschine pro Client, damit eine wiederholte Anfrage nicht zweimal wirkt.], [6],
+    [Sicherheit], [safety], [Die Zusage, dass etwas Schlechtes nie geschieht; Raft gibt sie immer.], [2],
+    [Snapshot], [snapshot], [Der gespeicherte Zustand nach einem Index, der die Einträge davor ersetzt; nicht in hammurabi.], [14],
+    [State Machine Safety], [], [Alle Server wenden an jedem Index denselben Eintrag an.], [5],
+    [Störenfried], [disruptive server], [Ein zurückkehrender Server, dessen höherer Term einen gesunden Leader absetzt.], [5],
+    [Teilung], [partition], [Das Netz zerfällt in Gruppen, zwischen denen keine Nachricht durchkommt.], [12],
+    [Term], [term], [Eine fortlaufende Amtszeit mit höchstens einem Leader; dient als logische Uhr.], [3],
+    [Tick], [tick], [Die Zeiteinheit des Raft-Kerns, im Server 10 ms.], [3],
+    [Umschlag], [envelope], [Die Hülle jeder Raft-Nachricht mit Absender und Empfänger.], [9],
+    [Zustandsmaschine], [state machine], [Ein deterministisches Programm, das Befehle der Reihe nach ausführt; hier der Schlüssel-Wert-Speicher.], [2],
+    [Zustandsmaschinen-Replikation], [state machine replication], [Mehrere Kopien derselben deterministischen Zustandsmaschine führen dieselben Befehle in derselben Reihenfolge aus.], [2],
+  ),
+  caption: [Glossar.],
+) <tab-glossar>
