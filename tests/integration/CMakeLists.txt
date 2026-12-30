@@ -1,6 +1,7 @@
 include(Catch)
 
-add_executable(integration_tests host_tests.cpp
+add_executable(integration_tests client_protocol_tests.cpp
+                                 host_tests.cpp
                                  udp_transport_tests.cpp)
 
 target_link_libraries(integration_tests PRIVATE Catch2::Catch2WithMain hammurabi_net)

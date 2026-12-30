@@ -2464,10 +2464,38 @@ auto host::async_submit(const kv::request& request, CompletionToken&& token) {
   and ends. Nothing leaks except during a long network split without a new leader, which is bounded by the
   number of requests made in that time.
 
+Changes while building it:
+- **`frame_stream` instead of free functions.** A small class owns the socket and offers `read()` and
+  `write(payload)` as member coroutines. Free coroutines taking `tcp::socket&` would hold a reference across
+  suspension points, which is easy to get wrong (and clang-tidy's `avoid-reference-coroutine-parameters`
+  flags it). The client of step 7.4 uses the same class.
+- **Socket errors are values, not exceptions.** `read()` returns
+  `std::expected<std::vector<std::byte>, frame_error>` with `frame_error::closed` (hung up, broken, cancelled)
+  or `frame_error::too_large`; `write()` returns `bool`. The sketch above catches `std::system_error` around
+  the whole loop, but `submit` can throw a `std::system_error` too: a failed disk write. That catch would
+  swallow it, and the node would keep running with unknown state on disk. Now `serve_client` has no `catch`
+  at all and is spawned like the other loops: a disk error stops the server (section 5.7).
+- **`too_large`: answer, then hang up.** The rest of the frame is still in the stream and will not be read,
+  so the connection cannot continue. A malformed request inside a valid frame is answered with `malformed`,
+  and the connection stays usable.
+- **`async_submit` calls `replica_.submit` before it stores the handler**, so a disk error leaves no handler
+  waiting. It is a member template defined in `host.cpp` before its first use (its return type is deduced).
+- **`stop()` closes client connections too.** The host keeps them in
+  `std::map<std::uint64_t, std::shared_ptr<frame_stream>>`. A stopped host answers nothing, like a crashed
+  one; the client sees the connection close at once instead of waiting for its timeout.
+- `accept_loop` ends on `operation_aborted` (after `stop()`); other accept errors, such as "too many open
+  files", are logged and retried after 100 ms instead of stopping the node.
+- The host takes a bound, listening `tcp::acceptor` like the UDP transport. `main` builds it from the node's
+  client endpoint; a port that is taken ends the server with exit code 1.
+
 **Check:** `[integration]` test with three hosts:
 - Send a raw `put` frame to the leader → `ok`.
 - To a follower → `not_leader` with the leader's address.
 - A frame announcing 1 GB is rejected without allocating.
+
+Added while building it: a malformed request gets `malformed` and the connection stays usable;
+`frame_stream` keeps frame boundaries from 0 bytes up to `max_frame_bytes`; a header over the limit gives
+`too_large` without waiting for the payload; a peer that hangs up mid-frame gives `closed`.
 
 #### Step 7.4: `hammurabi-cli`
 
