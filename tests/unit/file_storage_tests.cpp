@@ -72,7 +72,7 @@ TEST_CASE("file: exactly one owner closes the descriptor", "[storage]") {
         CHECK(::fcntl(fd, F_GETFD) != -1); // still open: second owns it now
     }
     errno = 0;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2) is variadic
     CHECK(::fcntl(fd, F_GETFD) == -1); // closed when second was destroyed; the moved-from first did not close it
     CHECK(errno == EBADF);
 }

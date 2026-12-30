@@ -47,18 +47,29 @@ struct test_packet {
     bool operator==(const test_packet&) const = default;
 };
 
-// HAMMURABI_SEED=<n> replays a single seed; otherwise seeds 1…count.
-std::vector<std::uint64_t> chaos_seeds(std::uint64_t count = 50) {
-    if (const char* env = std::getenv("HAMMURABI_SEED")) {
-        const std::string_view text{env};
-        std::uint64_t seed = 0;
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), seed);
-        if (error != std::errc{} || end != text.data() + text.size()) {
-            throw std::invalid_argument(std::format("HAMMURABI_SEED is not a number: '{}'", text));
-        }
-        return {seed};
+// The number in environment variable name, if it is set.
+std::optional<std::uint64_t> number_from_environment(const char* name) {
+    const char* env = std::getenv(name);
+    if (env == nullptr) {
+        return std::nullopt;
     }
-    return std::views::iota(std::uint64_t{1}, count + 1) | std::ranges::to<std::vector>();
+    const std::string_view text{env};
+    std::uint64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size()) {
+        throw std::invalid_argument(std::format("{} is not a number: '{}'", name, text));
+    }
+    return value;
+}
+
+// HAMMURABI_SEED=<n> replays a single seed; HAMMURABI_SEEDS=<n> runs seeds 1…n (a long run, step 9.3);
+// otherwise seeds 1…count.
+std::vector<std::uint64_t> chaos_seeds(std::uint64_t count = 50) {
+    if (const auto seed = number_from_environment("HAMMURABI_SEED")) {
+        return {*seed};
+    }
+    const auto last = number_from_environment("HAMMURABI_SEEDS").value_or(count);
+    return std::views::iota(std::uint64_t{1}, last + 1) | std::ranges::to<std::vector>();
 }
 
 // A new fault configuration for one epoch: maybe a partition, plus some loss, duplication and delay.
@@ -598,7 +609,8 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     constexpr std::size_t size = 5;
     constexpr tick_t chaos_ticks = 5000;
 
-    // Fewer seeds than the election chaos test: checking Log Matching on every step makes each seed about 0.85 s.
+    // Fewer seeds than the election chaos test, to keep the suite fast: with Log Matching checked after every step, a
+    // seed takes about 0.15 s in a Debug build and 0.4 s with sanitizers. HAMMURABI_SEEDS runs more (step 9.3).
     const auto seed = GENERATE(from_range(chaos_seeds(20)));
     CAPTURE(seed);
 
