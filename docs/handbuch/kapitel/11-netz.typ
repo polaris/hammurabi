@@ -50,6 +50,10 @@ TCP liefert einen Strom von Bytes, keine Nachrichten. `frame_stream` setzt die G
 
 Die Länge wird geprüft, *bevor* Speicher reserviert wird: Ein Kopf, der ein Gigabyte ankündigt, kostet nichts. `async_read` ist erst fertig, wenn der Puffer voll ist oder ein Fehler auftritt; halbe Frames gibt es also nicht. Fehler kommen als Wert zurück (`frame_error::closed` oder `too_large`), denn ein Client, der auflegt, ist Alltag. `write` schickt Kopf und Nutzlast mit einem einzigen Aufruf, ohne sie erst in einen gemeinsamen Puffer zu kopieren.
 
+Nach dem ersten Fehler fasst `read` den Socket nicht mehr an und liefert sofort `closed` (Zeilen 26–30); die Lambda `fail` merkt sich den Fehler in `failed_`. Nach `too_large` steht der Rest des Frames noch im Strom, und ein weiteres Lesen hielte Nutzlast für einen Kopf. Nach dem Ende des Stroms käme ein zweites Lesen unter Linux nie zurück:
+
+#achtung[Unter Linux benutzt Asio epoll _flankengesteuert_: Der Kernel meldet nur Änderungen, etwa „jetzt sind Daten da“. Liefert ein Lesen 0 Bytes, schließt Asio daraus, dass nichts mehr da ist, und versucht das nächste Lesen erst nach der nächsten Meldung. Hat die Gegenseite aufgelegt, kommt keine mehr. Unter macOS mit kqueue versucht Asio jedes Lesen zuerst sofort und bekommt wieder das Ende des Stroms. Aufgefallen ist das erst im ersten CI-Lauf unter Linux: Ein Test las nach einem abgeschnittenen Frame ein zweites Mal und hing dort. `serve_client` und der Client lesen nach einem Fehler nie weiter; im Betrieb hing also nichts.]
+
 == Der Host im Detail
 
 @kap-architektur hat den Host als Ganzes gezeigt (@abb-host). Hier folgen die Einzelheiten.
@@ -208,6 +212,7 @@ Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. `--tick-ms` �
   [Warum hält `udp_transport::send` die Bytes in einem `shared_ptr`, den der Handler kopiert?],
   [Welche Fehler eines UDP-Sockets überspringt `receive`, welche beenden den Server, und warum?],
   [Warum prüft `frame_stream::read` die Länge, bevor es den Puffer anlegt?],
+  [Warum liefert `frame_stream::read` nach dem ersten Fehler sofort `closed`, ohne den Socket noch einmal zu lesen?],
   [Warum muss `storage_` in `host` vor `replica_` deklariert sein?],
   [Was würde passieren, wenn `tick_loop` nach einer Pause von zehn Sekunden alle verpassten Ticks nachholte?],
   [Warum postet `flush` die Handler? Beschreibe, was ohne `asio::post` passieren könnte.],

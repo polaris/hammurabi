@@ -2501,6 +2501,14 @@ Added while building it: a malformed request gets `malformed` and the connection
 `frame_stream` keeps frame boundaries from 0 bytes up to `max_frame_bytes`; a header over the limit gives
 `too_large` without waiting for the payload; a peer that hangs up mid-frame gives `closed`.
 
+**Correction, found by the first CI run on Linux (pull request #1, after step 9.3):** the test of a peer that hangs
+up mid-frame reads twice, and on Linux the second read never completed; the test failed after its 2-second timeout,
+while macOS passed it. Asio uses epoll edge-triggered: after a read of 0 bytes (end-of-file) it waits for the next
+readiness event before it tries again, and once the peer has hung up, none comes. With kqueue on macOS, Asio tries
+the read at once and gets end-of-file again. `frame_stream` now remembers its first error, and every later `read()`
+returns `closed` without touching the socket; after `too_large` the stream is out of step anyway. `serve_client` and
+the client never read after an error, so only the test hung.
+
 #### Step 7.4: `hammurabi-cli`
 
 **Goal:** A command-line client that finds the leader, retries safely and reports clear results.
@@ -2823,6 +2831,7 @@ Changes while building it:
   Debug build.
 - **Not done here:** GCC 14, Clang 19 on Linux and the fuzz job run only in GitHub Actions, which needs a push.
   Locally covered: Apple Clang (Debug), ASan + UBSan, clang-tidy, and the fuzzer of step 9.1 with Homebrew LLVM.
+  The first such run, for pull request #1, found a test of step 7.3 that hung on Linux; see the correction there.
 
 **Check:** All CI jobs green. The 1000-seed chaos run passes.
 
