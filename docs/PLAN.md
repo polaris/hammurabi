@@ -2533,9 +2533,37 @@ public:
 - `asio::cancel_after` attaches a timeout to a single operation. Without it, a coroutine would need a second
   timer racing the operation.
 
+Changes while building it:
+- **`execute` returns `std::expected<kv::result, client_error>`**, not `std::optional`. The caller must tell
+  "surely not executed" from "maybe executed": `client_error` is `unavailable`, `outcome_unknown`,
+  `too_large` or `protocol_error`. A write is `outcome_unknown` only if a whole request went out on some
+  attempt; until then nobody can have executed it. A `get` is never `outcome_unknown`, since it changes
+  nothing. `session_expired` also becomes `outcome_unknown`: the cluster forgot the session, so whether an
+  earlier attempt with a lost answer ran can no longer be known.
+- **One timeout per attempt, covering connect, write and read.** `frame_stream` hides its completion tokens,
+  so the attempt runs as its own coroutine:
+  `co_await co_spawn(executor, try_server(...), cancel_after(timeout, as_tuple(use_awaitable)))`. When the
+  timer fires, the cancellation reaches whatever the attempt waits for at that moment. If it fires between two
+  operations, the next `co_await` throws `operation_aborted` (Asio's `throw_if_cancelled` default);
+  `try_server` catches exactly that error.
+- The constructor takes parsed endpoints and `client_options{timeout = 5 s, attempt_timeout = 500 ms,
+  retry_pause = 50 ms}`. A `not_leader` with an address is followed at once; without one, or after a failed
+  attempt, the client pauses briefly and goes on round-robin. The server that answered last is tried first
+  next time.
+- A one-shot CLI registers once per write; the session it leaves behind is evicted eventually (section 5.8).
+- `payload_bytes(op)` moved into `replica.h`, so the CLI checks sizes with the server's rule. Too large is a
+  usage error (CLI11 code 105), like a malformed `--servers`. `cas` without `--expect`/`--expect-absent`
+  is one too.
+- The CLI prints the value for `get` and `ok` for writes; `not found` and `cas failed: …` go to stderr with
+  exit code 1. Options `--timeout-ms` and `--verbose` (logs every attempt).
+
 **Check:** `[integration]` test runs `client::execute` against three in-process hosts: put/get/delete/cas,
 including stopping the leader host in the middle (the client must succeed via the new leader). Manually: three
 servers plus `hammurabi-cli put a 1 && hammurabi-cli get a`.
+
+Added while building it: no reachable server gives `unavailable` for writes and gets; against a fake server
+that answers the registration and then swallows everything, a write gives `outcome_unknown` and a get
+`unavailable`.
 
 #### Step 7.5: Cluster script and smoke test
 

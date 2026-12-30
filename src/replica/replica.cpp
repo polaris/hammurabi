@@ -22,8 +22,6 @@
 
 namespace hammurabi {
 
-namespace {
-
 std::size_t payload_bytes(const kv::operation& op) {
     return std::visit(
         overloaded{
@@ -35,6 +33,8 @@ std::size_t payload_bytes(const kv::operation& op) {
         },
         op);
 }
+
+namespace {
 
 // The session rules of section 5.8. The decoder only checks shape, so these are checked here,
 // before anything reaches the log.

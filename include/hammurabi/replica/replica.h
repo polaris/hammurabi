@@ -22,6 +22,9 @@ using request_id = std::uint64_t; // chosen by the host; identifies the waiting 
 // Key and value bytes per request, so every command fits into one UDP datagram (section 5.6).
 inline constexpr std::size_t max_payload_bytes = 1024;
 
+// The bytes of an operation that count against max_payload_bytes. Public so that a client can check before sending.
+[[nodiscard]] std::size_t payload_bytes(const kv::operation& op);
+
 struct replica_output {
     std::vector<raft::envelope> messages;
     std::vector<std::pair<request_id, kv::response>> responses;
