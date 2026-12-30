@@ -1123,3 +1123,198 @@ TEST_CASE("a batch stays within max_append_bytes but always holds at least one e
         REQUIRE(first_batch({command(fill), command(fill), command(1)}) == std::vector{command(fill), command(fill)});
     }
 }
+
+// ReadIndex (step 8.1). In these tests node 1 of {1, 2, 3} leads term 1, made leader by elect().
+
+namespace {
+
+// node's answer from a peer, as the leader sees it: success or not, for the given round.
+envelope reply_from(node_id peer, const node& leader, std::uint64_t round, bool success = true) {
+    return envelope{.from = peer,
+                    .to = leader.id(),
+                    .msg = append_entries_reply{.term = leader.current_term(),
+                                                .success = success,
+                                                .match_index = success ? leader.log().size() : 0,
+                                                .last_log_index = leader.log().size(),
+                                                .round = round}};
+}
+
+// The round that the leader's append_entries in these messages carry; fails unless they all carry the same one.
+std::uint64_t round_of(const std::vector<envelope>& messages) {
+    REQUIRE_FALSE(messages.empty());
+    const auto round = std::get<append_entries>(messages.front().msg).round;
+    for (const auto& env : messages) {
+        REQUIRE(std::get<append_entries>(env.msg).round == round);
+    }
+    return round;
+}
+
+// Elects node 1 and lets node 2 acknowledge the no-op, so that an entry of the current term is committed.
+void elect_and_commit(node& n) {
+    elect(n);
+    n.receive(reply_from(2, n, 0));
+    REQUIRE(n.commit_index() == n.log().size());
+    (void)n.take_output();
+}
+
+} // namespace
+
+TEST_CASE("read_index: a one-node cluster confirms a read at once", "[read_index]") {
+    memory_storage store;
+    node n{make_config(1, {1}), &store};
+    REQUIRE(ticks_until_election(n) != -1);
+    REQUIRE(n.current_role() == role::leader);
+    (void)n.take_output();
+
+    REQUIRE(n.request_read(7).has_value());
+    CHECK(n.take_output().reads_ready == std::vector<read_id>{7});
+}
+
+TEST_CASE("read_index: a follower refuses a read and names the leader", "[read_index]") {
+    memory_storage store1, store2, store3;
+    std::vector<node> nodes = {
+        node{make_config(1, {1, 2, 3}, 42), &store1},
+        node{make_config(2, {1, 2, 3}, 67), &store2},
+        node{make_config(3, {1, 2, 3}, 12), &store3},
+    };
+    const auto sl = ticks_until_stable_leader(nodes);
+    const auto refused = nodes[sl.followers[0]].request_read(1);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().leader_hint == nodes[sl.leader].id());
+}
+
+TEST_CASE("read_index: a read is confirmed only by a majority that echoes its round", "[read_index]") {
+    memory_storage store;
+    node n{make_config(1, {1, 2, 3}), &store};
+    elect_and_commit(n);
+
+    REQUIRE(n.request_read(5).has_value());
+    auto out = n.take_output();
+    CHECK(out.reads_ready.empty()); // only the leader itself so far: 1 of 3
+    REQUIRE(out.messages.size() == 2);
+    const auto round = round_of(out.messages); // a heartbeat round goes out at once, not at the next tick
+
+    SECTION("an echo of an older round confirms nothing") {
+        n.receive(reply_from(2, n, round - 1));
+        CHECK(n.take_output().reads_ready.empty());
+    }
+
+    SECTION("the echo of its round from one peer makes a majority") {
+        n.receive(reply_from(2, n, round));
+        CHECK(n.take_output().reads_ready == std::vector<read_id>{5});
+    }
+
+    SECTION("a rejection counts as well: the peer still accepted the leader in this term") {
+        n.receive(reply_from(3, n, round, false));
+        CHECK(n.take_output().reads_ready == std::vector<read_id>{5});
+    }
+
+    SECTION("a later round confirms earlier reads too, in order") {
+        REQUIRE(n.request_read(6).has_value());
+        const auto later = round_of(n.take_output().messages);
+        REQUIRE(later > round);
+        n.receive(reply_from(2, n, later));
+        CHECK(n.take_output().reads_ready == std::vector<read_id>{5, 6});
+    }
+}
+
+TEST_CASE("read_index: a new leader's read waits until an entry of its term is committed", "[read_index]") {
+    memory_storage store;
+    node n{make_config(1, {1, 2, 3}), &store};
+    elect(n); // the no-op is in the log, but not committed
+
+    REQUIRE(n.request_read(5).has_value());
+    auto out = n.take_output();
+    CHECK(out.reads_ready.empty());
+    CHECK(out.messages.empty()); // no round yet: its commit index may be behind the previous leader's
+
+    // Node 2 acknowledges the no-op, which commits it. Only now does the read get its round.
+    n.receive(reply_from(2, n, 0));
+    out = n.take_output();
+    CHECK(out.committed.size() == 1);
+    CHECK(out.reads_ready.empty()); // node 2 echoed round 0, from before the read's round
+    const auto round =
+        round_of(out.messages |
+                 std::views::filter([](const envelope& env) { return std::get<append_entries>(env.msg).round > 0; }) |
+                 std::ranges::to<std::vector>());
+
+    n.receive(reply_from(3, n, round));
+    CHECK(n.take_output().reads_ready == std::vector<read_id>{5});
+}
+
+TEST_CASE("read_index: a leader that steps down fails its waiting reads", "[read_index]") {
+    memory_storage store;
+    node n{make_config(1, {1, 2, 3}), &store};
+
+    SECTION("reads waiting for a round") {
+        elect_and_commit(n);
+        REQUIRE(n.request_read(5).has_value());
+        REQUIRE(n.request_read(6).has_value());
+    }
+    SECTION("a read waiting for the first commit of the term") {
+        elect(n);
+        REQUIRE(n.request_read(5).has_value());
+        REQUIRE(n.request_read(6).has_value());
+    }
+    (void)n.take_output();
+
+    // A candidate of a later term: node 1 adopts the term and becomes follower.
+    n.receive(envelope{.from = 3,
+                       .to = 1,
+                       .msg = request_vote{.term = n.current_term() + 1,
+                                           .last_log_index = n.log().size(),
+                                           .last_log_term = n.current_term()}});
+    REQUIRE(n.current_role() == role::follower);
+    const auto out = n.take_output();
+    CHECK(out.reads_failed == std::vector<read_id>{5, 6});
+    CHECK(out.reads_ready.empty());
+}
+
+TEST_CASE("read_index: a leader cut off from the majority never confirms a read", "[read_index]") {
+    std::vector<memory_storage> stores(5);
+    std::vector<node> nodes;
+    for (node_id id = 1; id <= 5; ++id) {
+        nodes.emplace_back(make_config(id, {1, 2, 3, 4, 5}, std::uint64_t{id} * 7), &stores[id - 1]);
+    }
+    const auto sl = ticks_until_stable_leader(nodes);
+    auto& old_leader = nodes[sl.leader];
+    REQUIRE(old_leader.request_read(1).has_value());
+
+    // Everything to and from the old leader is lost. The others elect a new leader in a higher term, while the old
+    // one still believes it leads: its read must stay unconfirmed all the while.
+    const auto cut_off = old_leader.id();
+    std::vector<read_id> ready;
+    std::vector<read_id> failed;
+    const auto run = [&](int ticks, bool partitioned) {
+        for (int i = 0; i < ticks; ++i) {
+            for (auto& n : nodes) {
+                n.tick();
+            }
+            std::vector<envelope> in_flight;
+            for (auto& n : nodes) {
+                auto out = n.take_output();
+                if (n.id() == cut_off) {
+                    ready.insert(ready.end(), out.reads_ready.begin(), out.reads_ready.end());
+                    failed.insert(failed.end(), out.reads_failed.begin(), out.reads_failed.end());
+                }
+                in_flight.insert(in_flight.end(), out.messages.begin(), out.messages.end());
+            }
+            for (const auto& env : in_flight) {
+                if (!partitioned || (env.from != cut_off && env.to != cut_off)) {
+                    nodes[env.to - 1].receive(env);
+                }
+            }
+        }
+    };
+
+    run(200, true);
+    CHECK(ready.empty());
+    CHECK(old_leader.current_role() == role::leader); // it does not know yet
+    const auto others_have_a_leader = std::ranges::any_of(
+        nodes, [cut_off](const node& n) { return n.id() != cut_off && n.current_role() == role::leader; });
+    CHECK(others_have_a_leader);
+
+    run(50, false); // healed: the old leader hears the higher term, steps down and fails the read
+    CHECK(ready.empty());
+    CHECK(failed == std::vector<read_id>{1});
+}

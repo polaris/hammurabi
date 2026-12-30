@@ -5,6 +5,7 @@
 #include <hammurabi/raft/types.h>
 
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <map>
 #include <optional>
@@ -73,9 +74,16 @@ struct not_leader {
 
 struct command_too_large {};
 
+using read_id = std::uint64_t; // chosen by the caller of request_read; names one read
+
 struct output {
     std::vector<envelope> messages{};
     std::vector<std::pair<log_index, log_entry>> committed{};
+    // Reads that may now be answered from the state machine (ReadIndex, section 5.9). They come after committed on
+    // purpose: apply those entries first, then answer these reads. This order is part of the contract.
+    std::vector<read_id> reads_ready{};
+    // Reads this node can no longer confirm, because it stopped being leader. Answer them with not_leader.
+    std::vector<read_id> reads_failed{};
 };
 
 class node {
@@ -86,6 +94,9 @@ public:
     void receive(const envelope& env);
     [[nodiscard]] std::expected<log_index, std::variant<not_leader, command_too_large>>
     propose(std::vector<std::byte> command);
+    // Asks to confirm that a read now would be linearizable, without writing to the log. The id comes back in
+    // reads_ready once a majority has confirmed this node's leadership and the state machine has caught up.
+    [[nodiscard]] std::expected<void, not_leader> request_read(read_id id);
     [[nodiscard]] output take_output();
 
     [[nodiscard]] role current_role() const;
@@ -102,9 +113,18 @@ private:
     struct candidate_state {
         std::set<node_id> votes;
     };
+    struct pending_read {
+        read_id id;
+        log_index read_index; // the commit index when the read arrived
+        std::uint64_t round;  // confirmed once a majority has echoed this heartbeat round or a later one
+    };
     struct leader_state {
         std::map<node_id, log_index> next_index;
         std::map<node_id, log_index> match_index;
+        std::map<node_id, std::uint64_t> acked_round; // the highest round each peer echoed in this term
+        std::uint64_t round = 0;                      // goes out with every append_entries
+        std::vector<read_id> reads_before_commit;     // wait until an entry of this term is committed
+        std::deque<pending_read> reads;               // in arrival order: rounds and read indexes only grow
     };
 
     void handle(node_id from, const request_vote& m);
@@ -134,6 +154,9 @@ private:
     void append_to_log(std::span<const log_entry> entries); // persisted, then added to log_
     void advance_commit_index(log_index index);
     void maybe_advance_commit();
+    void start_reads(std::span<const read_id> ids); // one new round for all of them, sent right away
+    [[nodiscard]] bool confirmed(const leader_state& leader, std::uint64_t round) const;
+    void fail_reads(); // when leadership ends
 
     config cfg_;
     storage* storage_;

@@ -63,7 +63,9 @@ TEST_CASE("round trip for append entries", "[raft][codec]") {
             .to = 2,
             .msg = append_entries{.term = 3,
                                   .entries = {{.term = 3, .kind = entry_kind::noop},
-                                              {.term = 3, .kind = entry_kind::command, .data = {std::byte(0xff)}}}}};
+                                              {.term = 3, .kind = entry_kind::command, .data = {std::byte(0xff)}}},
+                                  .leader_commit = 2,
+                                  .round = 9}};
         CHECK(a == decode_envelope(encode(a)));
     }
 }
@@ -71,10 +73,10 @@ TEST_CASE("round trip for append entries", "[raft][codec]") {
 TEST_CASE("round trip for append entries reply", "[raft][codec]") {
     using namespace hammurabi::raft;
 
-    const auto a =
-        envelope{.from = 1,
-                 .to = 2,
-                 .msg = append_entries_reply{.term = 42, .success = false, .match_index = 123, .last_log_index = 67}};
+    const auto a = envelope{.from = 1,
+                            .to = 2,
+                            .msg = append_entries_reply{
+                                .term = 42, .success = false, .match_index = 123, .last_log_index = 67, .round = 9}};
 
     CHECK(a == decode_envelope(encode(a)));
 }

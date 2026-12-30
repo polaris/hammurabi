@@ -13,7 +13,7 @@
 
 namespace hammurabi::raft {
 
-inline constexpr std::uint8_t wire_version = 1;
+inline constexpr std::uint8_t wire_version = 2; // 2: append_entries and its reply carry a round (step 8.1)
 
 enum class message_type : std::uint8_t {
     request_vote = 1,

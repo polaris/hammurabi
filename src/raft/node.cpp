@@ -78,12 +78,13 @@ void node::reject_stale(node_id from, const request_vote& /*m*/) {
 
 void node::reject_stale(node_id /*from*/, const request_vote_reply& /*m*/) {} // a reply from an old term: drop
 
-void node::reject_stale(node_id from, const append_entries& /*m*/) {
+void node::reject_stale(node_id from, const append_entries& m) {
     send(from, append_entries_reply{
                    .term = hard_.term,
                    .success = false,
                    .match_index = 0,
                    .last_log_index = last_log_index(),
+                   .round = m.round,
                });
 }
 
@@ -122,6 +123,7 @@ void node::handle(node_id from, const append_entries& m) {
                        .success = false,
                        .match_index = 0,
                        .last_log_index = last_log_index(),
+                       .round = m.round, // a "no" still confirms the leader: it is an answer in this term
                    });
         return;
     }
@@ -149,6 +151,7 @@ void node::handle(node_id from, const append_entries& m) {
                    .success = true,
                    .match_index = last_verified,
                    .last_log_index = last_log_index(),
+                   .round = m.round,
                });
 }
 
@@ -178,6 +181,10 @@ void node::handle(node_id from, const append_entries_reply& m) {
     if (it == leader->match_index.end()) {
         return;
     }
+    // Success or not, the reply proves that this peer accepted us as leader of this term when it sent it. The
+    // round says when that was: only rounds sent after a read arrived can confirm that read.
+    auto& acked = leader->acked_round[from];
+    acked = std::max(acked, m.round);
     if (m.success) {
         // only on progress: a duplicate reply must not trigger another send
         if (m.match_index > it->second) {
@@ -205,6 +212,53 @@ void node::maybe_advance_commit() {
     const log_index candidate = matched[majority() - 1]; // stored on at least a majority
     if (candidate > commit_index_ && term_at(candidate) == hard_.term) {
         commit_index_ = candidate; // §5.4.2: count only current-term entries
+        auto& leader_now = std::get<leader_state>(role_);
+        if (!leader_now.reads_before_commit.empty()) {
+            const auto waiting = std::exchange(leader_now.reads_before_commit, {});
+            start_reads(waiting);
+        }
+    }
+}
+
+std::expected<void, not_leader> node::request_read(read_id id) {
+    auto* leader = std::get_if<leader_state>(&role_);
+    if (leader == nullptr) {
+        return std::unexpected{not_leader{.leader_hint = leader_hint()}};
+    }
+    if (term_at(commit_index_) != hard_.term) {
+        // A new leader's commit index may still be behind its predecessor's (section 5.9). Once an entry of this
+        // term is committed, usually our no-op a moment from now, everything committed before is known.
+        leader->reads_before_commit.push_back(id);
+        return {};
+    }
+    start_reads(std::span{&id, 1});
+    return {};
+}
+
+void node::start_reads(std::span<const read_id> ids) {
+    auto& leader = std::get<leader_state>(role_);
+    const auto round = ++leader.round;
+    for (const auto id : ids) {
+        leader.reads.push_back(pending_read{.id = id, .read_index = commit_index_, .round = round});
+    }
+    broadcast_append_entries(); // the round goes out now, not at the next heartbeat
+}
+
+bool node::confirmed(const leader_state& leader, std::uint64_t round) const {
+    const auto acked =
+        std::ranges::count_if(leader.acked_round, [round](const auto& peer) { return peer.second >= round; });
+    return 1 + static_cast<std::size_t>(acked) >= majority(); // 1: the leader itself
+}
+
+void node::fail_reads() {
+    auto* leader = std::get_if<leader_state>(&role_);
+    if (leader == nullptr) {
+        return;
+    }
+    out_.reads_failed.insert(out_.reads_failed.end(), leader->reads_before_commit.begin(),
+                             leader->reads_before_commit.end());
+    for (const auto& read : leader->reads) {
+        out_.reads_failed.push_back(read.id);
     }
 }
 
@@ -243,6 +297,7 @@ void node::send_append_entries(node_id peer) {
         .prev_log_term = term_at(prev_log_index),
         .entries = batch | std::ranges::to<std::vector>(),
         .leader_commit = commit_index_,
+        .round = std::get<leader_state>(role_).round,
     };
     send(peer, std::move(msg));
 }
@@ -263,6 +318,16 @@ output node::take_output() {
         out_.committed.emplace_back(i, entry);
     }
     handed_out_ = commit_index_;
+
+    if (auto* leader = std::get_if<leader_state>(&role_)) {
+        // In order: a later read has a later round and a read index at least as high, so the first read that is
+        // not ready holds up the rest.
+        while (!leader->reads.empty() && confirmed(*leader, leader->reads.front().round) &&
+               leader->reads.front().read_index <= handed_out_) {
+            out_.reads_ready.push_back(leader->reads.front().id);
+            leader->reads.pop_front();
+        }
+    }
     return std::exchange(out_, {});
 }
 
@@ -303,6 +368,7 @@ void node::adopt_term(term_t term) {
 }
 
 void node::become_follower(std::optional<node_id> leader) {
+    fail_reads(); // a former leader can no longer confirm them; the client may ask the new one
     reset_election_timer();
     role_ = follower_state{.leader = leader};
 }

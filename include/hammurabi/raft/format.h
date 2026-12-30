@@ -33,16 +33,16 @@ struct std::formatter<hammurabi::raft::request_vote_reply> : hammurabi::raft::de
 template<>
 struct std::formatter<hammurabi::raft::append_entries> : hammurabi::raft::detail::no_spec_formatter {
     auto format(const hammurabi::raft::append_entries& m, std::format_context& ctx) const {
-        return std::format_to(ctx.out(), "AppendEntries{{term={}, prev={}/{}, entries={}, commit={}}}", m.term,
-                              m.prev_log_index, m.prev_log_term, m.entries.size(), m.leader_commit);
+        return std::format_to(ctx.out(), "AppendEntries{{term={}, prev={}/{}, entries={}, commit={}, round={}}}",
+                              m.term, m.prev_log_index, m.prev_log_term, m.entries.size(), m.leader_commit, m.round);
     }
 };
 
 template<>
 struct std::formatter<hammurabi::raft::append_entries_reply> : hammurabi::raft::detail::no_spec_formatter {
     auto format(const hammurabi::raft::append_entries_reply& m, std::format_context& ctx) const {
-        return std::format_to(ctx.out(), "AppendEntriesReply{{term={}, {}, match={}, last={}}}", m.term,
-                              m.success ? "ok" : "rejected", m.match_index, m.last_log_index);
+        return std::format_to(ctx.out(), "AppendEntriesReply{{term={}, {}, match={}, last={}, round={}}}", m.term,
+                              m.success ? "ok" : "rejected", m.match_index, m.last_log_index, m.round);
     }
 };
 

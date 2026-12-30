@@ -33,6 +33,7 @@ void write(wire::writer& w, const append_entries& m) {
         write(w, entry);
     }
     w.u64(m.leader_commit);
+    w.u64(m.round);
 }
 
 void write(wire::writer& w, const append_entries_reply& m) {
@@ -40,6 +41,7 @@ void write(wire::writer& w, const append_entries_reply& m) {
     w.boolean(m.success);
     w.u64(m.match_index);
     w.u64(m.last_log_index);
+    w.u64(m.round);
 }
 
 request_vote read_request_vote(wire::reader& r) {
@@ -85,12 +87,13 @@ append_entries read_append_entries(wire::reader& r) {
                           .prev_log_index = r.u64(),
                           .prev_log_term = r.u64(),
                           .entries = read_entries(r),
-                          .leader_commit = r.u64()};
+                          .leader_commit = r.u64(),
+                          .round = r.u64()};
 }
 
 append_entries_reply read_append_entries_reply(wire::reader& r) {
     return append_entries_reply{
-        .term = r.u64(), .success = r.boolean(), .match_index = r.u64(), .last_log_index = r.u64()};
+        .term = r.u64(), .success = r.boolean(), .match_index = r.u64(), .last_log_index = r.u64(), .round = r.u64()};
 }
 
 constexpr message_type type_of(const request_vote&) {
