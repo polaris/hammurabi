@@ -90,6 +90,18 @@ void replica::submit(request_id id, const kv::request& req) {
         out_.responses.emplace_back(id, kv::rejection::too_large);
         return;
     }
+    // A get without a session needs no log entry: ReadIndex confirms that answering it from our own state machine
+    // is linearizable (section 5.9). A get inside a session still goes through the log, so that it uses up its
+    // sequence number like every other request of that session.
+    if (const auto* get = std::get_if<kv::get>(&req.op); get != nullptr && req.client_id == 0) {
+        const auto read = next_read_id_++;
+        if (const auto accepted = node_.request_read(read); !accepted) {
+            out_.responses.emplace_back(id, to_response(accepted.error()));
+            return;
+        }
+        reads_.emplace(read, waiting_read{.id = id, .op = *get});
+        return;
+    }
     // The log format, not the client format: same fields, but no version byte.
     const auto index =
         node_.propose(kv::encode(kv::command{.client_id = req.client_id, .sequence = req.sequence, .op = req.op}));
@@ -136,6 +148,25 @@ replica_output replica::take_output() {
             out_.responses.emplace_back(waiting->second.id, redirect()); // overwritten by another leader
         }
         pending_.erase(waiting);
+    }
+
+    // Reads after the loop above: the node lists a read as ready once the entries up to its read index are handed
+    // out, and those have just been applied.
+    for (const auto read : raft_out.reads_ready) {
+        const auto waiting = reads_.find(read);
+        if (waiting == reads_.end()) {
+            continue; // cannot happen: every read id comes from submit()
+        }
+        out_.responses.emplace_back(waiting->second.id, machine_.read(waiting->second.op));
+        reads_.erase(waiting);
+    }
+    for (const auto read : raft_out.reads_failed) { // this node stopped leading before it could confirm them
+        const auto waiting = reads_.find(read);
+        if (waiting == reads_.end()) {
+            continue;
+        }
+        out_.responses.emplace_back(waiting->second.id, redirect());
+        reads_.erase(waiting);
     }
 
     out_.committed.insert(out_.committed.end(), std::make_move_iterator(raft_out.committed.begin()),
