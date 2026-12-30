@@ -1838,39 +1838,155 @@ trips, every truncation, trailing bytes, golden bytes.
 **Goal:** The simulation runs clients that behave like the real CLI (register, retry, follow leader hints)
 and records what every operation saw and when.
 
-**Build:**
-- `sim::cluster` now holds `replica`s instead of bare nodes.
-- A second `network<client_packet>` carries requests and responses, so they too can be lost, delayed and
-  duplicated. `client_packet` must satisfy the `routable` concept: `from` and `to` have the same ordered type.
-- `sim::client` is a small state machine:
-  1. Register.
-  2. Then repeatedly pick a random operation on a few keys, send it, wait up to N ticks, and retry (same
-     sequence number) at the hinted leader or the next node.
-  3. Give up after M ticks and record the outcome as **unknown**.
-- Every operation is recorded as `{client, operation, result or unknown, call_tick, return_tick}`.
+**Build, part 1: the cluster runs replicas.**
+- `sim::cluster` now holds `replica`s instead of bare nodes; `hammurabi_sim` links `hammurabi_replica`. The
+  client addresses of the nodes are `"n1"`, `"n2"`, …
+- `replica_output` gains `committed`: after applying, the replica passes the node's committed entries on. The
+  invariant checker needs them (State Machine Safety, step 4.5); the host in phase 7 ignores them.
+- `cluster::node(id)` becomes `const`: tests only read roles, terms and logs. A test hands a request to a node
+  with `cluster::submit(id, request)`; the answer is dropped.
+- The chaos test of step 4.5 can no longer propose raw bytes: the replica treats a committed entry that is not
+  a `kv::command` as corruption and throws. It submits sessionless `get`s with distinct keys instead
+  (`client_id = 0` is allowed for `get`), so every entry is still distinct.
+- `kv::state_machine` gets a defaulted `operator==` (data and sessions), so a test can check that all copies
+  agree.
 
-**Why this way:** "Unknown" is a real outcome in distributed systems: the client cannot know whether a timed-out
-write took effect. The checker in the next step must handle it. Recording real tick times lets the checker
-know which operations overlapped in time.
+**Build, part 2: the client network.**
 
-**Check:** `[sim]` test: with 3 clients and no faults, every operation completes and the final values agree on
-all nodes.
+```cpp
+namespace hammurabi::sim {
+// Nodes and clients share one address space in the client network.
+struct endpoint {
+    enum class kind : std::uint8_t { node, client };
+    kind role = kind::node;
+    std::uint32_t id = 0;
+    static constexpr endpoint node(raft::node_id id) { return {.role = kind::node, .id = id}; }
+    static constexpr endpoint client(std::uint32_t id) { return {.role = kind::client, .id = id}; }
+    auto operator<=>(const endpoint&) const = default;
+};
+
+struct client_packet {
+    endpoint from;
+    endpoint to;
+    std::uint64_t op_number = 0;   // correlation, simulation only (see part 3)
+    std::variant<kv::request, kv::response> body{};
+};
+}
+```
+
+- A second `network<client_packet>` (`cluster::client_net()`) carries requests and responses, so they too can
+  be lost, delayed and duplicated.
+- The body is typed, not encoded: the client format is covered by the `[protocol]` tests already.
+- The cluster plays the **host** of phase 7. For a request packet it picks a fresh `request_id`, remembers
+  `request_id → (client, op_number)` and calls `submit`. When the replica answers, the cluster sends the
+  response back with the same `op_number` and forgets the route: the replica answers every request exactly once.
+
+`step()` keeps one fixed order:
+1. Advance the clock; deliver Raft packets to the replicas.
+2. Deliver client packets: to a replica (through `submit`) or to a client.
+3. In id order, tick each replica and distribute its output: messages to the Raft network, committed entries to
+   the invariant checker, responses to the client network.
+4. In id order, tick each client and send its requests.
+5. Check the invariants.
+
+**Build, part 3: the client.** `tests/sim/client.{h,cpp}`, without I/O like everything else:
+
+```cpp
+struct client_config {
+    tick_t retry_after = 30;        // N: no answer → send the same request to the next node
+    tick_t give_up_after = 500;     // M: record the operation as unknown
+    tick_t no_leader_backoff = 5;   // not_leader without a hint: wait, then try the next node
+    tick_t max_think = 5;           // pause between operations: 0…max_think ticks
+    std::size_t operations = 20;    // then the client is done
+    std::size_t keys = 3;           // operates on "k0", "k1", …
+};
+
+class client {
+public:
+    client(std::uint32_t id, std::map<std::string, raft::node_id> nodes, std::uint64_t seed, client_config cfg);
+    void tick(tick_t now);
+    void receive(const client_packet& packet, tick_t now);
+    [[nodiscard]] std::vector<client_packet> take_output();
+    [[nodiscard]] const std::vector<recorded_op>& history() const;
+    [[nodiscard]] bool done() const;
+};
+```
+
+What the client does:
+1. Register (`client_id = 0`, `sequence = 0`). The answer `registered{id}` opens the session.
+2. Then repeatedly, after a random think time: pick a random operation on a random key, number it
+   (`sequence + 1`) and send it to the current node. `get`, `put`, `remove` and `cas` are equally likely.
+   Written values are unique (`"c2.17"`: client 2, operation 17), so the checker of step 5.4 can tell writes
+   apart. `cas` expects the value this client last saw for the key.
+3. Answers:
+   - `result`: record it; the operation is done.
+   - `not_leader` with a hint: send the same request to the hinted node at once. Without a hint: wait
+     `no_leader_backoff` ticks, then try the next node.
+   - `session_expired`: record **unknown**, because an earlier attempt may have run before the session was
+     evicted (section 5.8). Then register again.
+   - `malformed`, `too_large`: the client itself is broken; throw.
+4. No answer within `retry_after`: send the **same** request (same sequence number) to the next node.
+5. No answer within `give_up_after` of the first send: record **unknown** and register again. Continuing with
+   the next sequence number is not possible: if the request never ran, that leaves a gap, and the state machine
+   answers a gap with `malformed`. Giving up on a registration records nothing; the client registers anew.
+
+**Correlation.** Every operation, registrations included, gets a client-local `op_number`. The packet carries
+it and the cluster echoes it. The client ignores answers with any other number. Without it, duplicates break
+the history: the duplicated answer to operation 5 arrives after operation 6 was sent, and the client takes it
+for the answer to 6. An answer to *any* attempt of the current operation is accepted, since deduplication makes
+them all the same. Over TCP in phase 7 this is not needed: one connection carries one request.
+
+**Recording.** `tests/sim/history.h`, which step 5.4 builds on:
+
+```cpp
+inline constexpr tick_t never = std::numeric_limits<tick_t>::max();
+
+struct recorded_op {
+    std::uint32_t client = 0;
+    kv::operation op{};
+    std::optional<kv::result> result{};   // nullopt = outcome unknown
+    tick_t call = 0;                      // first send
+    tick_t ret = 0;                       // answer received; never if unknown
+    bool operator==(const recorded_op&) const = default;
+};
+```
+
+Registrations are not recorded: they are not operations on the data. `cluster::add_client(cfg)` adds a client,
+`cluster::operations()` returns the recorded operations of all clients, ordered by call tick.
+
+**Why this way:**
+- "Unknown" is a real outcome in distributed systems: the client cannot know whether a timed-out write took
+  effect. The checker in the next step must handle it. Recording real tick times lets the checker know which
+  operations overlapped in time.
+- The client is sans-I/O like the replica, so it can be tested alone with hand-made packets before it runs
+  inside the cluster.
+- With the cluster as host, the simulation drives the real `submit()`/`take_output()` path, as step 5.1
+  promised.
+- Unique values cost nothing and make every `get` point at exactly one write.
+
+**C++ notes:** `auto operator<=>(const endpoint&) const = default;` generates all six comparisons, memberwise in
+declaration order (`role` first, then `id`). That satisfies `std::totally_ordered`, and so `routable`.
+
+**Check:** `[sim]` tests:
+- The client alone, with hand-made packets: it registers first and numbers its requests from 1; after
+  `retry_after` it sends the same request to the next node; it follows a hint at once and waits after a
+  `not_leader` without one; it ignores answers with an old `op_number`; after `give_up_after` it records unknown
+  (`ret = never`) and registers again; `session_expired` is recorded as unknown; `malformed` throws.
+- The chaos test of step 4.5 still passes, with submitted `get`s.
+- Three clients, no faults: every operation completes (none unknown), `call ≤ ret`, and once every node has
+  caught up, all state machines are equal.
+- Loss and duplication on the client network only: retries still complete every operation, and the state
+  machines are equal.
+- The same seed gives the same recorded history.
 
 #### Step 5.4: The linearizability checker
 
 **Goal:** A function that decides whether a recorded history could have come from a single, correct copy of
 the data.
 
-**Build:** `tests/sim/linearizability.{h,cpp}`:
+**Build:** `tests/sim/linearizability.{h,cpp}`, on top of `recorded_op` from step 5.3 (`tests/sim/history.h`):
 
 ```cpp
-struct recorded_op {
-    int client;
-    kv::operation op;
-    std::optional<kv::result> result;  // nullopt = outcome unknown
-    tick_t call;
-    tick_t ret;                        // max value if unknown
-};
 [[nodiscard]] bool is_linearizable(std::span<const recorded_op> history);
 ```
 
