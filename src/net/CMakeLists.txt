@@ -1,4 +1,5 @@
 add_library(hammurabi_net STATIC address.cpp
+                                 host.cpp
                                  log.cpp
                                  udp_transport.cpp)
 

@@ -2377,9 +2377,35 @@ asio::awaitable<void> host::receive_loop() {
 **C++ notes:** `std::format_string<Args...>` as the parameter type of the logging helper keeps compile-time
 checking of format strings when we wrap `std::println`.
 
+Changes while building it:
+- **The host takes a bound `udp_transport`** (`host(executor, host_config, udp_transport)`), with
+  `host_config{self, data_dir, nodes, tick_duration}`. Tests bind every socket to port 0 first and only then
+  build the address table from the ports the OS chose. The TCP acceptor joins in step 7.3.
+- `net/address.h`: `node_address{id, host, raft_port, client_port}` and
+  `parse_node_address("2=127.0.0.1:7002:8002")`. Hosts must be numeric IP addresses (no DNS lookup at
+  startup); the ports are split off from the right, so IPv6 addresses work too. `parse_endpoint("HOST:PORT")`
+  is there for step 7.4.
+- **The loops are not `detached`.** `co_spawn` gets a completion handler that rethrows the loop's exception.
+  It leaves `io_context::run()`, `main` logs it and exits with 1. With `detached`, a failed disk write would
+  vanish and the node would keep running with unknown state on disk (section 5.7).
+- **`stop()`** cancels the timer (now a member) and closes the socket; both loops end. It does not touch the
+  storage, so stopping looks like a crash to the rest of the cluster, which is fine.
+- **After a long stall, missed ticks are skipped.** `next += tick` alone would fire all missed ticks at once
+  after a laptop wakes up. `next = max(next, now - tick)` keeps the fixed rate without that burst.
+- The random seed for election timeouts comes from `std::random_device`, in the host. The core only ever
+  sees the seed (section 5.11).
+- The host logs the term and log length at startup, a warning when `load()` cut off a torn record, and every
+  change of role or term.
+- `main` validates with CLI11: a malformed `--node`, a duplicate id or an `--id` that is not among the nodes
+  is a usage error (CLI11's exit code 105). Other options: `--tick-ms` (1–1000) and `--verbose`.
+- `tests/integration/test_cluster.h`: N hosts in one `io_context`, with `run_until(condition, timeout)`,
+  `leader()`, `require_leader()` and `stop(id)`.
+
 **Check:**
 - `[integration]` test: three hosts in **one** `io_context`, each with its own temp data directory and port
   0. Bind all sockets first, then build the address table. A leader exists within 2 s.
+- `[integration]` test: stop the leader; another node becomes leader in a higher term.
+- `[integration]` test: `--node` parsing and its error messages.
 - Manually: start three servers in three terminals and watch one become leader. Stop it with Ctrl-C and
   watch a new one take over.
 
