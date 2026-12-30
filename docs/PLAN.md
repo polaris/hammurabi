@@ -2180,6 +2180,19 @@ public:
 
 CRC32 is implemented in `hammurabi_wire` with a lookup table computed at compile time.
 
+Additions while building it:
+- `file::read_all()` reads the whole file with `pread` (for `load()`); `sync_directory(path)` opens a directory
+  and syncs it.
+- `file::sync()` falls back to `fsync` where a file system does not support `F_FULLFSYNC`.
+- A **lock file.** `file_storage` takes an exclusive `flock` on `<dir>/lock` (`file::try_lock()`) and throws if
+  another `file_storage` holds it. Two servers started with the same `--data-dir` would otherwise destroy each
+  other's state, which is exactly the "new member pretending to be old" case of section 5.7.
+- A corrupt `hard_state` (bad CRC, magic or version, or cut short) makes `load()` throw. The atomic rename
+  makes a torn `hard_state` impossible, so this means a damaged disk. Starting over with term 0 and no vote
+  could vote twice in one term.
+- Until step 6.4, `file_storage` keeps the log in memory.
+- The tests share `tests/support/temp_dir.h`: a directory from `mkdtemp`, removed when the test ends.
+
 **Why this way:**
 - **Atomic replace.** `rename` either fully happens or does not happen at all. After a crash we find either the
   old or the new `hard_state`, never a half-written one. Syncing the directory makes the rename durable.

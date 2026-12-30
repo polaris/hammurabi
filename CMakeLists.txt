@@ -28,6 +28,7 @@ add_subdirectory(src/wire)
 add_subdirectory(src/raft)
 add_subdirectory(src/kv)
 add_subdirectory(src/replica)
+add_subdirectory(src/storage)
 
 if(BUILD_TESTING)
     find_package(Catch2 3 REQUIRED)
