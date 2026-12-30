@@ -8,6 +8,7 @@
 #include "sim/network.h"
 
 #include <hammurabi/kv/protocol.h>
+#include <hammurabi/kv/state_machine.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/replica/replica.h>
 
@@ -47,9 +48,18 @@ public:
     // ends. Then all state machines must be equal.
     [[nodiscard]] bool caught_up() const;
     [[nodiscard]] bool machines_agree() const;
+    // These need the node to be up.
     [[nodiscard]] const raft::node& node(raft::node_id id) const;
+    [[nodiscard]] const kv::state_machine& machine(raft::node_id id) const;
     // Hands a request to a node's replica directly, as if a client had sent it. Nobody waits for the answer.
     void submit(raft::node_id id, const kv::request& req);
+
+    // Crashes a node: its replica and all volatile state are gone, while its storage survives, like a disk. While
+    // the node is down, packets to it are lost; requests it had not answered yet are forgotten.
+    void crash(raft::node_id id);
+    // Starts a crashed node again: a new replica loads from the same storage (section 5.7).
+    void restart(raft::node_id id);
+    [[nodiscard]] bool is_up(raft::node_id id) const;
 
     // Adds a client and returns its id (1, 2, …). It starts at the next step.
     std::uint32_t add_client(const client_config& cfg);
@@ -61,7 +71,7 @@ public:
     network<client_packet>& client_net();
     [[nodiscard]] tick_t now() const;
     [[nodiscard]] std::string history() const;
-    [[nodiscard]] std::string describe() const; // role and term of every node, e.g. "1: follower t=7"
+    [[nodiscard]] std::string describe() const; // role and term of every node, e.g. "1: follower t=7", or "3: down"
 
 private:
     static constexpr std::size_t history_limit = 200;
@@ -70,22 +80,25 @@ private:
     struct route {
         endpoint client;
         std::uint64_t op_number = 0;
+        raft::node_id node = 0; // the replica that has the request: if it crashes, nobody will answer
     };
 
     tick_t now_ = 0;
     std::mt19937_64 seeder_;
     network<raft::envelope> net_;
     network<client_packet> client_net_;
+    std::vector<raft::node_id> members_;
     std::map<raft::node_id, std::string> addresses_; // client address of each node: "n1", "n2", …
     // Declared before replicas_ so it is destroyed after them: each replica holds a raw pointer to its storage.
     std::map<raft::node_id, std::unique_ptr<raft::memory_storage>> storages_;
-    std::map<raft::node_id, std::unique_ptr<replica>> replicas_;
-    std::vector<client> clients_; // client id = index + 1
+    std::map<raft::node_id, std::unique_ptr<replica>> replicas_; // only the nodes that are up
+    std::vector<client> clients_;                                // client id = index + 1
     std::map<request_id, route> routes_;
     request_id next_request_id_ = 1;
     std::deque<std::string> history_;
     invariant_checker invariant_checker_;
 
+    [[nodiscard]] std::unique_ptr<replica> make_replica(raft::node_id id);
     void deliver(const client_packet& packet);
     void distribute(raft::node_id id, replica_output output);
     void record(std::string line);

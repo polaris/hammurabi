@@ -102,6 +102,33 @@ void apply_random_client_faults(hammurabi::sim::network<hammurabi::sim::client_p
     net.set_delay(1, random_between(rng, 1, 5));
 }
 
+// Sometimes crashes a node or restarts a crashed one. At most a minority is down at any time, so the others can
+// still elect a leader and commit.
+void apply_random_crashes(hammurabi::sim::cluster& c, std::mt19937_64& rng, std::size_t size) {
+    using hammurabi::raft::node_id;
+    using hammurabi::sim::random_between;
+
+    std::vector<node_id> up;
+    std::vector<node_id> down;
+    for (node_id id = 1; id <= size; ++id) {
+        (c.is_up(id) ? up : down).push_back(id);
+    }
+    const auto roll = rng() % 4;
+    if (roll == 0 && !down.empty()) {
+        c.restart(down[random_between(rng, 0, down.size() - 1)]);
+    } else if (roll == 1 && down.size() < (size - 1) / 2) {
+        c.crash(up[random_between(rng, 0, up.size() - 1)]);
+    }
+}
+
+void restart_all(hammurabi::sim::cluster& c, std::size_t size) {
+    for (hammurabi::raft::node_id id = 1; id <= size; ++id) {
+        if (!c.is_up(id)) {
+            c.restart(id);
+        }
+    }
+}
+
 // Heal everything: partitions, loss, duplication and delay.
 template<typename Packet>
 void calm(hammurabi::sim::network<Packet>& net) {
@@ -552,11 +579,13 @@ TEST_CASE("cluster: chaos, then heal → a stable leader", "[sim][chaos]") {
 
     while (c.now() < chaos_ticks) {
         apply_random_faults(c.net(), chaos, size);
+        apply_random_crashes(c, chaos, size);
         // Epochs, not single ticks: a fault must last long enough for elections to happen.
         c.run_for(std::min(random_between(chaos, 50, 300), chaos_ticks - c.now()));
     }
 
     calm(c.net());
+    restart_all(c, size);
     const bool stable = c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 500);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(stable);
@@ -582,12 +611,13 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     // The cluster checks the invariants after every step and throws on a violation, with the history attached.
     while (c.now() < chaos_ticks) {
         apply_random_faults(c.net(), chaos, size);
+        apply_random_crashes(c, chaos, size);
         const auto epoch_end = std::min(c.now() + random_between(chaos, 50, 300), chaos_ticks);
         while (c.now() < epoch_end) {
             // Every node in the leader role, so stale leaders in a minority also append entries that must be
             // overwritten later.
             for (hammurabi::raft::node_id id = 1; id <= size; ++id) {
-                if (c.node(id).current_role() == role::leader && random_between(chaos, 0, 9) == 0) {
+                if (c.is_up(id) && c.node(id).current_role() == role::leader && random_between(chaos, 0, 9) == 0) {
                     // A sessionless get on a key never used before: a valid command, unlike any other.
                     c.submit(id, hammurabi::kv::request{.op = hammurabi::kv::get{.key = std::to_string(next_key++)}});
                     ++submitted;
@@ -598,6 +628,7 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     }
 
     calm(c.net());
+    restart_all(c, size);
     const bool stable = c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 500);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(stable);
@@ -665,11 +696,13 @@ TEST_CASE("cluster: under chaos, the clients' history stays linearizable", "[sim
     while (c.now() < chaos_ticks) {
         apply_random_faults(c.net(), chaos, size);
         apply_random_client_faults(c.client_net(), chaos, size);
+        apply_random_crashes(c, chaos, size);
         c.run_for(std::min(random_between(chaos, 50, 300), chaos_ticks - c.now()));
     }
 
     calm(c.net());
     calm(c.client_net());
+    restart_all(c, size);
     const bool done = c.run_until([&c]() -> bool { return c.clients_done(); }, 10'000);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(done);
@@ -680,4 +713,65 @@ TEST_CASE("cluster: under chaos, the clients' history stays linearizable", "[sim
         UNSCOPED_INFO("not linearizable on key " << *bad << ":\n" << operations_on(ops, *bad));
     }
     CHECK_FALSE(bad.has_value());
+}
+
+TEST_CASE("cluster: a restarted follower catches up", "[sim]") {
+    using namespace hammurabi::sim;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    REQUIRE(c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 300));
+    const auto leader = require_leader(c);
+    const hammurabi::raft::node_id follower = leader % 3 + 1;
+
+    run_clients(c, 1); // some data the follower has in its own log already
+    c.crash(follower);
+    c.add_client({});
+    REQUIRE(c.run_until([&c]() -> bool { return c.clients_done(); }, 5000)); // two of three nodes still commit
+
+    c.restart(follower);
+    REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 500));
+    CHECK(c.machines_agree()); // rebuilt by replaying the log from index 1
+    CHECK(c.node(follower).log().size() == c.node(require_leader(c)).log().size());
+}
+
+TEST_CASE("cluster: a restarted leader is replaced, and rejoins as a follower", "[sim]") {
+    using namespace hammurabi::sim;
+    using hammurabi::raft::role;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    run_clients(c, 1);
+    const auto old_leader = require_leader(c);
+
+    c.crash(old_leader);
+    REQUIRE(c.run_until([&]() -> bool { return c.leader().has_value(); }, 500));
+    c.restart(old_leader);
+    REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 500));
+    CHECK(c.node(old_leader).current_role() == role::follower);
+    CHECK(c.machines_agree());
+}
+
+TEST_CASE("cluster: after all nodes restart, the committed data is still there", "[sim]") {
+    using namespace hammurabi::sim;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    run_clients(c, 2);
+    const auto before = c.machine(1); // a copy: the replica it belongs to is destroyed next
+
+    for (hammurabi::raft::node_id id = 1; id <= 3; ++id) {
+        c.crash(id);
+    }
+    restart_all(c, 3);
+    // Commit index and state machines start from zero; a new leader commits its no-op, and everyone replays.
+    REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 500));
+    CHECK(c.machine(1) == before); // data and sessions
+    CHECK(c.machines_agree());
 }
