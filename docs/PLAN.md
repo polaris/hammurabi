@@ -2309,6 +2309,20 @@ and ignored, because Raft treats them like lost packets.
 - `co_return` returns the result.
 - `asio::co_spawn(executor, coroutine(), asio::detached)` starts a coroutine.
 
+Changes while building it:
+- **The receive buffer is a member, 64 KiB** (the largest UDP payload), not a 2 KiB local. A datagram is then
+  never cut short, so one that fails to decode really is malformed, and the buffer is allocated once instead
+  of once per `receive()` call (a local in a coroutine lives in its heap-allocated frame). Hence: at most one
+  `receive()` at a time.
+- `receive()` uses `asio::as_tuple`, so errors arrive as values. Errors that concern one earlier packet
+  (`connection_refused`, `connection_reset`, `message_size`) are logged and skipped; any other error, such as
+  `operation_aborted` after `close()`, ends the loop with an exception.
+- `close()` ends a waiting `receive()`. The host needs it to shut down (step 7.2).
+- The logging helper of step 7.2 (`net/log.h`) arrives here already, because the transport logs.
+  `net/address.h` formats endpoints as `"127.0.0.1:7001"`.
+- `tests/integration/run.h`: `run(io, coroutine, timeout)` runs a coroutine to completion with
+  `asio::use_future` and fails the test after the timeout.
+
 **Check:** `[integration]` test: two transports on `127.0.0.1:0`. Send each message type and receive it
 equal. Garbage sent with a plain socket is skipped. Run the `io_context` with `run_for(1s)` as a safety
 timeout.
