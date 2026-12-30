@@ -1,4 +1,5 @@
-add_library(hammurabi_wire STATIC codec.cpp)
+add_library(hammurabi_wire STATIC codec.cpp
+                                  crc32.cpp)
 
 target_include_directories(hammurabi_wire PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
