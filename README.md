@@ -116,7 +116,7 @@ ctest --preset conan-debug              # everything: about 240 tests, a few sec
 ctest --preset conan-debug -L chaos     # only the randomized fault-injection tests
 ctest --preset conan-debug -L integration
 HAMMURABI_SEED=7 ./build/Debug/tests/sim/sim_tests "[chaos]"   # replay one seed of the chaos tests
-HAMMURABI_SEEDS=1000 ./build/Debug/tests/sim/sim_tests "[chaos]" # a long run: seeds 1 to 1000 (about 8 minutes)
+HAMMURABI_SEEDS=1000 ./build/Debug/tests/sim/sim_tests "[chaos]" # a long run: seeds 1 to 1000 (about 10 minutes)
 scripts/smoke_test.sh                   # real processes, signals and the CLI
 scripts/check.sh                        # formatting, build and all tests: run before pushing
 ```
