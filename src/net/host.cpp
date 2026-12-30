@@ -1,11 +1,20 @@
 #include "hammurabi/net/host.h"
 
+#include <asio/any_completion_handler.hpp>
 #include <asio/any_io_executor.hpp>
+#include <asio/as_tuple.hpp>
+#include <asio/async_result.hpp>
 #include <asio/awaitable.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/error.hpp>
+#include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
+#include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
+#include <hammurabi/kv/protocol.h>
 #include <hammurabi/net/address.h>
+#include <hammurabi/net/frame_stream.h>
 #include <hammurabi/net/log.h>
 #include <hammurabi/net/udp_transport.h>
 #include <hammurabi/raft/node.h>
@@ -16,12 +25,13 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <format>
 #include <map>
+#include <memory>
 #include <random>
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -70,13 +80,14 @@ std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints(const host_confi
 
 } // namespace
 
-host::host(asio::any_io_executor executor, host_config cfg, udp_transport transport)
+host::host(asio::any_io_executor executor, host_config cfg, udp_transport transport, asio::ip::tcp::acceptor acceptor)
 : executor_{std::move(executor)}
 , cfg_{std::move(cfg)}
 , raft_endpoints_{raft_endpoints(cfg_)}
 , storage_{cfg_.data_dir}
 , replica_{raft_config(cfg_), &storage_, client_addresses(cfg_)} // loads term, vote and log from storage_
 , transport_{std::move(transport)}
+, acceptor_{std::move(acceptor)}
 , timer_{executor_}
 , last_term_{replica_.node().current_term()} {
     if (storage_.discarded_bytes() > 0) {
@@ -89,12 +100,22 @@ host::host(asio::any_io_executor executor, host_config cfg, udp_transport transp
 void host::start() {
     spawn(tick_loop());
     spawn(receive_loop());
+    spawn(accept_loop());
 }
 
 void host::stop() {
     stopped_ = true;
     timer_.cancel();
     transport_.close();
+    std::error_code error;
+    if (acceptor_.close(error)) {
+        log::debug("close: {}", error.message());
+    }
+    // The loops and connections notice later, when their operations complete with operation_aborted: Asio never
+    // calls a handler from inside close(). So nothing erases from connections_ while we walk it.
+    for (const auto& [id, connection] : connections_) {
+        connection->close();
+    }
 }
 
 const raft::node& host::node() const {
@@ -140,6 +161,67 @@ asio::awaitable<void> host::receive_loop() {
     }
 }
 
+asio::awaitable<void> host::accept_loop() {
+    while (!stopped_) {
+        auto [error, socket] = co_await acceptor_.async_accept(asio::as_tuple(asio::use_awaitable));
+        if (error == asio::error::operation_aborted) {
+            co_return; // stop() closed the acceptor
+        }
+        if (error) {
+            // For example "too many open files". Not a reason to stop the node; wait a little instead of spinning.
+            log::warning("accept: {}", error.message());
+            asio::steady_timer pause{executor_, std::chrono::milliseconds{100}};
+            co_await pause.async_wait(asio::as_tuple(asio::use_awaitable));
+            continue;
+        }
+        spawn(serve_client(std::move(socket)));
+    }
+}
+
+template<typename CompletionToken>
+auto host::async_submit(kv::request request, CompletionToken&& token) {
+    // async_initiate is Asio's way to write an asynchronous operation: the lambda starts it, and whatever the token
+    // turns into (here a coroutine that resumes) is the handler that completes it.
+    return asio::async_initiate<CompletionToken, void(kv::response)>(
+        [this](asio::any_completion_handler<void(kv::response)> handler, const kv::request& req) {
+            const request_id id = next_request_id_++;
+            replica_.submit(id, req); // first: if the disk fails here, no handler is left waiting
+            waiting_.emplace(id, std::move(handler));
+            flush(); // the answer may already be there, such as not_leader
+        },
+        std::forward<CompletionToken>(token), std::move(request));
+}
+
+asio::awaitable<void> host::serve_client(asio::ip::tcp::socket socket) {
+    const auto id = next_connection_id_++;
+    const auto connection = std::make_shared<frame_stream>(std::move(socket));
+    connections_.emplace(id, connection);
+    log::debug("client {} connected", to_string(connection->remote_endpoint()));
+    for (;;) {
+        auto frame = co_await connection->read();
+        if (stopped_) {
+            break; // a stopped node answers nothing, like a crashed one
+        }
+        if (!frame) {
+            if (frame.error() == frame_error::too_large) {
+                // The rest of the frame is still in the stream, and we will not read it: answer, then hang up.
+                co_await connection->write(kv::encode(kv::response{kv::rejection::too_large}));
+            }
+            break;
+        }
+        const auto request = kv::decode_request(*frame);
+        // A malformed request still had a valid frame around it, so the connection stays usable.
+        const auto response =
+            request ? co_await async_submit(*request, asio::use_awaitable) : kv::response{kv::rejection::malformed};
+        if (stopped_ || !co_await connection->write(kv::encode(response))) {
+            break;
+        }
+    }
+    log::debug("client {} disconnected", to_string(connection->remote_endpoint()));
+    // Not reached after an exception (a disk error in async_submit), but then the whole server stops.
+    connections_.erase(id);
+}
+
 bool host::from_member(raft::node_id id, const asio::ip::udp::endpoint& sender) const {
     const auto it = raft_endpoints_.find(id);
     return it != raft_endpoints_.end() && it->second == sender;
@@ -151,6 +233,18 @@ void host::flush() {
     auto out = replica_.take_output();
     for (const auto& env : out.messages) {
         transport_.send(env, raft_endpoints_.at(env.to));
+    }
+    for (auto& [id, response] : out.responses) {
+        const auto it = waiting_.find(id);
+        if (it == waiting_.end()) {
+            continue; // cannot happen: every submitted id waits until it is answered
+        }
+        // Posted, not called: calling it would resume the client's coroutine in the middle of this loop, and that
+        // coroutine may submit again, which calls flush() again (section 5.4). Posted, it runs after flush().
+        asio::post(executor_, [handler = std::move(it->second), answer = std::move(response)]() mutable {
+            std::move(handler)(std::move(answer));
+        });
+        waiting_.erase(it);
     }
     log_changes();
 }

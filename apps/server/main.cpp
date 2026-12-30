@@ -1,5 +1,6 @@
 #include <CLI/CLI.hpp>
 #include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
 #include <asio/signal_set.hpp>
 #include <hammurabi/net/address.h>
 #include <hammurabi/net/host.h>
@@ -60,12 +61,13 @@ int run_server(const server_options& options, const std::vector<net::node_addres
     const auto me = *std::ranges::find(nodes, options.self, &net::node_address::id);
     asio::io_context io;
     net::udp_transport transport{io.get_executor(), me.raft_endpoint()};
+    asio::ip::tcp::acceptor acceptor{io, me.client_endpoint()}; // opens, binds and listens; throws if the port is taken
     net::host host{io.get_executor(),
                    net::host_config{.self = options.self,
                                     .data_dir = options.data_dir,
                                     .nodes = nodes,
                                     .tick_duration = std::chrono::milliseconds{options.tick_ms}},
-                   std::move(transport)};
+                   std::move(transport), std::move(acceptor)};
 
     asio::signal_set signals{io, SIGINT, SIGTERM};
     signals.async_wait([&](const std::error_code& error, int signal) {

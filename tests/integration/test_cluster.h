@@ -3,6 +3,7 @@
 
 #include <asio/io_context.hpp>
 #include <asio/ip/address_v4.hpp>
+#include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <hammurabi/net/address.h>
@@ -27,12 +28,14 @@ public:
     explicit test_cluster(std::size_t size) : stopped_(size, false) {
         // Bind every socket first, to port 0: only then are the ports known that go into everyone's address table.
         std::vector<net::udp_transport> transports;
+        std::vector<asio::ip::tcp::acceptor> acceptors;
         for (std::size_t i = 0; i < size; ++i) {
             transports.emplace_back(io_.get_executor(), asio::ip::udp::endpoint{asio::ip::address_v4::loopback(), 0});
+            acceptors.emplace_back(io_, asio::ip::tcp::endpoint{asio::ip::address_v4::loopback(), 0});
             nodes_.push_back(net::node_address{.id = static_cast<raft::node_id>(i + 1),
                                                .host = asio::ip::address_v4::loopback(),
                                                .raft_port = transports.back().local_endpoint().port(),
-                                               .client_port = 0});
+                                               .client_port = acceptors.back().local_endpoint().port()});
         }
         for (std::size_t i = 0; i < size; ++i) {
             dirs_.push_back(std::make_unique<temp_dir>());
@@ -42,7 +45,7 @@ public:
                                                              .data_dir = dirs_[i]->path(),
                                                              .nodes = nodes_,
                                                              .tick_duration = std::chrono::milliseconds{5}},
-                                            std::move(transports[i])));
+                                            std::move(transports[i]), std::move(acceptors[i])));
         }
         for (auto& h : hosts_) {
             h->start();
@@ -103,6 +106,20 @@ public:
 
     [[nodiscard]] const net::host& host(raft::node_id id) const { return *hosts_.at(id - 1); }
     [[nodiscard]] const std::vector<net::node_address>& nodes() const { return nodes_; }
+    [[nodiscard]] asio::ip::tcp::endpoint client_endpoint(raft::node_id id) const {
+        return nodes_.at(id - 1).client_endpoint();
+    }
+    // Some node that is up and not the leader.
+    [[nodiscard]] raft::node_id require_follower() const {
+        const auto l = require_leader();
+        for (const auto& n : nodes_) {
+            if (n.id != l && !stopped_[n.id - 1]) {
+                return n.id;
+            }
+        }
+        FAIL("no follower");
+        return {};
+    }
     asio::io_context& io() { return io_; }
 
 private:
