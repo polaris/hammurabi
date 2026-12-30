@@ -185,9 +185,10 @@ All results are collected in an **output**, which whoever drives the node picks 
 
 ```cpp
 raft::output out = node.take_output();
-// out.messages   : messages to send to other nodes
-// out.committed  : newly committed log entries, in order, to apply to the state machine
-// out.reads      : reads that may now be answered (phase 8)
+// out.messages     : messages to send to other nodes
+// out.committed    : newly committed log entries, in order, to apply to the state machine
+// out.reads_ready  : reads that may now be answered (phase 8)
+// out.reads_failed : reads this node can no longer confirm, because it stopped leading (phase 8)
 ```
 
 The only side effect the node performs itself is writing its persistent state through a `storage` interface
@@ -2773,6 +2774,15 @@ Changes while building it:
   - Sessions.
   - ReadIndex.
   - Key decisions with one-line reasons (taken from section 5 of this plan).
+
+Changes while building it:
+- The README opens with a short console session and the claim it proves (linearizable under crashes and lost
+  messages), then features, scope, quick start, CLI and server reference with exit codes, tests, build
+  options, a small diagram, limitations and history. Limitations name bit rot explicitly: a damaged record in
+  the middle of the log is cut off like a torn tail, which can lose entries the node had confirmed.
+- `docs/ARCHITECTURE.md` follows the outline above and adds the coroutines of the host, the test suites, and a
+  table of the persisted files with their formats.
+- Section 5.1 of this plan now names `reads_ready` and `reads_failed` instead of `reads`.
 
 **Check:** A colleague, or a fresh clone, follows the README without help. `scripts/check.sh` still passes.
 

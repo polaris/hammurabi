@@ -1,11 +1,57 @@
 # hammurabi
-A distributed key-value store based on the Raft consensus algorithm written in modern C++
 
-## Building
+A distributed key-value store built on the Raft consensus algorithm, written in C++23.
 
-Prerequisites: a C++23 compiler (GCC 14, Clang 19 with libstdc++ 14, or Apple Clang 17), CMake 3.23 or newer, and Python 3.
+Three or five `hammurabi-server` processes keep identical copies of a key-value map. They elect a leader, replicate
+every write to a majority before confirming it, survive crashes and restarts with their data on disk, and serve
+**linearizable** reads and writes: once a write has returned, every later read sees it, no matter which servers
+crash or which messages get lost.
 
-Conan, Ninja, clang-format and clang-tidy are installed into a virtual environment from `requirements.txt`, so everyone uses the same versions as CI.
+The Raft core does no I/O at all. A deterministic simulation drives it through millions of steps with lost,
+duplicated and delayed messages, network partitions and crashes, and checks Raft's safety properties and the
+linearizability of every client history on the way.
+
+```console
+$ scripts/cluster.sh start 3
+$ hammurabi-cli put city Babylon
+ok
+$ hammurabi-cli cas city --expect Babylon Ur
+ok
+$ scripts/cluster.sh kill 2          # suppose node 2 was the leader
+$ hammurabi-cli get city             # a new leader is elected within a few hundred milliseconds
+Ur
+```
+
+## Features
+
+- **Leader election and log replication** (Raft paper §5), with randomized election timeouts, the no-op entry
+  of a new leader, batching under a datagram size limit, and fast log backtracking.
+- **Persistence:** term, vote and log on disk with `fsync` (`F_FULLFSYNC` on macOS), atomic replacement of the
+  hard state, CRC-32 per log record, torn-write detection, and a lock against two servers on one directory.
+- **Client sessions** (dissertation §6.3): every write runs at most once, even when the client retries after a
+  lost answer.
+- **Linearizable reads with ReadIndex** (dissertation §6.4): a read costs a heartbeat round, not a log entry.
+- **Real network:** UDP between servers, length-prefixed TCP frames for clients, Asio coroutines on one thread.
+- **A client that tells the truth:** it finds the leader, retries safely, and reports *outcome unknown* instead
+  of guessing when a write's answer is lost.
+- **Testing:** unit tests, a deterministic simulation with fault injection and invariant checks, a
+  linearizability checker, integration tests over real sockets, an end-to-end smoke test with real processes,
+  and a fuzzer for every decoder. CI builds with GCC 14, Clang 19 and Apple Clang, runs ASan/UBSan and
+  clang-tidy.
+
+| Included | Not included |
+|---|---|
+| Leader election, log replication, commit rules | Snapshots / log compaction: the log grows forever |
+| Persistence of term, vote and log | Changing cluster membership at runtime |
+| `get`, `put`, `delete`, `cas` | Pre-vote, check-quorum, leader leases |
+| Client sessions: each write at most once | Authentication, encryption |
+| ReadIndex reads | Windows |
+
+## Quick start
+
+Prerequisites: a C++23 compiler (GCC 14, Clang 19 with libstdc++ 14, or Apple Clang 17), CMake 3.23 or newer, and
+Python 3. Conan, Ninja, clang-format and clang-tidy come from `requirements.txt`, so everyone uses the same
+versions as CI.
 
 ```sh
 python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
@@ -13,17 +59,84 @@ conan profile detect --exist-ok
 conan install . --build=missing -s build_type=Debug -s compiler.cppstd=23 -c tools.cmake.cmaketoolchain:generator=Ninja
 cmake --preset conan-debug
 cmake --build --preset conan-debug
-ctest --preset conan-debug
 ```
 
-If Conan has no prebuilt binary for your profile, the first `conan install` builds the dependencies from source. Later runs reuse Conan's package cache.
+The first `conan install` may build the dependencies from source; later runs reuse Conan's cache.
 
-The build produces two executables, `hammurabi-server` and `hammurabi-cli`:
+Start a local cluster and talk to it:
 
 ```sh
-./build/Debug/apps/server/hammurabi-server --version
-./build/Debug/apps/cli/hammurabi-cli --help
+scripts/cluster.sh start 3                    # raft ports 7001-7003, client ports 8001-8003, data in run/
+cli=./build/Debug/apps/cli/hammurabi-cli
+$cli put greeting hello                       # ok
+$cli get greeting                             # hello
+$cli cas greeting --expect hello servus       # ok
+$cli cas greeting --expect hello again        # cas failed: the current value is "servus" (exit code 1)
+$cli delete greeting                          # ok
+scripts/cluster.sh status                     # which nodes run
+scripts/cluster.sh kill 1                     # SIGKILL one node: a crash
+scripts/cluster.sh restart 1                  # back, with the same data directory
+scripts/cluster.sh wipe                       # stop everything and delete run/
 ```
+
+`scripts/cluster.sh start 5` starts five nodes; `scripts/cluster.sh servers` prints the matching `--servers` value
+for the CLI.
+
+### The CLI
+
+```
+hammurabi-cli [--servers HOST:PORT,...] [--timeout-ms N] [--verbose] COMMAND
+  get KEY
+  put KEY VALUE
+  delete KEY
+  cas KEY (--expect VALUE | --expect-absent) NEW
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success. `get` prints the value, writes print `ok`. |
+| 1 | Executed, but negative: `not found`, `cas failed`. |
+| 2 | Not executed, or nobody knows: no server answered in time, or a write's answer was lost (*outcome unknown*). |
+| 100+ | Usage errors (CLI11), including keys and values over 1 KiB. |
+
+### The server
+
+```sh
+hammurabi-server --id 2 --data-dir run/data/2 \
+    --node 1=127.0.0.1:7001:8001 --node 2=127.0.0.1:7002:8002 --node 3=127.0.0.1:7003:8003
+```
+
+Each `--node` is `ID=HOST:RAFT_PORT:CLIENT_PORT`; every server gets the full list, itself included. The server stops
+on SIGINT or SIGTERM, and on any disk error (after a failed `fsync`, nobody knows what is on disk).
+
+## Tests
+
+```sh
+ctest --preset conan-debug              # everything: about 240 tests, a few seconds
+ctest --preset conan-debug -L chaos     # only the randomized fault-injection tests
+ctest --preset conan-debug -L integration
+HAMMURABI_SEED=7 ./build/Debug/tests/sim/sim_tests "[chaos]"   # replay one seed of the chaos tests
+scripts/smoke_test.sh                   # real processes, signals and the CLI
+scripts/check.sh                        # formatting, build and all tests: run before pushing
+```
+
+**How the tests are built up:**
+
+- **Unit tests** for the codec, the Raft node (every rule of the paper's Figure 2), the state machine, sessions,
+  the replica and the file storage, including torn writes and corrupt files.
+- **Deterministic simulation** (`tests/sim`): whole clusters in one process, with a simulated network that loses,
+  duplicates, delays and reorders messages and splits the cluster, plus crashes and restarts. One seed reproduces
+  a run exactly.
+- **Invariants** checked after every step: Election Safety, Log Matching, Leader Completeness and State Machine
+  Safety.
+- **Linearizability checker:** simulated clients record every operation with its start and end; a search in the
+  style of Wing & Gong checks that some order of the operations explains every answer. A deliberately broken read
+  path (the leader answers from its own map) is caught; the real one passes.
+- **Integration tests** run real hosts over real sockets on localhost, including a leader that stops mid-test.
+- **Smoke test:** three server processes, a SIGKILLed leader, a restart, and a full cluster restart that must keep
+  all values.
+- **Fuzzing** (`fuzz/`): libFuzzer feeds every decoder that sees outside bytes and checks that whatever decodes
+  encodes back to the same bytes.
 
 ### Build options
 
@@ -34,14 +147,41 @@ Pass these to `cmake --preset conan-debug`:
 | `-DHAMMURABI_WARNINGS_AS_ERRORS=ON` | `OFF` | Treat compiler warnings as errors |
 | `-DHAMMURABI_SANITIZERS=address,undefined` | empty | Build with the given sanitizers, passed to `-fsanitize=` |
 | `-DHAMMURABI_CLANG_TIDY=ON` | `OFF` | Run clang-tidy on hammurabi's own code while compiling |
+| `-DHAMMURABI_FUZZ=ON` | `OFF` | Build `fuzz/decode_fuzzer` (LLVM Clang with libFuzzer) |
 
-### Before pushing
+## How it is built
 
-Run the standard check. It checks formatting, builds, and runs all tests:
-
-```sh
-scripts/check.sh
+```
+hammurabi-cli ──TCP──▶ hammurabi-server
+                         host            Asio: UDP, TCP, timer, coroutines (one thread)
+                          └─ replica     Raft node + key-value state machine + waiting clients
+                               ├─ raft::node          pure logic: no sockets, no clock, no files
+                               └─ kv::state_machine   the data and the client sessions
+                         file_storage    term, vote and log on disk
 ```
 
-CI additionally builds with GCC, Clang and Apple Clang with warnings as errors, runs the tests under ASan and
-UBSan, and runs clang-tidy.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the layers, the life of a write and of a read, the file
+  format, and the key decisions with their reasons.
+- [docs/PLAN.md](docs/PLAN.md): the step-by-step plan the project was built from, with every decision and what
+  changed while building it.
+
+## Known limitations
+
+- **No snapshots.** The log grows forever, and a restarting node replays all of it.
+- **No membership changes.** The cluster's members are fixed at startup.
+- **Never delete the data directory of a single node.** It would come back as a new member that has forgotten its
+  votes and its log; Raft's safety depends on both. `scripts/cluster.sh wipe` deletes the whole cluster at once.
+- **Bit rot is treated like a torn write.** A damaged record in the middle of the log cuts off everything after
+  it, which can lose entries this node had confirmed. Telling the two apart needs more than a per-record checksum.
+- **Small values.** Key and value together are limited to 1 KiB, so that every command fits into one UDP datagram.
+- **No security.** A datagram is accepted only from the configured address of the node it claims to come from;
+  that catches misconfiguration, not attackers.
+
+## History
+
+This is a rewrite of a 2019 version; the old code is tagged [`legacy-2019`](../../tree/legacy-2019).
+docs/PLAN.md, section 4, lists what was wrong with it and how the new design rules each problem out.
+
+## License
+
+See [LICENSE](LICENSE).
