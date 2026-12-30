@@ -49,7 +49,7 @@ private:
         request_id id;
     };
     struct waiting_read {
-        request_id id;
+        request_id id = 0;
         kv::get op;
     };
     // node_ must stay declared before client_addresses_: the constructor checks the addresses while

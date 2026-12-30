@@ -2796,35 +2796,59 @@ Changes while building it:
 - Run the full CI matrix, a sanitizer build and a long chaos run (`HAMMURABI_SEEDS=1000`).
 - Fix any remaining clang-tidy suppressions or justify them in a comment.
 
+Changes while building it:
+- Appendix A has a fourth column with the tests of each rule, and a note on the Figure 3 properties.
+- `HAMMURABI_SEED` and `HAMMURABI_SEEDS` share one parser (`number_from_environment`), which rejects anything that
+  is not a whole number.
+- **Sanitizer build** (ASan and UBSan, own build directory): all 237 tests and the smoke test pass.
+- **Full clang-tidy build**, warnings as errors, as in CI: one finding. `replica::waiting_read` left its `id`
+  uninitialized: `kv::get` has a non-trivial default constructor, so the struct gets one too, and that one did
+  not initialize the integer (`cppcoreguidelines-pro-type-member-init`). It is `= 0` now. The per-file runs while
+  building step 8.2 had not shown it.
+- Every `NOLINT` names its reason; one in `file_storage_tests.cpp` did not and got one.
+- **The long run:** `HAMMURABI_SEEDS=1000` for all three chaos tests, 3000 runs: all pass, in 7.5 minutes in a
+  Debug build (101 s, 138 s and 215 s). The comment that put a seed of the proposals test at 0.85 s was stale: it
+  is 0.15 s in a Debug build and 0.4 s with sanitizers.
+- **Not done here:** GCC 14, Clang 19 on Linux and the fuzz job run only in GitHub Actions, which needs a push.
+  Locally covered: Apple Clang (Debug), ASan + UBSan, clang-tidy, and the fuzzer of step 9.1 with Homebrew LLVM.
+
 **Check:** All CI jobs green. The 1000-seed chaos run passes.
 
 ---
 
 ## Appendix A: Raft rules and where they live
 
-| Rule (paper, Figure 2 unless noted) | Step | Function |
-|---|---|---|
-| Any message with higher term → update term, become follower | 2.2 | `node::receive` |
-| Follower: election timeout → become candidate | 2.1 | `node::tick` |
-| Candidate: increment term, vote for self, reset timer, send RequestVote | 2.1 | `become_candidate` |
-| Candidate: majority of votes → leader | 2.3 | `handle(request_vote_reply)` |
-| Candidate: AppendEntries from new leader → follower | 2.3 | `handle(append_entries)` |
-| RequestVote: reply false if term < currentTerm | 2.2 | `node::receive` → `reject_stale` |
-| RequestVote: grant if votedFor is null/candidate and log up to date (§5.4.1) | 2.2 | `handle(request_vote)` |
-| Persist currentTerm, votedFor, log before responding | 2.1, 2.2, 4.1, 6.3–6.4 | `storage` calls |
-| Leader: heartbeats to prevent elections | 2.3 | `tick`, `send_append_entries` |
-| Leader: append client command, respond after applied | 4.1, 5.1 | `propose`, `replica` |
-| Leader: send entries from nextIndex; on failure decrement nextIndex | 4.1, 4.2, 4.4 | `send_append_entries`, `handle(append_entries_reply)` |
-| Leader: commit N if majority matchIndex ≥ N and log[N].term == currentTerm (§5.4.2) | 4.3 | `maybe_advance_commit` |
-| AppendEntries: reply false if term < currentTerm | 2.3 | `node::receive` → `reject_stale` |
-| AppendEntries: reply false if log lacks prevLogIndex/prevLogTerm | 4.1 | `handle(append_entries)` |
-| AppendEntries: delete conflicting entries and all after | 4.1 | `handle(append_entries)` |
-| AppendEntries: append new entries | 4.1 | `handle(append_entries)` |
-| AppendEntries: commitIndex = min(leaderCommit, index of last new entry) | 4.1 | `handle(append_entries)` |
-| All servers: apply entries up to commitIndex in order | 4.3, 5.1 | `take_output`, `replica` |
-| Client sessions / at-most-once execution (§8, dissertation §6.3) | 5.2 | `state_machine::apply` |
-| Linearizable reads (§8, dissertation §6.4) | 5.1, 8.1 | log reads, `request_read` |
-| No-op entry at the start of each term (§8) | 4.3 | `become_leader` |
+Test names are quoted from `tests/unit/raft_node_tests.cpp` unless a file is named. Run one with
+`./build/Debug/tests/unit/unit_tests "<name>"` (escape a comma in a name as `\,`).
+
+| Rule (paper, Figure 2 unless noted) | Step | Function | Tests |
+|---|---|---|---|
+| Any message with higher term → update term, become follower | 2.2 | `node::receive` | "newer term -> becomes follower and grants"; "leaders and candidates step down when they see a higher term" |
+| Follower: election timeout → become candidate | 2.1 | `node::tick` | "timeout is random but reproducible"; "one-node cluster elects itself leader" |
+| Candidate: increment term, vote for self, reset timer, send RequestVote | 2.1 | `become_candidate` | "three-node cluster sends exactly two request_vote messages"; "votes are persisted" |
+| Candidate: majority of votes → leader | 2.3 | `handle(request_vote_reply)` | "exactly one leader"; "a reply delivered twice is still one vote"; "a vote from an older term does not count" |
+| Candidate: AppendEntries from new leader → follower | 2.3 | `handle(append_entries)` | "leaders and candidates step down when they see a higher term" |
+| RequestVote: reply false if term < currentTerm | 2.2 | `node::receive` → `reject_stale` | "older term -> refused, and the reply carries our term" |
+| RequestVote: grant if votedFor is null/candidate and log up to date (§5.4.1) | 2.2 | `handle(request_vote)` | "already voted another node -> refused"; "same node asks again -> granted"; "candidate refuses another candidate in the same term"; "vote only for a candidate whose log is at least as up to date" |
+| Persist currentTerm, votedFor, log before responding | 2.1, 2.2, 4.1, 6.3–6.4 | `storage` calls | "votes are persisted"; "after granting -> load() shows voted_for saved"; "leader appends a proposed command, persists it and sends it to every peer"; `file_storage_tests.cpp`: "a node votes, appends, and comes back with the same state"; `sim_tests.cpp`: "persistence: a node that forgets its vote lets two leaders win the same term" |
+| Leader: heartbeats to prevent elections | 2.3 | `tick`, `send_append_entries` | "heartbeats prevent elections over 1000 ticks"; "a heartbeat resends entries the peers have not confirmed" |
+| Leader: append client command, respond after applied | 4.1, 5.1 | `propose`, `replica` | "leader appends a proposed command, persists it and sends it to every peer"; `replica_tests.cpp`: "put then get returns the value" |
+| Leader: send entries from nextIndex; on failure decrement nextIndex | 4.1, 4.2, 4.4 | `send_append_entries`, `handle(append_entries_reply)` | "a leader brings lagging and conflicting followers up to date in one heartbeat round"; "after a rejection, the leader jumps back to just past the follower's last entry"; "duplicated and reordered replies leave next_index/match_index correct"; "a lagging follower catches up in batches that each fit in one datagram" |
+| Leader: commit N if majority matchIndex ≥ N and log[N].term == currentTerm (§5.4.2) | 4.3 | `maybe_advance_commit` | "figure 8, situation 3"; "1-node cluster commits immediately"; "a proposal on a 3-node cluster is committed on all nodes and appears in committed exactly once" |
+| AppendEntries: reply false if term < currentTerm | 2.3 | `node::receive` → `reject_stale` | "leader refuses append_entries from an older term" |
+| AppendEntries: reply false if log lacks prevLogIndex/prevLogTerm | 4.1 | `handle(append_entries)` | "follower accepts append_entries only if it has the entry at prev_log_index (Figure 7)" |
+| AppendEntries: delete conflicting entries and all after | 4.1 | `handle(append_entries)` | "follower ends up with the leader's log once prev_log_index matches (Figure 7)"; "a late, older append_entries does not truncate matching entries" |
+| AppendEntries: append new entries | 4.1 | `handle(append_entries)` | "follower replicates leader's log" |
+| AppendEntries: commitIndex = min(leaderCommit, index of last new entry) | 4.1 | `handle(append_entries)` | "follower commits only as far as it has verified" |
+| All servers: apply entries up to commitIndex in order | 4.3, 5.1 | `take_output`, `replica` | "a proposal on a 3-node cluster is committed on all nodes and appears in committed exactly once"; `replica_tests.cpp`: "followers apply committed entries too"; `sim_tests.cpp`: "cluster: chaos with proposals keeps every safety invariant" (State Machine Safety) |
+| Client sessions / at-most-once execution (§8, dissertation §6.3) | 5.2 | `state_machine::apply` | `kv_tests.cpp`: "a retry executes once and answers the same result twice", "a retried put does not undo another client's later write", "eviction removes the least recently used session"; `replica_tests.cpp`: "a retried cas at the new leader answers ok, not cas_failed" |
+| Linearizable reads (§8, dissertation §6.4) | 5.1, 8.1, 8.2 | `request_read`, `replica::submit` | all `[read_index]` tests, e.g. "read_index: a leader cut off from the majority never confirms a read"; `sim_tests.cpp`: "cluster: under chaos, the clients' history stays linearizable" |
+| No-op entry at the start of each term (§8) | 4.3 | `become_leader` | "figure 8, situation 3"; "read_index: a new leader's read waits until an entry of its term is committed" |
+
+The four safety properties of Figure 3 are checked continuously by `tests/sim/invariant_checker.cpp`
+(Election Safety, Log Matching, Leader Completeness, State Machine Safety; tests "invariant_checker: …").
+Leader Append-Only holds by construction: only `handle(append_entries)` truncates the log, and it asserts that
+this node is not the leader.
 
 ## Appendix B: Ideas beyond this plan
 
