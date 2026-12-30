@@ -1,4 +1,5 @@
 add_library(hammurabi_net STATIC address.cpp
+                                 client.cpp
                                  frame_stream.cpp
                                  host.cpp
                                  log.cpp

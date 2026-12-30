@@ -1,6 +1,7 @@
 include(Catch)
 
 add_executable(integration_tests client_protocol_tests.cpp
+                                 client_tests.cpp
                                  host_tests.cpp
                                  udp_transport_tests.cpp)
 
