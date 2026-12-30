@@ -87,6 +87,12 @@ jobs:
         env:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
+      # Real processes, real signals and the real CLI: three nodes, a killed leader, a full restart.
+      - name: Smoke test
+        run: scripts/smoke_test.sh
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
   format:
     runs-on: ubuntu-24.04
     steps:
