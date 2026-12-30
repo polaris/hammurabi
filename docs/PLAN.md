@@ -2126,6 +2126,11 @@ using a hand-scripted message sequence:
 
 The test asserts that the Election Safety checker **detects** two leaders in term 5.
 
+The script needs exact control over every message, so it uses three `raft::node`s and the
+`invariant_checker` directly, without the cluster. All three start in term 4, so the next election is in
+term 5. A second section restarts A from its own disk instead: A remembers its vote, refuses C, and C stays a
+candidate.
+
 **Why this way:** It documents the reason in code, and it proves the invariant checker would catch the bug.
 A checker that never fires might simply be broken.
 

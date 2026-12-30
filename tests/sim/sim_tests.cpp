@@ -775,3 +775,74 @@ TEST_CASE("cluster: after all nodes restart, the committed data is still there",
     CHECK(c.machine(1) == before); // data and sessions
     CHECK(c.machines_agree());
 }
+
+namespace {
+
+// Ticks n until its election timer fires, and returns the RequestVote it sends to peer.
+hammurabi::raft::envelope campaign(hammurabi::raft::node& n, hammurabi::raft::node_id peer) {
+    using hammurabi::raft::role;
+    for (int i = 0; i < 100 && n.current_role() != role::candidate; ++i) {
+        n.tick();
+    }
+    REQUIRE(n.current_role() == role::candidate);
+    for (const auto& env : n.take_output().messages) {
+        if (env.to == peer) {
+            return env;
+        }
+    }
+    FAIL("no RequestVote to " << peer);
+    return {}; // unreachable: FAIL throws
+}
+
+// Hands env to n, and returns n's only answer.
+hammurabi::raft::envelope answer_of(hammurabi::raft::node& n, const hammurabi::raft::envelope& env) {
+    n.receive(env);
+    auto out = n.take_output();
+    REQUIRE(out.messages.size() == 1);
+    return out.messages.front();
+}
+
+} // namespace
+
+TEST_CASE("persistence: a node that forgets its vote lets two leaders win the same term", "[sim]") {
+    // Example 1 of section 5.7, scripted message by message.
+    using namespace hammurabi::raft;
+    using hammurabi::sim::invariant_checker;
+    using hammurabi::sim::invariant_violation;
+
+    const std::vector<node_id> members{1, 2, 3}; // A, B, C
+    const auto config_for = [&members](node_id self) {
+        return config{.self = self, .members = members, .random_seed = self};
+    };
+    // All three are in term 4, so the next election is in term 5.
+    const persistent_state term_4{.hard = {.term = 4, .voted_for = std::nullopt}, .log = {}};
+    memory_storage a_disk{term_4};
+    memory_storage b_disk{term_4};
+    memory_storage c_disk{term_4};
+    node b{config_for(2), &b_disk};
+    node c{config_for(3), &c_disk};
+    invariant_checker check;
+
+    {
+        // 1. A votes for B in term 5. With its own vote, B has a majority and leads term 5.
+        node a{config_for(1), &a_disk};
+        b.receive(answer_of(a, campaign(b, 1)));
+        REQUIRE(b.current_role() == role::leader);
+        REQUIRE(b.current_term() == 5);
+        check.observe_leader(2, 5, b.log(), 1);
+    } // 2. A crashes.
+
+    SECTION("A restarts from its disk: it remembers its vote and refuses C") {
+        node a{config_for(1), &a_disk};
+        c.receive(answer_of(a, campaign(c, 1)));
+        CHECK(c.current_role() == role::candidate);
+    }
+    SECTION("A restarts with an empty disk: it votes again, and the checker sees two leaders in term 5") {
+        memory_storage empty_disk;
+        node a{config_for(1), &empty_disk};
+        c.receive(answer_of(a, campaign(c, 1))); // 3. C asks A for a vote in term 5
+        REQUIRE(c.current_role() == role::leader);
+        REQUIRE(c.current_term() == 5);
+        CHECK_THROWS_AS(check.observe_leader(3, 5, c.log(), 2), invariant_violation);
+    }
+}
