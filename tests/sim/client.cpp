@@ -106,9 +106,15 @@ std::uint32_t client::id() const {
 
 void client::start(tick_t now) {
     const auto op_number = next_op_number_++;
-    auto request = session_
-                       ? kv::request{.client_id = *session_, .sequence = ++sequence_, .op = random_operation(op_number)}
-                       : kv::request{.op = kv::register_client{}};
+    kv::request request{.op = kv::register_client{}};
+    if (session_) {
+        auto op = random_operation(op_number);
+        // A get changes nothing, so it needs no session (section 5.8) and takes no sequence number. Numbering it
+        // would leave a gap in the session whenever a read is answered without the log (phase 8).
+        request = std::holds_alternative<kv::get>(op)
+                      ? kv::request{.op = std::move(op)}
+                      : kv::request{.client_id = *session_, .sequence = ++sequence_, .op = std::move(op)};
+    }
     send(current_.emplace(in_flight{.op_number = op_number, .request = std::move(request), .call = now}), now);
 }
 
@@ -135,8 +141,8 @@ void client::complete(const in_flight& op, const kv::result& result, tick_t now)
     next_start_ = now + random_between(rng_, 0, cfg_.max_think);
 }
 
-// The outcome stays unknown. A data operation is recorded as such; then the client registers anew, because the
-// next sequence number would leave a gap if this request never ran.
+// The outcome stays unknown. A data operation is recorded as such. A numbered request also ends the session: the
+// next sequence number would leave a gap if this request never ran, so the client registers anew.
 void client::abandon(const in_flight& op, tick_t now) {
     if (!op.registers()) {
         history_.push_back(recorded_op{
@@ -147,7 +153,9 @@ void client::abandon(const in_flight& op, tick_t now) {
             .ret = never,
         });
     }
-    session_.reset();
+    if (op.numbered()) {
+        session_.reset();
+    }
     current_.reset();
     next_start_ = now;
 }

@@ -5,13 +5,16 @@
 #include <catch2/generators/catch_generators_range.hpp>
 #include <hammurabi/kv/command.h>
 #include <hammurabi/kv/protocol.h>
+#include <hammurabi/overloaded.h>
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
 #include <sim/client.h>
+#include <sim/client_packet.h>
 #include <sim/cluster.h>
 #include <sim/history.h>
 #include <sim/invariant_checker.h>
+#include <sim/linearizability.h>
 #include <sim/network.h>
 #include <sim/random.h>
 #include <sim/sim_string_makers.h> // IWYU pragma: keep
@@ -32,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -83,12 +87,44 @@ void apply_random_faults(hammurabi::sim::network<hammurabi::raft::envelope>& net
     net.set_delay(1, random_between(rng, 1, 5)); // well below the election timeout of 15 ticks
 }
 
+// Loss, duplication and delay between clients and nodes, and sometimes one node unreachable for every client.
+void apply_random_client_faults(hammurabi::sim::network<hammurabi::sim::client_packet>& net, std::mt19937_64& rng,
+                                std::size_t size) {
+    using namespace hammurabi::sim;
+    using hammurabi::raft::node_id;
+
+    net.heal();
+    if (rng() % 4 == 0) {
+        net.isolate(endpoint::node(static_cast<node_id>(random_between(rng, 1, size))));
+    }
+    net.set_loss(static_cast<int>(random_between(rng, 0, 200)));
+    net.set_duplication(static_cast<int>(random_between(rng, 0, 200)));
+    net.set_delay(1, random_between(rng, 1, 5));
+}
+
 // Heal everything: partitions, loss, duplication and delay.
-void calm(hammurabi::sim::network<hammurabi::raft::envelope>& net) {
+template<typename Packet>
+void calm(hammurabi::sim::network<Packet>& net) {
     net.heal();
     net.set_loss(0);
     net.set_duplication(0);
     net.set_delay(1, 1);
+}
+
+// The operations on one key, one per line: what a failed linearizability check needs to show.
+std::string operations_on(const std::vector<hammurabi::sim::recorded_op>& ops, const std::string& key) {
+    std::string result;
+    for (const auto& op : ops) {
+        const bool on_key = std::visit(hammurabi::overloaded{
+                                           [](const hammurabi::kv::register_client&) { return false; },
+                                           [&key](const auto& o) { return o.key == key; },
+                                       },
+                                       op.op);
+        if (on_key) {
+            result += std::format("{}\n", op);
+        }
+    }
+    return result;
 }
 
 // Adds clients and runs until all of them are done and every node has caught up. Then all state machines must be
@@ -501,7 +537,7 @@ TEST_CASE("same seed → same delivery", "[sim]") {
     CHECK(a_delivered == b_delivered);
 }
 
-TEST_CASE("cluster: chaos, then heal → a stable leader", "[sim]") {
+TEST_CASE("cluster: chaos, then heal → a stable leader", "[sim][chaos]") {
     using namespace hammurabi::sim;
 
     constexpr std::size_t size = 5;
@@ -526,7 +562,7 @@ TEST_CASE("cluster: chaos, then heal → a stable leader", "[sim]") {
     REQUIRE(stable);
 }
 
-TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim]") {
+TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][chaos]") {
     using namespace hammurabi::sim;
     using hammurabi::raft::role;
 
@@ -605,4 +641,43 @@ TEST_CASE("cluster: the same seed gives the same recorded history", "[sim]") {
     const auto first = run();
     CHECK_FALSE(first.empty());
     CHECK(first == run());
+}
+
+TEST_CASE("cluster: under chaos, the clients' history stays linearizable", "[sim][chaos]") {
+    using namespace hammurabi::sim;
+
+    constexpr std::size_t size = 5;
+    constexpr tick_t chaos_ticks = 3000;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(20)));
+    CAPTURE(seed);
+
+    cluster c{size, seed};
+    std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
+    // The think time spreads each client's operations over the whole chaos phase. Clients give up sooner than by
+    // default, so faults leave operations with unknown outcomes, which the checker must handle. Two keys and 100
+    // operations keep the history per key at a few dozen operations, so the check stays fast.
+    const client_config cfg{.retry_after = 20, .give_up_after = 150, .max_think = 150, .operations = 25, .keys = 2};
+    for (int i = 0; i < 4; ++i) {
+        c.add_client(cfg);
+    }
+
+    while (c.now() < chaos_ticks) {
+        apply_random_faults(c.net(), chaos, size);
+        apply_random_client_faults(c.client_net(), chaos, size);
+        c.run_for(std::min(random_between(chaos, 50, 300), chaos_ticks - c.now()));
+    }
+
+    calm(c.net());
+    calm(c.client_net());
+    const bool done = c.run_until([&c]() -> bool { return c.clients_done(); }, 10'000);
+    UNSCOPED_INFO(c.describe() << c.history());
+    REQUIRE(done);
+
+    const auto ops = c.operations();
+    const auto bad = non_linearizable_key(ops);
+    if (bad) {
+        UNSCOPED_INFO("not linearizable on key " << *bad << ":\n" << operations_on(ops, *bad));
+    }
+    CHECK_FALSE(bad.has_value());
 }

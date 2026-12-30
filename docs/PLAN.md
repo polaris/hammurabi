@@ -1914,10 +1914,13 @@ public:
 
 What the client does:
 1. Register (`client_id = 0`, `sequence = 0`). The answer `registered{id}` opens the session.
-2. Then repeatedly, after a random think time: pick a random operation on a random key, number it
-   (`sequence + 1`) and send it to the current node. `get`, `put`, `remove` and `cas` are equally likely.
-   Written values are unique (`"c2.17"`: client 2, operation 17), so the checker of step 5.4 can tell writes
-   apart. `cas` expects the value this client last saw for the key.
+2. Then repeatedly, after a random think time: pick a random operation on a random key and send it to the
+   current node. `get`, `put`, `remove` and `cas` are equally likely. Writes are numbered in the session
+   (`sequence + 1`); a `get` goes without a session (`client_id = 0`, `sequence = 0`), like the CLI's in
+   step 7.4. A numbered `get` would leave a gap in the session whenever a read is answered without the log, as
+   the naive read of step 5.5 and ReadIndex in phase 8 do. Written values are unique (`"c2.17"`: client 2,
+   operation 17), so the checker of step 5.4 can tell writes apart. `cas` expects the value this client last
+   saw for the key.
 3. Answers:
    - `result`: record it; the operation is done.
    - `not_leader` with a hint: send the same request to the hinted node at once. Without a hint: wait
@@ -1926,9 +1929,10 @@ What the client does:
      evicted (section 5.8). Then register again.
    - `malformed`, `too_large`: the client itself is broken; throw.
 4. No answer within `retry_after`: send the **same** request (same sequence number) to the next node.
-5. No answer within `give_up_after` of the first send: record **unknown** and register again. Continuing with
-   the next sequence number is not possible: if the request never ran, that leaves a gap, and the state machine
-   answers a gap with `malformed`. Giving up on a registration records nothing; the client registers anew.
+5. No answer within `give_up_after` of the first send: record **unknown**. After a write, register again.
+   Continuing with the next sequence number is not possible: if the request never ran, that leaves a gap, and
+   the state machine answers a gap with `malformed`. A `get` took no number, so the session goes on. Giving up
+   on a registration records nothing; the client registers anew.
 
 **Correlation.** Every operation, registrations included, gets a client-local `op_number`. The packet carries
 it and the cluster echoes it. The client ignores answers with any other number. Without it, duplicates break
@@ -2054,9 +2058,23 @@ in small.
 finish, then run `is_linearizable` on the whole history. Keep the number of operations per key small (a few
 dozen) so the check stays fast.
 
+- Five nodes, four clients with 25 operations each on two keys: about 50 operations per key.
+- Faults on both networks, changed every 50–300 ticks for 3000 ticks: the Raft network as in step 4.5; the
+  client network with loss, duplication and delay, and sometimes one node that no client can reach.
+- The clients think up to 150 ticks between operations, so their operations spread over the whole chaos
+  phase. They give up after 150 ticks instead of 500, so faults leave operations with unknown outcomes, which
+  the checker must handle.
+- On failure the test prints the operations on the bad key (`non_linearizable_key`).
+- The existing chaos tests of steps 3.2 and 4.5 get the `[chaos]` tag too.
+
 **Why this way:** This is the strongest single test in the project. A deliberately broken variant shows that
 the test has teeth. Temporarily answer `get` from the leader's local map without going through the log (the
 naive read from section 5.9), and watch the test catch it within a few seeds. Then revert.
+
+The experiment found a flaw in step 5.3 first: the simulated client numbered its `get`s. A `get` answered
+without the log never reaches the session, so the next write had a gap and was rejected as `malformed`. Since
+then a `get` goes without a session. With that fixed, the naive read fails 3 of 20 seeds, seed 1 among them: a
+`cas` returns at tick 2107, and a `get` called at tick 2133 still returns the value from before the `cas`.
 
 **Check:** `ctest --preset conan-debug -L chaos`. All seeds green. Record in the commit message how long the
 suite takes.
