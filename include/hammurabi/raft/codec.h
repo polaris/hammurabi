@@ -27,6 +27,10 @@ enum class message_type : std::uint8_t {
 
 [[nodiscard]] std::size_t encoded_size(const log_entry& entry); // used for batching in step 4.4
 
+// One log entry on its own, in the same layout as inside AppendEntries. The log file stores these (step 6.4).
+[[nodiscard]] std::vector<std::byte> encode(const log_entry& entry);
+[[nodiscard]] std::expected<log_entry, wire::decode_error> decode_log_entry(std::span<const std::byte> bytes);
+
 } // namespace hammurabi::raft
 
 #endif // HAMMURABI_RAFT_CODEC_H

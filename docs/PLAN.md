@@ -2233,6 +2233,19 @@ plus a unique name):
 no reply was sent and no vote was cast. Dropping it is the same as if the crash had happened one moment
 earlier.
 
+Details:
+- The payload is `raft::encode(const log_entry&)`, the same layout an entry has inside `AppendEntries`, with
+  `raft::decode_log_entry` as its counterpart. One format for entries, on the wire and on disk.
+- The log is opened with `O_APPEND`, and the directory is synced after the file is created: a new file must
+  not vanish in a crash together with the entries synced into it.
+- A record is "broken" if its header is incomplete, its length runs past the end of the file, its CRC does
+  not match (the length reached the disk, the data did not), or its payload does not decode.
+- `file_storage::discarded_bytes()` reports how much `load()` cut off. The storage itself never prints; the
+  host logs a warning (step 7.2).
+- **Limit.** A damaged record in the middle of the log (bit rot) cannot be told apart from a torn tail, so
+  everything after it is dropped too. A torn write can only ever be at the end. Production systems such as
+  etcd refuse to start on damage in the middle. We trust the disk apart from torn writes; the README says so.
+
 **Check:** `[storage]` tests:
 - Append, reload, compare.
 - Truncate in the middle, append again, reload.

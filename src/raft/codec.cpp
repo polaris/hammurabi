@@ -61,6 +61,10 @@ entry_kind read_entry_kind(wire::reader& r) {
 // The smallest encoded entry: u64 term, u8 kind and the u32 length of empty data.
 constexpr std::size_t min_encoded_entry_size = 8 + 1 + 4;
 
+log_entry read_log_entry(wire::reader& r) {
+    return log_entry{.term = r.u64(), .kind = read_entry_kind(r), .data = r.bytes()};
+}
+
 std::vector<log_entry> read_entries(wire::reader& r) {
     std::vector<log_entry> entries;
     const std::uint32_t count = r.u32();
@@ -71,7 +75,7 @@ std::vector<log_entry> read_entries(wire::reader& r) {
     }
     entries.reserve(count);
     for (std::uint32_t i = 0; i < count; i++) {
-        entries.push_back(log_entry{.term = r.u64(), .kind = read_entry_kind(r), .data = r.bytes()});
+        entries.push_back(read_log_entry(r));
     }
     return entries;
 }
@@ -119,6 +123,21 @@ std::vector<std::byte> encode(const envelope& env) {
 
 std::size_t encoded_size(const log_entry& entry) {
     return min_encoded_entry_size + entry.data.size();
+}
+
+std::vector<std::byte> encode(const log_entry& entry) {
+    wire::writer w;
+    write(w, entry);
+    return std::move(w).take();
+}
+
+std::expected<log_entry, wire::decode_error> decode_log_entry(std::span<const std::byte> bytes) {
+    wire::reader r{bytes};
+    auto entry = read_log_entry(r);
+    if (const auto done = r.finish(); !done) {
+        return std::unexpected(done.error());
+    }
+    return entry;
 }
 
 std::expected<envelope, wire::decode_error> decode_envelope(std::span<const std::byte> datagram) {

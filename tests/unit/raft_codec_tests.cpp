@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <span>
 #include <utility>
 #include <vector>
@@ -194,4 +195,21 @@ TEST_CASE("decode datagram with trailing bytes", "[raft][codec]") {
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error() == hammurabi::wire::decode_error::trailing_bytes);
     }
+}
+
+TEST_CASE("a single log entry round-trips, in the layout it has inside AppendEntries", "[raft][codec]") {
+    using namespace hammurabi::raft;
+
+    const log_entry entry{.term = 7, .kind = entry_kind::command, .data = {std::byte{0xff}, std::byte{0x01}}};
+    const auto bytes = encode(entry);
+    CHECK(bytes.size() == encoded_size(entry));
+    CHECK(decode_log_entry(bytes) == entry);
+
+    for (std::size_t n = 0; n < bytes.size(); ++n) {
+        CAPTURE(n);
+        CHECK(decode_log_entry(std::span{bytes}.first(n)) == std::unexpected{hammurabi::wire::decode_error::truncated});
+    }
+    auto longer = bytes;
+    longer.push_back(std::byte{0});
+    CHECK(decode_log_entry(longer) == std::unexpected{hammurabi::wire::decode_error::trailing_bytes});
 }
