@@ -9,6 +9,8 @@
 #include <sim/sim_string_makers.h> // IWYU pragma: keep
 #include <sim/types.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <format>
 #include <map>
 #include <optional>
@@ -24,13 +26,13 @@ namespace {
 using namespace hammurabi;
 using namespace hammurabi::sim;
 
-// Short timeouts, no think time and two operations keep the tests small.
+// Short timeouts and no think time keep the tick arithmetic small.
 constexpr client_config quick{
     .retry_after = 10,
     .give_up_after = 50,
     .no_leader_backoff = 3,
     .max_think = 0,
-    .operations = 2,
+    .operations = 20,
     .keys = 1,
 };
 
@@ -47,6 +49,10 @@ client_packet sent(client& c) {
 
 kv::request request_in(const client_packet& packet) {
     return std::get<kv::request>(packet.body);
+}
+
+bool is_get(const client_packet& packet) {
+    return std::holds_alternative<kv::get>(request_in(packet).op);
 }
 
 // What the addressed node would send back.
@@ -68,47 +74,70 @@ client_packet register_as_7(client& c) {
     return sent(c);
 }
 
+// Which operation comes next is random. This answers requests one tick apart until the client sends a get
+// (want_get) or a write, and returns that request. now is the tick of the request passed in, and ends as the tick
+// of the request returned.
+client_packet next_of_kind(client& c, client_packet packet, tick_t& now, bool want_get) {
+    while (is_get(packet) != want_get) {
+        c.receive(answer(packet, kv::result{.code = kv::status::not_found, .value = std::nullopt}), ++now);
+        c.tick(now);
+        packet = sent(c);
+    }
+    return packet;
+}
+
 } // namespace
 
-TEST_CASE("client: registers first, then numbers its requests from 1", "[sim]") {
+TEST_CASE("client: registers first, then numbers its writes from 1 and sends gets without a session", "[sim]") {
     auto c = make_client();
     c.tick(1);
     const auto registration = sent(c);
     CHECK(registration.from == endpoint::client(1));
     CHECK(request_in(registration) == kv::request{.client_id = 0, .sequence = 0, .op = kv::register_client{}});
-
     c.receive(answer(registration, kv::registered{.client_id = 7}), 2);
-    c.tick(2);
-    const auto first = sent(c);
-    CHECK(request_in(first).client_id == 7);
-    CHECK(request_in(first).sequence == 1);
-    CHECK(first.op_number != registration.op_number);
 
-    c.receive(answer(first, kv::result{}), 4);
-    c.tick(4);
-    const auto second = sent(c);
-    CHECK(request_in(second).client_id == 7);
-    CHECK(request_in(second).sequence == 2);
+    std::uint64_t next_sequence = 1;
+    std::size_t gets = 0;
+    for (tick_t t = 2; !c.done(); ++t) {
+        c.tick(t);
+        const auto packet = sent(c);
+        CHECK(packet.op_number != registration.op_number);
+        const auto req = request_in(packet);
+        CAPTURE(req);
+        if (std::holds_alternative<kv::get>(req.op)) {
+            CHECK(req.client_id == 0); // changes nothing, so it needs no session
+            CHECK(req.sequence == 0);
+            ++gets;
+        } else {
+            CHECK(req.client_id == 7);
+            CHECK(req.sequence == next_sequence++); // gap-free, gets in between take no number
+        }
+        c.receive(answer(packet, kv::result{}), t + 1);
+    }
+    CHECK(gets > 0);
+    CHECK(next_sequence > 1);
 }
 
 TEST_CASE("client: records call and return tick, and is done after its operations", "[sim]") {
     auto c = make_client();
     const auto first = register_as_7(c);
-    c.receive(answer(first, kv::result{.code = kv::status::not_found}), 5);
+    c.receive(answer(first, kv::result{.code = kv::status::not_found, .value = std::nullopt}), 5);
     REQUIRE(c.history().size() == 1);
     CHECK(c.history()[0] == recorded_op{
                                 .client = 1,
                                 .op = request_in(first).op,
-                                .result = kv::result{.code = kv::status::not_found},
+                                .result = kv::result{.code = kv::status::not_found, .value = std::nullopt},
                                 .call = 2,
                                 .ret = 5,
                             });
     CHECK_FALSE(c.done());
 
-    c.tick(5);
-    c.receive(answer(sent(c), kv::result{}), 9);
-    CHECK(c.done());
-    c.tick(10);
+    for (tick_t t = 5; !c.done(); t += 2) {
+        c.tick(t);
+        c.receive(answer(sent(c), kv::result{}), t + 1);
+    }
+    CHECK(c.history().size() == quick.operations);
+    c.tick(1000);
     CHECK(c.take_output().empty());
 }
 
@@ -168,34 +197,62 @@ TEST_CASE("client: ignores answers to an older operation", "[sim]") {
 
     c.receive(answer(first, kv::result{}), 4);
     CHECK(c.history().size() == 1);
-    c.tick(4);
-    CHECK(request_in(sent(c)).client_id == 7); // still the first session
+    tick_t now = 4;
+    c.tick(now);
+    CHECK(request_in(next_of_kind(c, sent(c), now, false)).client_id == 7); // still the first session
 }
 
-TEST_CASE("client: gives up after give_up_after, records unknown and registers again", "[sim]") {
+TEST_CASE("client: gives up on a write after give_up_after, records unknown and registers again", "[sim]") {
     auto c = make_client();
-    const auto first = register_as_7(c); // call = 2, give_up_after = 50: gives up at tick 52
-    for (tick_t t = 3; t < 52; ++t) {
+    tick_t call = 2;
+    const auto write = next_of_kind(c, register_as_7(c), call, false); // gives up at call + 50
+    const auto before = c.history().size();
+    for (tick_t t = call + 1; t < call + 50; ++t) {
         c.tick(t);
         [[maybe_unused]] const auto retries = c.take_output();
     }
-    CHECK(c.history().empty());
+    CHECK(c.history().size() == before);
 
-    c.tick(52);
-    REQUIRE(c.history().size() == 1);
-    CHECK(c.history()[0] == recorded_op{
-                                .client = 1,
-                                .op = request_in(first).op,
-                                .result = std::nullopt,
-                                .call = 2,
-                                .ret = never,
-                            });
+    c.tick(call + 50);
+    REQUIRE(c.history().size() == before + 1);
+    CHECK(c.history().back() == recorded_op{
+                                    .client = 1,
+                                    .op = request_in(write).op,
+                                    .result = std::nullopt,
+                                    .call = call,
+                                    .ret = never,
+                                });
 
-    c.tick(53);
+    c.tick(call + 51); // if the write never ran, its successor would leave a gap: a new session instead
     CHECK(std::holds_alternative<kv::register_client>(request_in(sent(c)).op));
 
-    c.receive(answer(first, kv::result{}), 54); // too late: the operation stays unknown
-    CHECK(c.history().size() == 1);
+    c.receive(answer(write, kv::result{}), call + 52); // too late: the operation stays unknown
+    CHECK(c.history().size() == before + 1);
+}
+
+TEST_CASE("client: gives up on a get, records unknown and keeps its session", "[sim]") {
+    auto c = make_client();
+    tick_t call = 2;
+    const auto read = next_of_kind(c, register_as_7(c), call, true);
+    for (tick_t t = call + 1; t < call + 50; ++t) {
+        c.tick(t);
+        [[maybe_unused]] const auto retries = c.take_output();
+    }
+    c.tick(call + 50);
+    REQUIRE_FALSE(c.history().empty());
+    CHECK(c.history().back() == recorded_op{
+                                    .client = 1,
+                                    .op = request_in(read).op,
+                                    .result = std::nullopt,
+                                    .call = call,
+                                    .ret = never,
+                                });
+
+    tick_t now = call + 51; // the get took no sequence number, so no gap: the session goes on
+    c.tick(now);
+    const auto next = sent(c);
+    CHECK_FALSE(std::holds_alternative<kv::register_client>(request_in(next).op));
+    CHECK(request_in(next_of_kind(c, next, now, false)).client_id == 7);
 }
 
 TEST_CASE("client: gives up on a registration without recording anything", "[sim]") {
@@ -216,13 +273,15 @@ TEST_CASE("client: gives up on a registration without recording anything", "[sim
 
 TEST_CASE("client: session_expired is recorded as unknown, then the client registers again", "[sim]") {
     auto c = make_client();
-    const auto first = register_as_7(c);
-    c.receive(answer(first, kv::rejection::session_expired), 5);
-    REQUIRE(c.history().size() == 1);
-    CHECK_FALSE(c.history()[0].result.has_value());
-    CHECK(c.history()[0].ret == never);
+    tick_t now = 2;
+    const auto write = next_of_kind(c, register_as_7(c), now, false);
+    const auto before = c.history().size();
+    c.receive(answer(write, kv::rejection::session_expired), now + 1);
+    REQUIRE(c.history().size() == before + 1);
+    CHECK_FALSE(c.history().back().result.has_value());
+    CHECK(c.history().back().ret == never);
 
-    c.tick(5);
+    c.tick(now + 1);
     CHECK(std::holds_alternative<kv::register_client>(request_in(sent(c)).op));
 }
 

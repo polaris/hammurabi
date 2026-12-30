@@ -30,7 +30,8 @@ struct client_config {
 };
 
 // A simulated client that behaves like the CLI: it registers, then runs random operations one at a time and
-// retries each until it gets an answer or gives up. Without I/O: the cluster ticks it and delivers its packets.
+// retries each until it gets an answer or gives up. Writes are numbered in its session; gets go without one.
+// Without I/O: the cluster ticks it and delivers its packets.
 class client {
 public:
     // nodes maps the client address of each node ("n1") to its id: leader hints name addresses.
@@ -53,6 +54,7 @@ private:
         tick_t resend_at = 0; // move on to the next node then, unless an answer arrives first
 
         [[nodiscard]] bool registers() const { return std::holds_alternative<kv::register_client>(request.op); }
+        [[nodiscard]] bool numbered() const { return request.sequence != 0; } // a write in a session
     };
 
     // These take the operation in flight as a parameter instead of reading current_, so no access to the optional
@@ -73,7 +75,7 @@ private:
 
     raft::node_id target_ = 0;             // where requests go: the last node that looked like the leader
     std::optional<std::uint64_t> session_; // the client id, once registered
-    std::uint64_t sequence_ = 0;           // of the last data operation in this session
+    std::uint64_t sequence_ = 0;           // of the last write in this session
     std::uint64_t next_op_number_ = 1;
     std::optional<in_flight> current_;
     tick_t next_start_ = 0;                                  // when the next operation may start
