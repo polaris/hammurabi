@@ -610,7 +610,7 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     constexpr tick_t chaos_ticks = 5000;
 
     // Fewer seeds than the election chaos test, to keep the suite fast: with Log Matching checked after every step, a
-    // seed takes about 0.15 s in a Debug build and 0.4 s with sanitizers. HAMMURABI_SEEDS runs more (step 9.3).
+    // seed takes about 0.3 s in a Debug build and 0.9 s with sanitizers. HAMMURABI_SEEDS runs more (step 9.3).
     const auto seed = GENERATE(from_range(chaos_seeds(20)));
     CAPTURE(seed);
 
@@ -618,7 +618,6 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
     // Every command is distinct, so two entries of the same term at the same index differ if Raft mixes them up.
     std::uint64_t next_key = 0;
-    std::uint64_t submitted = 0;
 
     // The cluster checks the invariants after every step and throws on a violation, with the history attached.
     while (c.now() < chaos_ticks) {
@@ -627,12 +626,15 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
         const auto epoch_end = std::min(c.now() + random_between(chaos, 50, 300), chaos_ticks);
         while (c.now() < epoch_end) {
             // Every node in the leader role, so stale leaders in a minority also append entries that must be
-            // overwritten later.
+            // overwritten later. One proposal per leader every 50 ticks or so leaves 50 to 120 commands in the final
+            // log, and keeps the logs short enough to check Log Matching after every step.
             for (hammurabi::raft::node_id id = 1; id <= size; ++id) {
-                if (c.is_up(id) && c.node(id).current_role() == role::leader && random_between(chaos, 0, 9) == 0) {
-                    // A sessionless get on a key never used before: a valid command, unlike any other.
-                    c.submit(id, hammurabi::kv::request{.op = hammurabi::kv::get{.key = std::to_string(next_key++)}});
-                    ++submitted;
+                if (c.is_up(id) && c.node(id).current_role() == role::leader && random_between(chaos, 0, 49) == 0) {
+                    // A put on a key never used before, so its entry is unlike any other. Its session was never
+                    // registered: every state machine answers session_expired, and only the entry matters here. A
+                    // get without a session would not do, because ReadIndex answers it without a log entry.
+                    const hammurabi::kv::put op{.key = std::to_string(next_key++), .value = ""};
+                    c.submit(id, hammurabi::kv::request{.client_id = 1, .sequence = 1, .op = op});
                 }
             }
             c.step();
@@ -644,7 +646,10 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     const bool stable = c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 500);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(stable);
-    CHECK(submitted > 0); // otherwise the test only replicated no-ops
+    // Commands, not only no-ops, reached the log. This test once went on passing with no-ops alone, after step 8.2
+    // had turned the gets it submitted into ReadIndex reads.
+    const auto entries = c.node(require_leader(c)).log();
+    CHECK(std::ranges::count(entries, hammurabi::raft::entry_kind::command, &hammurabi::raft::log_entry::kind) > 0);
 }
 
 TEST_CASE("cluster: three clients without faults complete every operation", "[sim]") {

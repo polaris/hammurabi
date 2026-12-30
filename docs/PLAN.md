@@ -2809,6 +2809,15 @@ Changes while building it:
 - **The long run:** `HAMMURABI_SEEDS=1000` for all three chaos tests, 3000 runs: all pass, in 7.5 minutes in a
   Debug build (101 s, 138 s and 215 s). The comment that put a seed of the proposals test at 0.85 s was stale: it
   is 0.15 s in a Debug build and 0.4 s with sanitizers.
+- **Correction, found while writing the handbook (after step 9.3):** that comment was not stale. The proposals
+  test had become faster because it no longer replicated any command. Since step 8.2, a get without a session is
+  answered by ReadIndex without a log entry, and those were exactly the requests the test submitted;
+  `CHECK(submitted > 0)` only checked that it had submitted something. The test now submits puts in a session that
+  was never registered: every state machine answers `session_expired`, and only the entry counts. About one per
+  leader every 50 ticks leaves 50 to 120 commands in the final log and keeps a seed at 0.3 s in a Debug build
+  (0.9 s with sanitizers). At the end the test checks that the leader's log holds commands; with the old gets that
+  check fails (`0 > 0`). The long run again, 1000 seeds for all three chaos tests: all pass, in 10.5 minutes in a
+  Debug build.
 - **Not done here:** GCC 14, Clang 19 on Linux and the fuzz job run only in GitHub Actions, which needs a push.
   Locally covered: Apple Clang (Debug), ASan + UBSan, clang-tidy, and the fuzzer of step 9.1 with Homebrew LLVM.
 
