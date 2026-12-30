@@ -1,0 +1,102 @@
+ongaro2014:
+  type: article
+  title: In Search of an Understandable Consensus Algorithm
+  author: ["Ongaro, Diego", "Ousterhout, John"]
+  date: 2014
+  parent:
+    type: proceedings
+    title: Proceedings of the 2014 USENIX Annual Technical Conference (USENIX ATC '14)
+    publisher: USENIX Association
+  page-range: 305-319
+  note: "Erweiterte Fassung: https://raft.github.io/raft.pdf"
+
+ongaro2014diss:
+  type: thesis
+  title: "Consensus: Bridging Theory and Practice"
+  author: "Ongaro, Diego"
+  date: 2014
+  organization: Stanford University
+  note: Dissertation
+
+schneider1990:
+  type: article
+  title: "Implementing Fault-Tolerant Services Using the State Machine Approach: A Tutorial"
+  author: "Schneider, Fred B."
+  date: 1990
+  parent:
+    type: periodical
+    title: ACM Computing Surveys
+    volume: 22
+    issue: 4
+  page-range: 299-319
+
+fischer1985:
+  type: article
+  title: Impossibility of Distributed Consensus with One Faulty Process
+  author: ["Fischer, Michael J.", "Lynch, Nancy A.", "Paterson, Michael S."]
+  date: 1985
+  parent:
+    type: periodical
+    title: Journal of the ACM
+    volume: 32
+    issue: 2
+  page-range: 374-382
+
+herlihy1990:
+  type: article
+  title: "Linearizability: A Correctness Condition for Concurrent Objects"
+  author: ["Herlihy, Maurice P.", "Wing, Jeannette M."]
+  date: 1990
+  parent:
+    type: periodical
+    title: ACM Transactions on Programming Languages and Systems
+    volume: 12
+    issue: 3
+  page-range: 463-492
+
+wing1993:
+  type: article
+  title: Testing and Verifying Concurrent Objects
+  author: ["Wing, Jeannette M.", "Gong, Chun"]
+  date: 1993
+  parent:
+    type: periodical
+    title: Journal of Parallel and Distributed Computing
+    volume: 17
+  page-range: 164-182
+
+pillai2014:
+  type: article
+  title: "All File Systems Are Not Created Equal: On the Complexity of Crafting Crash-Consistent Applications"
+  author: ["Pillai, Thanumalayan Sankaranarayana", "Chidambaram, Vijay", "Alagappan, Ramnatthan", "Al-Kiswany, Samer", "Arpaci-Dusseau, Andrea C.", "Arpaci-Dusseau, Remzi H."]
+  date: 2014
+  parent:
+    type: proceedings
+    title: Proceedings of the 11th USENIX Symposium on Operating Systems Design and Implementation (OSDI '14)
+    publisher: USENIX Association
+
+corbet2018:
+  type: article
+  title: PostgreSQL's fsync() surprise
+  author: "Corbet, Jonathan"
+  date: 2018-04
+  parent:
+    type: periodical
+    title: LWN.net
+
+etcdraft:
+  type: repository
+  title: "etcd-io/raft: Raft library for maintaining a replicated state machine"
+  url: https://github.com/etcd-io/raft
+
+porcupine:
+  type: repository
+  title: "Porcupine: a fast linearizability checker"
+  author: "Athalye, Anish"
+  url: https://github.com/anishathalye/porcupine
+
+knossos:
+  type: repository
+  title: "Knossos: verifies the linearizability of experimentally accessible histories"
+  author: "Kingsbury, Kyle"
+  url: https://github.com/jepsen-io/knossos
