@@ -137,6 +137,8 @@ TEST_CASE("frame_stream: a frame over the limit is too_large, one cut off is clo
         CHECK(run(io, read_errors({std::byte{0}, std::byte{1}, std::byte{0}, std::byte{1}})) ==
               std::vector{too_large, closed});
     }
+    // The second read() comes after end-of-file. On Linux it waited forever until frame_stream stopped reading
+    // after its first error; macOS answered it with end-of-file again.
     SECTION("the peer hangs up after 3 of 10 announced bytes") {
         CHECK(run(io, read_errors({std::byte{0}, std::byte{0}, std::byte{0}, std::byte{10}, std::byte{1}, std::byte{2},
                                    std::byte{3}})) == std::vector{closed, closed});

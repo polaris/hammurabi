@@ -23,24 +23,33 @@ namespace hammurabi::net {
 frame_stream::frame_stream(asio::ip::tcp::socket socket) : socket_{std::move(socket)} {}
 
 asio::awaitable<std::expected<std::vector<std::byte>, frame_error>> frame_stream::read() {
+    if (failed_) {
+        // Don't touch the socket again. On Linux a second read after end-of-file would wait forever: Asio's epoll
+        // reactor takes a read of 0 bytes as "nothing left" and waits for the next readiness event, which never comes.
+        co_return std::unexpected(frame_error::closed);
+    }
+    const auto fail = [this](frame_error error) {
+        failed_ = true;
+        return std::unexpected(error);
+    };
     // as_tuple: errors arrive as values. async_read completes only when the whole buffer is full, or on an error.
     std::array<std::byte, sizeof(std::uint32_t)> header{};
     const auto [header_error, header_bytes] =
         co_await asio::async_read(socket_, asio::buffer(header), asio::as_tuple(asio::use_awaitable));
     if (header_error) {
-        co_return std::unexpected(frame_error::closed);
+        co_return fail(frame_error::closed);
     }
     wire::reader reader{header};
     const std::size_t length = reader.u32();
     if (length > max_frame_bytes) {
         // Checked before allocating: a header that announces 1 GB costs us nothing.
-        co_return std::unexpected(frame_error::too_large);
+        co_return fail(frame_error::too_large);
     }
     std::vector<std::byte> payload(length);
     const auto [payload_error, payload_bytes] =
         co_await asio::async_read(socket_, asio::buffer(payload), asio::as_tuple(asio::use_awaitable));
     if (payload_error) {
-        co_return std::unexpected(frame_error::closed);
+        co_return fail(frame_error::closed);
     }
     co_return payload;
 }

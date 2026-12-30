@@ -29,7 +29,8 @@ class frame_stream {
 public:
     explicit frame_stream(asio::ip::tcp::socket socket);
 
-    // The next frame's payload. At most one read() at a time.
+    // The next frame's payload. At most one read() at a time. After the first error every further read() returns
+    // frame_error::closed at once: the stream is gone, or out of step after too_large.
     asio::awaitable<std::expected<std::vector<std::byte>, frame_error>> read();
     // false if the connection is gone. At most one write() at a time.
     asio::awaitable<bool> write(std::vector<std::byte> payload);
@@ -40,6 +41,7 @@ public:
 
 private:
     asio::ip::tcp::socket socket_;
+    bool failed_ = false; // a read() has returned an error
 };
 
 } // namespace hammurabi::net
