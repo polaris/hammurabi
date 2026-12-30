@@ -2729,6 +2729,26 @@ then `not_leader` once it hears the new term; a single-node cluster answers a ge
 finds out-of-bounds reads and giant allocations within seconds; the old `connector` would not have survived
 it. Apple Clang does not ship libFuzzer, so this runs on Linux only.
 
+Changes while building it:
+- The decoders are `raft::decode_envelope`, `raft::decode_log_entry` (log file records), `kv::decode_request`,
+  `kv::decode_response` and `kv::decode_command` (log entries). There is no `kv::decode_operation`.
+- **Coverage in the libraries too.** With `HAMMURABI_FUZZ`, every target gets `-fsanitize=fuzzer-no-link`
+  besides `address,undefined` (now the default for fuzz builds). Without it, libFuzzer would only see the
+  branches of the fuzzer's own small file, not those inside the decoders, and could not steer.
+- **The seed corpus comes from a tool, `fuzz/make_corpus DIR`, not from a unit test.** It writes one valid
+  encoding of each message kind (23 files). A test that writes files when an environment variable is set
+  would be a test with side effects.
+- CMake refuses `HAMMURABI_FUZZ` with anything but LLVM Clang. Locally, Homebrew's LLVM works:
+  `cmake -S . -B build/fuzz -G Ninja -DCMAKE_CXX_COMPILER=$(brew --prefix llvm)/bin/clang++
+  -DCMAKE_CXX_STANDARD=23 -DCMAKE_PREFIX_PATH=$PWD/build/Debug/generators -DBUILD_TESTING=OFF
+  -DHAMMURABI_FUZZ=ON` (the conan toolchain normally sets the standard; the generators directory provides
+  the header-only dependencies).
+- The CI job uploads the crashing input as an artifact when it fails.
+- **Results.** 60 seconds locally: 2.7 million inputs (45,000 per second), 371 new coverage units, no crash.
+  A planted bug (a boolean byte other than 1 decodes as `false`) is caught after about one second, with the
+  4-byte input `01 01 02 02`: an optional flag of 2 decodes as "absent" and encodes back as 0, so the round
+  trip fails.
+
 **Check:** `cmake --preset conan-debug -DHAMMURABI_FUZZ=ON`, build, then
 `./build/Debug/fuzz/decode_fuzzer -max_total_time=60`. No crash. The CI job is green.
 

@@ -93,6 +93,61 @@ jobs:
         env:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
+  # libFuzzer against every decoder (PLAN.md, step 9.1). Clang only: GCC has no libFuzzer, Apple Clang ships without.
+  fuzz:
+    name: ubuntu-24.04 / clang-19 / libFuzzer
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-19
+      CXX: clang++-19
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Clang 19 with its runtime libraries (libFuzzer, sanitizers)
+        run: sudo apt-get update && sudo apt-get install -y clang-19 libclang-rt-19-dev
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install tools
+        run: pip install -r requirements.txt
+
+      - name: Detect Conan profile
+        run: conan profile detect && conan profile show > conan-profile.txt
+
+      - name: Restore Conan cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.conan2/p
+          key: conan-ubuntu-24.04-${{ hashFiles('conanfile.txt', 'conan-profile.txt') }}
+
+      - name: Install dependencies
+        run: conan install . --build=missing -s build_type=Debug -s compiler.cppstd=23 -c tools.cmake.cmaketoolchain:generator=Ninja
+
+      - name: Configure
+        run: cmake --preset conan-debug -DHAMMURABI_FUZZ=ON -DBUILD_TESTING=OFF
+
+      - name: Build
+        run: cmake --build --preset conan-debug --parallel --target decode_fuzzer make_corpus
+
+      - name: Fuzz for 60 seconds
+        run: |
+          ./build/Debug/fuzz/make_corpus corpus
+          ./build/Debug/fuzz/decode_fuzzer corpus -max_total_time=60 -print_final_stats=1
+
+      - name: Keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash
+          path: |
+            crash-*
+            leak-*
+            timeout-*
+            oom-*
+
   format:
     runs-on: ubuntu-24.04
     steps:
