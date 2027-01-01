@@ -105,9 +105,9 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
   table(
     columns: (auto, 1fr, auto),
     table.header[Verzeichnis][Inhalt][Zeilen],
-    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [4712],
+    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [4808],
     [`apps/`], [Die Programme `hammurabi-server` und `hammurabi-cli`], [306],
-    [`tests/unit/`], [Unit-Tests: 220 Testfälle], [5512],
+    [`tests/unit/`], [Unit-Tests: 228 Testfälle], [5871],
     [`tests/sim/`], [Deterministische Simulation, Invarianten, Linearisierbarkeit: 63 Testfälle], [2934],
     [`tests/integration/`], [Echte Sockets auf localhost: 16 Testfälle], [685],
     [`fuzz/`], [libFuzzer für die Decoder der Nachrichten, Log-Einträge, Konfigurationen und Snapshots], [202],
@@ -117,9 +117,9 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
   caption: [Aufbau des Repositorys. Die Zeilen zählen Header und Quelltext, Stand Januar 2027.],
 ) <tab-repo>
 
-Der Produktionscode umfasst damit gut 5000 Zeilen, die Tests sind mit über 9100 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
+Der Produktionscode umfasst damit gut 5000 Zeilen, die Tests sind mit fast 9500 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
 
-Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 299 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
+Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 307 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
 
 == Wie dieses Handbuch aufgebaut ist
 

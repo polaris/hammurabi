@@ -7,7 +7,7 @@
 
 = Mitglieder: Wer zum Cluster gehört <kap-mitglieder>
 
-Bis hierher kannte jeder Server die Mitglieder des Clusters von der Kommandozeile, und sie änderten sich nie. Einen Server zu ersetzen hieß, den ganzen Cluster anzuhalten. Raft kann die Mitglieder im laufenden Betrieb ändern @ongaro2014[§6] @ongaro2014diss[§4]. Dieses Kapitel beginnt mit dem Fundament dafür: Die Mitglieder kommen aus dem Log und aus dem Speicher, nicht mehr von der Kommandozeile, und gezählt wird nur, wer stimmberechtigt ist.
+Bis hierher kannte jeder Server die Mitglieder des Clusters von der Kommandozeile, und sie änderten sich nie. Einen Server zu ersetzen hieß, den ganzen Cluster anzuhalten. Raft kann die Mitglieder im laufenden Betrieb ändern @ongaro2014[§6] @ongaro2014diss[§4]. Dieses Kapitel baut das in zwei Teilen. Zuerst das Fundament: Die Mitglieder kommen aus dem Log und aus dem Speicher, nicht mehr von der Kommandozeile, und gezählt wird nur, wer stimmberechtigt ist. Dann die Änderungen selbst, ein Server auf einmal, mit den Regeln, die sie sicher machen.
 
 == Die Idee <kap-mitglieder-idee>
 
@@ -53,10 +53,25 @@ Das Paper bietet zwei Auswege. *Joint Consensus* geht über eine Zwischenkonfigu
 
 Allgemein: Kommt zu $n$ Servern einer dazu, hat eine alte Mehrheit mindestens $floor(n\/2) + 1$ Server und eine neue mindestens $floor((n+1)\/2) + 1$. Zusammen sind das mindestens $n + 2$, es gibt aber nur $n + 1$ Server. Für das Entfernen gilt dasselbe in umgekehrter Richtung. Größere Änderungen werden zu einer Folge solcher Schritte. hammurabi baut keinen Joint Consensus; ein Server nach dem anderen ist einfacher und reicht.
 
-Die Konfiguration ist selbst ein *Eintrag im Log*, mit eigener Art. So steht jede Änderung an einer festen Stelle zwischen den Befehlen, und jeder Server sieht dieselben Änderungen in derselben Reihenfolge. Zwei Regeln aus dem Entwurf (PLAN.md, Abschnitt 5.14) gelten schon in diesem Fundament:
+Die Konfiguration ist selbst ein *Eintrag im Log*, mit eigener Art. So steht jede Änderung an einer festen Stelle zwischen den Befehlen, und jeder Server sieht dieselben Änderungen in derselben Reihenfolge. Sieben Regeln aus dem Entwurf (PLAN.md, Abschnitt 5.14) machen das sicher; @tab-regeln zeigt, wo dieses Kapitel sie erklärt. Zwei davon gelten schon im Fundament:
 
 - *Gültig ab dem Anhängen.* Ein Server benutzt die neueste Konfiguration in seinem Log, ob committed oder nicht. Schneidet er den Eintrag wieder ab, gilt die vorige.
 - *Nachrichten sind unabhängig von der Konfiguration.* Ein Server nimmt Einträge von Servern an, die er nicht als Mitglieder kennt, und stimmt auch für sie. Ein Server, der zurückliegt, kennt den neuen Leader vielleicht noch nicht. Nur das Zählen richtet sich nach der Konfiguration: Stimmen, Commits und Bestätigungen für Lesezugriffe.
+
+#figure(
+  table(
+    columns: (0.3fr, 2.2fr, 3fr, 0.9fr),
+    table.header[][Regel][Weil][Mehr in],
+    [1], [Eine Konfiguration gilt ab dem Anhängen.], [Der Commit ist kein Zeitpunkt, den alle Server kennen.], [@kap-mitglieder-idee],
+    [2], [Eine Änderung auf einmal.], [Zwei offene Schritte könnten sich zu zwei Votern addieren.], [@kap-mitglieder-aendern],
+    [3], [Erst ein Eintrag des eigenen Terms.], [Sonst verbinden sich Änderungen aus zwei Zweigen des Logs (der Fehler von 2015).], [@kap-mitglieder-2015],
+    [4], [Neue Server beginnen als Learner.], [Ein leerer Voter hielte Commits auf, bis er aufgeholt hat.], [@kap-mitglieder-befoerdern],
+    [5], [Ein Leader, der sich entfernt, führt bis zum Commit weiter.], [Jemand muss den Eintrag verteilen und zählen.], [@kap-mitglieder-selbst],
+    [6], [RequestVote wird ignoriert, solange ein Leader lebt.], [Ein entfernter Server erfährt nichts von seiner Entfernung und wirbt um Stimmen.], [@kap-mitglieder-regel6],
+    [7], [Nachrichten gelten unabhängig von der Konfiguration.], [Ein Server, der zurückliegt, kennt den neuen Leader vielleicht noch nicht.], [@kap-mitglieder-idee],
+  ),
+  caption: [Die Regeln für Änderungen der Mitglieder, nach PLAN.md, Abschnitt 5.14.],
+) <tab-regeln>
 
 #entscheidung(
   [Gültig ab dem Anhängen],
@@ -67,7 +82,7 @@ Die Konfiguration ist selbst ein *Eintrag im Log*, mit eigener Art. So steht jed
   preis: [Ein Server kann mit einer Konfiguration zählen, die nie committed wird. Der Kern muss sie beim Kürzen des Logs zurücknehmen können.],
 )
 
-Wer in der Konfiguration steht, ist ein *Voter* oder ein *Learner*. Ein Learner bekommt das Log wie jeder Follower, stimmt aber nicht und zählt für keine Mehrheit. Ein neuer Server wird zuerst Learner, bis er aufgeholt hat; davon handelt der nächste Schritt. In diesem Kapitel zählt nur: Learner gibt es, und sie zählen nicht.
+Wer in der Konfiguration steht, ist ein *Voter* oder ein *Learner*. Ein Learner bekommt das Log wie jeder Follower, stimmt aber nicht und zählt für keine Mehrheit. Ein neuer Server wird zuerst Learner, bis er aufgeholt hat (@kap-mitglieder-befoerdern). Für das Fundament zählt nur: Learner gibt es, und sie zählen nicht.
 
 == Konfigurationen im Kern <kap-mitglieder-kern>
 
@@ -123,7 +138,7 @@ Vier Stellen zählen, und alle fragen `is_voter`:
 
 Gesendet wird an alle: `broadcast_append_entries` schickt jedem Mitglied außer sich selbst Einträge, Voter wie Learner (Zeile #zeile(node-cpp, "for (const auto& m : configuration_.members) { // voters and learners")).
 
-#merke[Ein Leader muss nicht Voter sein. Einen Leader, der sich selbst entfernt, gibt es mit dem nächsten Schritt; bis sein Eintrag committed ist, führt er weiter, zählt sich aber nicht mit.]
+#merke[Ein Leader muss nicht Voter sein. Entfernt er sich selbst, führt er weiter, bis sein Eintrag committed ist, zählt sich aber nicht mit (@kap-mitglieder-selbst).]
 
 == Die erste Konfiguration <kap-mitglieder-start>
 
@@ -215,6 +230,105 @@ hammurabi-server --id 1 --data-dir run/data/1 --bootstrap \
 
 Beim Start schreibt der Host die Mitglieder in sein Log, etwa „members: 1, 2, 3 (configuration of index 0)“, und jede Änderung danach ebenso. Ein Server ohne Konfiguration meldet „no members yet: waiting for a leader to add this node“.
 
+== Eine Änderung vorschlagen <kap-mitglieder-aendern>
+
+Bis hierher kam eine neue Konfiguration nur von außen ins Log, in einem Test. Jetzt kann der Leader sie selbst vorschlagen, mit `propose_configuration`:
+
+#auszug(node-cpp, "std::expected<log_index, change_error> node::propose_configuration(")
+
+Der Ablauf gleicht `propose` (@kap-log): prüfen, anhängen, verteilen. Neu sind die Gründe für ein „nein“. Ein Follower antwortet `not_leader` mit dem Hinweis auf den Leader, wie bei einem Befehl. Die übrigen Gründe nennt `change_refused`:
+
+#auszug(node-h, "// Why a leader refuses a configuration change", bis: "using change_error")
+
+*Ungültig* ist eine Konfiguration, die sich von der aktuellen in mehr als einem Voter unterscheidet, die keinen Voter mehr hat oder die der Decoder ablehnen würde, also mit Ids, die nicht aufsteigen, doppelt oder 0 sind. Diesen Fall prüft der Leader mit dem Decoder selbst: Was der Decoder ablehnt, darf auch nicht ins eigene Log, denn jeder Server muss mit dem Eintrag zählen können, sobald er ihn hat. Dazu muss der Eintrag in ein einziges AppendEntries passen, wie ein Befehl. Den Unterschied in den Votern zählt eine kleine Funktion:
+
+#auszug(node-cpp, "// The voters of a and b differ in at most one id.", bis: ("bool one_voter_apart(", "}"))
+
+Learner dürfen dabei kommen und gehen, denn sie zählen für keine Mehrheit. Die beiden anderen Gründe sind vorübergehend; ein Client kann es später noch einmal versuchen:
+
+#auszug(node-cpp, "std::optional<change_refused> node::change_blocked() const {")
+
+- *Regel 2: eine Änderung auf einmal.* Solange der letzte Konfigurationseintrag nicht committed ist, kommt kein neuer dazu. Schlüge der Leader {1, 2, 3, 4} und gleich darauf {1, 2, 3, 4, 5} vor, zählte ein Server, der noch keinen der beiden Einträge hat, mit {1, 2, 3}, und andere schon mit fünf Votern: zwei Server Unterschied, und zwei Mehrheiten ohne gemeinsamen Server wären wieder möglich (@abb-zwei-mehrheiten). Ist der Eintrag committed, hat ihn eine Mehrheit, und wer ihn nicht hat, gewinnt keine Wahl mehr (@kap-mitglieder-idee).
+- *Regel 3: erst ein Eintrag des eigenen Terms.* Ein neuer Leader ändert die Mitglieder erst, wenn ein Eintrag seines Terms committed ist, meist sein No-op wenige Millisekunden nach der Wahl. Warum das nötig ist, zeigt der nächste Abschnitt.
+
+#entscheidung(
+  [Ein Server auf einmal statt Joint Consensus],
+  lage: [Die Mitglieder sollen sich im Betrieb ändern, ohne dass es je zwei unabhängige Mehrheiten gibt.],
+  optionen: [(a) Joint Consensus: eine Zwischenkonfiguration aus alter und neuer, in der jede Entscheidung beide Mehrheiten braucht @ongaro2014[§6]. (b) Änderungen um höchstens einen Voter, nacheinander @ongaro2014diss[§4.1].],
+  wahl: [(b).],
+  grund: [Mit (b) überschneiden sich alte und neue Mehrheiten von selbst (@tab-ein-server). Jede Änderung ist ein gewöhnlicher Eintrag, gezählt wird immer mit einer einzigen Konfiguration, und der Kern braucht keine doppelte Zählung für Stimmen, Commits und Lesezugriffe. Die Dissertation empfiehlt diesen Weg als den einfacheren; größere Änderungen werden zu einer Folge von Schritten.],
+  preis: [Zwei Server auszutauschen braucht vier Änderungen der Voter statt einer. Und der einfache Weg hat eine Falle, die erst nach der Dissertation auffiel: Regel 3 (@kap-mitglieder-2015).],
+)
+
+== Der Fehler von 2015 <kap-mitglieder-2015>
+
+Regel 2 allein reicht nicht. 2015, nach seiner Dissertation, beschrieb Diego Ongaro auf der Mailingliste raft-dev einen Ablauf, in dem zwei Leader nacheinander je eine erlaubte Änderung beginnen, in zwei verschiedenen Zweigen des Logs. Jede unterscheidet sich von der gemeinsamen Konfiguration in einem Server, voneinander aber in zweien. Das Beispiel aus PLAN.md, Schritt 11.2: S1 bis S4 sind Voter, S5 ist ein Learner, S1 führt Term 1.
+
++ S1 macht S5 zum Voter. Der Eintrag erreicht nur S5.
++ S2 gewinnt Term 2 mit den Stimmen von S2, S3 und S4; von da an erreichen seine Nachrichten nur S3. Ohne Regel 3 entfernt er sofort S4. Die neue Konfiguration {S1, S2, S3} braucht 2 von 3, also committen S2 und S3 den Eintrag, zusammen mit dem No-op davor.
++ S1 beginnt eine Wahl in Term 3 und zählt mit seiner eigenen Konfiguration aus fünf Votern. S4 hat keinen Eintrag aus Term 2 gesehen und S5 dasselbe Log wie S1; beide stimmen für ihn. S1, S4 und S5 sind 3 von 5: S1 wird Leader und überschreibt die committeten Einträge.
+
+#figure(
+  logbild(
+    (
+      ([S1], (1, (t: 1, c: [+5]))),
+      ([S2], (1, 2, (t: 2, c: [−4]))),
+      ([S3], (1, 2, (t: 2, c: [−4]))),
+      ([S4], (1,)),
+      ([S5], (1, (t: 1, c: [+5]))),
+    ),
+    breite: 0.9,
+    hervor: ((0, 2), (1, 3), (2, 3)),
+  ),
+  caption: [Die Logs nach Schritt 2, ohne Regel 3. Gegenüber {S1, …, S4} fügt die Konfiguration von S1 einen Voter hinzu, die von S2 nimmt einen weg; untereinander unterscheiden sie sich in zwei Servern. {S2, S3} ist eine Mehrheit von {S1, S2, S3}, {S1, S4, S5} eine von {S1, …, S5}, und beide sind disjunkt.],
+) <abb-fehler-2015>
+
+Mit Regel 3 committet S2 erst seinen No-op, auf drei von S1 bis S4. Ist S1 darunter, ersetzt der No-op dessen Konfigurationseintrag, und S1 zählt wieder vier Voter, unter denen S5 nicht ist (Regel 1). Ist S1 nicht darunter, haben S3 und S4 einen Eintrag aus Term 2 und lehnen das ältere Log von S1 ab; S1 bekommt höchstens die Stimmen von S1 und S5, zwei von fünf.
+
+Warum das allgemein hilft: Hat der neue Leader einen Eintrag seines Terms committed, liegt dieser auf einer Mehrheit seiner Konfiguration. Eine Konfiguration aus einem anderen Zweig, die bis dahin noch zählen konnte, hat ein früherer Leader nach denselben Regeln angehängt; sie weicht von der des neuen Leaders in höchstens einem Server ab, so wie die von S1 von {S1, …, S4}. Jede ihrer Mehrheiten enthält also einen Server mit dem neuen Eintrag, und der stimmt nicht für ein älteres Log. Der alte Zweig bringt keinen Leader mehr hervor, und seine Konfiguration zählt nicht mehr. Erst danach ist die nächste Änderung sicher, denn sie weicht nur noch von Konfigurationen ab, die zählen können, und zwar in einem Server.
+
+== Learner befördern <kap-mitglieder-befoerdern>
+
+Ein neuer Server hat ein leeres Log. Nähme ihn der Leader gleich als Voter auf, zählte er sofort mit: In {1, 2, 3, 4} mit leerem 4 braucht ein Commit 3 von 4. Bis 4 aufgeholt hat, reicht dann schon ein langsamer Server unter den alten, um jeden Commit aufzuhalten @ongaro2014diss[§4.2.1]. Deshalb beginnt ein neuer Server als Learner (Regel 4), und der Leader befördert ihn selbst, sobald er aufgeholt hat. Das prüft er jedes Mal, wenn ein `match_index` wächst, am Ende der Antwort-Handler:
+
+#auszug(node-cpp, "void node::maybe_change_members() {")
+
+„Aufgeholt“ heißt: Der `match_index` des Learners hat den Commit-Index erreicht. Er hat dann alles, was committed ist, und zählt vom nächsten Eintrag an wie jeder andere Voter. Die Beförderung ist eine gewöhnliche Änderung um einen Voter, also gelten die Regeln 2 und 3; haben zwei Learner aufgeholt, kommt der zweite erst dran, wenn die Beförderung des ersten committed ist. Der Aufruf von `maybe_change_members` steht in beiden Handlern zuletzt (Zeilen #zeile(node-cpp, "maybe_change_members(); // last: it may end our leadership") und #zeile(node-cpp, "maybe_change_members(); // last: it may end our leadership", nach: "if (m.done) {")): Die Funktion kann die Amtszeit beenden, und danach darf der Handler den Leader-Zustand nicht mehr anfassen.
+
+#entscheidung(
+  [Neue Server beginnen als Learner],
+  lage: [Ein neuer Server muss erst das Log bekommen, bevor er sinnvoll mitzählen kann. Das kann bei einem großen Log dauern.],
+  optionen: [(a) Er wird sofort Voter. (b) Er beginnt als Learner, und der Leader befördert ihn, sobald er aufgeholt hat. (c) Er beginnt als Learner, und ein Mensch befördert ihn mit einem eigenen Befehl.],
+  wahl: [(b).],
+  grund: [(a) öffnet eine Lücke in der Verfügbarkeit, solange der neue Server aufholt. (c) braucht einen weiteren Befehl und jemanden, der den richtigen Moment abpasst. Der Leader kennt den `match_index` jedes Servers ohnehin, und der Commit-Index ist ein klares Maß für „aufgeholt“.],
+  preis: [Ein Learner, der nie aufholt, bleibt Learner, bis man ihn entfernt. Die Dissertation prüft genauer, ob ein Server in Runden schnell genug aufholt @ongaro2014diss[§4.2.1]; hammurabi begnügt sich mit dem Commit-Index.],
+)
+
+== Ein Leader entfernt sich selbst <kap-mitglieder-selbst>
+
+Ein Leader darf sich selbst aus der Konfiguration nehmen. Von dem Moment an, in dem er den Eintrag anhängt, gilt für ihn die neue Konfiguration (Regel 1), in der er nicht mehr zählt. Er führt trotzdem weiter, bis der Eintrag committed ist (Regel 5): Jemand muss ihn verteilen und die Bestätigungen zählen, und die Mehrheit dafür kommt allein aus den Votern der neuen Konfiguration. Ist der Eintrag committed, tritt er zurück; das ist der erste Teil von `maybe_change_members`. Als Nicht-Mitglied beginnt er danach nie wieder eine Wahl (@kap-mitglieder-zaehlen), und die übrigen Voter wählen nach einer Election Timeout einen neuen Leader.
+
+Damit endet eine Amtszeit in hammurabi auf einem zweiten Weg: nicht nur bei einem höheren Term, sondern auch, wenn die committete Konfiguration den Leader nicht mehr zählt (@tab-wechsel). Beide Wege führen über `become_follower`, also scheitern auch hier die wartenden Lesezugriffe, und ihre Clients fragen den nächsten Leader.
+
+== Entfernte Server stören nicht <kap-mitglieder-regel6>
+
+Entfernt der Leader einen Follower, schickt er ihm ab sofort nichts mehr, denn der Follower steht nicht mehr in der Konfiguration. Der entfernte Server erfährt deshalb nie von seiner Entfernung. Für ihn bleibt alles beim Alten, bis seine Election Timeout abläuft; dann wirbt er um Stimmen, in einem höheren Term, und danach immer wieder. Ohne Gegenmaßnahme übernähme jeder Server diesen Term, der Leader träte zurück, und der Cluster wählte neu, immer wieder, bis jemand den entfernten Server anhält. Regel 6 @ongaro2014diss[§4.2.3] steht deshalb ganz am Anfang von `receive`:
+
+#auszug(node-cpp, "void node::receive(const envelope& env) {", zeilen: 4)
+
+#auszug(node-cpp, "bool node::hears_from_leader() const {")
+
+Ein Leader ignoriert RequestVote immer, ein Follower nur, solange er in der minimalen Election Timeout von einem Leader gehört hat. Ignorieren heißt: kein neuer Term, keine Stimme, keine Antwort. Das ist sicher, denn eine ignorierte Nachricht gleicht einer verlorenen. Fällt der Leader wirklich aus, hat jeder Follower spätestens nach der minimalen Election Timeout nichts mehr gehört, und die Wahl verläuft wie immer.
+
+#entscheidung(
+  [RequestVote ignorieren, solange ein Leader lebt],
+  lage: [Ein entfernter Server bekommt nichts mehr, läuft aber vielleicht weiter und beginnt eine Wahl nach der anderen.],
+  optionen: [(a) Nichts tun; der Betreiber hält entfernte Server an. (b) PreVote: Jeder Server fragt erst unverbindlich, ob er gewinnen könnte @ongaro2014diss[§9.6]. (c) Regel 6: RequestVote ignorieren, solange ein Leader lebt @ongaro2014diss[§4.2.3].],
+  wahl: [(c).],
+  grund: [Mit (a) legt ein vergessener Prozess den Cluster lahm, Wahl um Wahl. (b) bräuchte eine neue Nachrichtenart und einen weiteren Zustand im Kern. (c) ist eine Bedingung an einer Stelle und reicht, solange die Heartbeats des Leaders ankommen: Der Leader schickt dem entfernten Server nichts, also kann ihn auch keine Antwort mit höherem Term erreichen.],
+  preis: [Einen Server, der noch Mitglied ist und zurückkehrt, hält Regel 6 nicht auf. Der Leader schickt ihm Heartbeats, und dessen Antwort trägt den höheren Term (@abb-stoerer); das könnte erst PreVote verhindern. Dasselbe geschieht, wenn ein Follower die Heartbeats eine minimale Election Timeout lang verpasst: Er nimmt den Term des entfernten Servers an und trägt ihn mit seiner nächsten Antwort zum Leader. Und eine Wahl kann sich verzögern, wenn die Anfrage eines Candidates einen Follower kurz vor dem Ende seiner Wartezeit erreicht.],
+)
+
 == Tests <kap-mitglieder-tests>
 
 Die Tests mit dem Tag `[membership]` prüfen das Fundament in `tests/unit/raft_membership_tests.cpp`, im Codec, in der Replica und mit echten Dateien:
@@ -226,6 +340,11 @@ Die Tests mit dem Tag `[membership]` prüfen das Fundament in `tests/unit/raft_m
 - Ein Snapshot trägt die Konfiguration an seinem Index, auch nach einem Neustart. Ein Follower übernimmt sie mit dem Snapshot des Leaders; eine Nutzlast, deren Konfiguration sich nicht lesen lässt, lehnt er ab wie eine beschädigte.
 - Der Codec: Konfigurationen hin und zurück, auch leere und mit Learnern; Ids, die nicht aufsteigen, doppelt oder 0 sind; zu große Anzahlen; Konfigurationseinträge mit ungültigen Daten; die Nutzlast eines Snapshots.
 - Die Snapshot-Datei hält die Konfiguration, auch die bei Index 0. Eine wohlgeformte Datei mit Version 1, mit einem Term für Index 0 oder mit einer unlesbaren Konfiguration hält `load` an.
+- Jeder Grund, aus dem ein Leader eine Änderung ablehnt; eine gültige Änderung hängt genau einen Eintrag an, der sofort gilt.
+- Ein Learner wird befördert, sobald er den Commit-Index erreicht hat, und nicht vorher; ein zweiter wartet, bis die erste Beförderung committed ist.
+- Ein Leader, der sich entfernt, führt bis zum Commit weiter, ohne sich mitzuzählen, tritt dann zurück und beginnt nie wieder eine Wahl.
+- Leader und Follower ignorieren RequestVote, solange sie vom Leader hören; danach stimmt der Follower. Ein entfernter Server wirbt in immer höheren Terms, aber der Leader bleibt im Amt.
+- Das Beispiel aus @kap-mitglieder-2015 mit fünf Knoten, Nachricht für Nachricht zugestellt: Vor seinem No-op darf der neue Leader nichts ändern. Danach bekommt S1 in zwei Wahlen je nur die Stimme von S5, oder der No-op ersetzt seinen Konfigurationseintrag.
 
 Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfiguration. Wo ein Test einen Knoten auf vorbereitetem Speicher startet, legt er die erste Konfiguration selbst hinein (`bootstrapped({1, 2, 3})`), denn ein Speicher mit Term oder Einträgen wird nicht mehr gebootstrappt. Die Simulation bootstrappt jeden Knoten mit den Votern 1 bis $n$, bei jedem Start, wie `cluster.sh`.
 
@@ -238,4 +357,8 @@ Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfigu
   [Ein Server startet ohne `--bootstrap` in einem leeren Verzeichnis. Was tut er? Was geschähe, wenn Server stattdessen standardmäßig bootstrappten und man zum Beitreten `--join` bräuchte, es aber vergäße?],
   [Warum merkt sich ein Snapshot die Konfiguration an seinem Index?],
   [Warum prüft der Host beim Start, ob die gespeicherte Konfiguration ihn unter seinen Ports erwartet, statt einfach die Kommandozeile zu nehmen?],
+  [Warum reicht Regel 2 nicht, und was genau verhindert Regel 3 im Beispiel aus @abb-fehler-2015?],
+  [In {1, 2, 3} soll ein neuer, leerer Server 4 dazukommen. Was geschähe, wenn er sofort Voter würde und Server 3 langsam ist?],
+  [Warum tritt ein Leader, der sich selbst entfernt, nicht sofort zurück?],
+  [Warum ignoriert ein Follower RequestVote nur, solange er vom Leader hört, und nicht immer, wenn er einen Leader kennt?],
 )

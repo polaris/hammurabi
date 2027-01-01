@@ -12,12 +12,17 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <iterator>
 #include <set>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
-// Step 11.1: the members come from storage and the log, and only voters count (section 5.14).
+// Steps 11.1 and 11.2: the members come from storage and the log, only voters count, and a leader changes the
+// members one server at a time (section 5.14).
 
 namespace {
 
@@ -51,6 +56,75 @@ void wait_long(node& n) {
     for (int i = 0; i < 10 * max_timeout; ++i) {
         n.tick();
     }
+}
+
+// Node 1 of voters {1, 2, 3} (and maybe learners) leads term 1, and its no-op is committed: it may change the
+// configuration now (rule 3).
+void elect_and_commit_noop(node& n) {
+    elect(n);
+    n.receive(envelope{.from = 2,
+                       .to = 1,
+                       .msg = append_entries_reply{.term = 1, .success = true, .match_index = 1, .last_log_index = 1}});
+    REQUIRE(n.commit_index() == 1);
+    (void)n.take_output();
+}
+
+// A follower of leader n confirms that it has the entries up to match.
+void ack(node& n, node_id from, log_index match) {
+    n.receive(envelope{.from = from,
+                       .to = n.id(),
+                       .msg = append_entries_reply{
+                           .term = n.current_term(), .success = true, .match_index = match, .last_log_index = match}});
+    (void)n.take_output();
+}
+
+// Why n refused to change its configuration to next. Fails the test if it did not refuse.
+change_refused refusal(node& n, const configuration& next) {
+    const auto result = n.propose_configuration(next);
+    REQUIRE_FALSE(result.has_value());
+    const auto* why = std::get_if<change_refused>(&result.error());
+    REQUIRE(why != nullptr);
+    return *why;
+}
+
+// c without the member id.
+configuration without(configuration c, node_id id) {
+    std::erase_if(c.members, [id](const member& m) { return m.id == id; });
+    return c;
+}
+
+// Delivers the messages in flight, dropping those that pass() refuses; returns how many got through. What the
+// nodes send in response waits for the next round. Node ids are 1..N in vector order.
+std::size_t deliver_round(std::vector<node>& nodes, const std::function<bool(const envelope&)>& pass) {
+    std::vector<envelope> in_flight;
+    for (auto& n : nodes) {
+        std::ranges::copy_if(n.take_output().messages, std::back_inserter(in_flight), pass);
+    }
+    for (const auto& env : in_flight) {
+        nodes[env.to - 1].receive(env);
+    }
+    return in_flight.size();
+}
+
+// Delivers rounds until no message gets through.
+void deliver_if(std::vector<node>& nodes, const std::function<bool(const envelope&)>& pass) {
+    while (deliver_round(nodes, pass) > 0) {
+    }
+}
+
+// Only messages within the group get through.
+std::function<bool(const envelope&)> among(std::set<node_id> group) {
+    return
+        [group = std::move(group)](const envelope& env) { return group.contains(env.from) && group.contains(env.to); };
+}
+
+// Ticks n until it starts an election in a new term.
+void ticks_until_new_term(node& n) {
+    const auto term = n.current_term();
+    for (int i = 0; i < 10 * max_timeout && n.current_term() == term; ++i) {
+        n.tick();
+    }
+    REQUIRE(n.current_term() > term);
 }
 
 } // namespace
@@ -149,11 +223,12 @@ TEST_CASE("of several configuration entries the latest counts, and truncation go
     const auto with_7 = with_learner(with_6, 7);
 
     // Entry 2 is committed, so leader 1 may propose the next change; entry 3 reaches only 1 and 2.
-    n.receive(envelope{.from = 1,
-                       .to = 2,
-                       .msg = append_entries{.term = 1,
-                                             .entries = {noop_entry(1), config_entry(1, with_6), config_entry(1, with_7)},
-                                             .leader_commit = 2}});
+    n.receive(
+        envelope{.from = 1,
+                 .to = 2,
+                 .msg = append_entries{.term = 1,
+                                       .entries = {noop_entry(1), config_entry(1, with_6), config_entry(1, with_7)},
+                                       .leader_commit = 2}});
     CHECK(n.commit_index() == 2);
     CHECK(n.current_configuration() == with_7);
     CHECK(n.configuration_index() == 3);
@@ -173,7 +248,7 @@ TEST_CASE("of several configuration entries the latest counts, and truncation go
     }
 }
 
-TEST_CASE("a learner is sent entries, but counts for neither votes, commits nor reads", "[membership]") {
+TEST_CASE("a learner is sent entries, but counts for neither votes nor commits", "[membership]") {
     memory_storage store;
     node n{config{.self = 1, .bootstrap = with_learner(voters({1, 2, 3}), 4)}, &store};
 
@@ -195,23 +270,30 @@ TEST_CASE("a learner is sent entries, but counts for neither votes, commits nor 
     CHECK(recipients(n.take_output()) == std::set<node_id>{2, 3, 4});
 
     // With the learner's copy the no-op is on two of four members, but on only one of three voters.
-    const auto ack_from = [&n](node_id from, std::uint64_t round) {
-        n.receive(envelope{.from = from,
-                           .to = 1,
-                           .msg = append_entries_reply{
-                               .term = 1, .success = true, .match_index = 1, .last_log_index = 1, .round = round}});
-        return n.take_output();
-    };
-    (void)ack_from(4, 0);
+    ack(n, 4, 1);
     CHECK(n.commit_index() == 0);
-    (void)ack_from(2, 0);
+    ack(n, 2, 1);
     CHECK(n.commit_index() == 1);
+}
 
-    // The same for the confirmation of a read.
+TEST_CASE("a learner's answer confirms no read", "[membership]") {
+    memory_storage store;
+    node n{config{.self = 1, .bootstrap = with_learner(voters({1, 2, 3}), 4)}, &store};
+    elect_and_commit_noop(n);               // the learner has not caught up, so it stays a learner
     REQUIRE(n.request_read(7).has_value()); // round 1
     (void)n.take_output();
-    CHECK(ack_from(4, 1).reads_ready.empty());
-    CHECK(ack_from(3, 1).reads_ready == std::vector<read_id>{7});
+
+    const auto answer = [&n](node_id from, bool success) {
+        const log_index match = success ? 1 : 0;
+        n.receive(
+            envelope{.from = from,
+                     .to = 1,
+                     .msg = append_entries_reply{
+                         .term = 1, .success = success, .match_index = match, .last_log_index = match, .round = 1}});
+        return n.take_output();
+    };
+    CHECK(answer(4, false).reads_ready.empty()); // an answer in this term, but from a learner
+    CHECK(answer(3, true).reads_ready == std::vector<read_id>{7});
 }
 
 TEST_CASE("only a voter starts an election", "[membership]") {
@@ -293,5 +375,279 @@ TEST_CASE("a follower takes the configuration from the leader's snapshot", "[mem
         CHECK_FALSE(reply.done);
         CHECK(n.snapshot_index() == 0);
         CHECK(n.current_configuration() == voters({1, 2, 3}));
+    }
+}
+
+TEST_CASE("a leader refuses a configuration change, and says why", "[membership]") {
+    memory_storage store;
+    node n{make_config(1, {1, 2, 3}), &store};
+
+    SECTION("not the leader, with a hint") {
+        n.receive(envelope{.from = 2, .to = 1, .msg = append_entries{.term = 1}});
+        const auto result = n.propose_configuration(voters({1, 2}));
+        REQUIRE_FALSE(result.has_value());
+        const auto* error = std::get_if<not_leader>(&result.error());
+        REQUIRE(error != nullptr);
+        CHECK(error->leader_hint == node_id{2});
+    }
+    SECTION("no entry of this term is committed yet (rule 3)") {
+        elect(n);
+        CHECK(refusal(n, voters({1, 2})) == change_refused::term_not_committed);
+    }
+    SECTION("the previous change is not committed yet (rule 2)") {
+        elect_and_commit_noop(n);
+        REQUIRE(n.propose_configuration(with_learner(voters({1, 2, 3}), 4)).has_value());
+        CHECK(refusal(n, with_learner(with_learner(voters({1, 2, 3}), 4), 5)) == change_refused::change_pending);
+    }
+    SECTION("more than one voter differs") {
+        elect_and_commit_noop(n);
+        CHECK(refusal(n, voters({1, 2, 3, 4, 5})) == change_refused::invalid); // two in
+        CHECK(refusal(n, voters({1})) == change_refused::invalid);             // two out
+        CHECK(refusal(n, voters({1, 2, 4})) == change_refused::invalid);       // one out, one in
+    }
+    SECTION("the ids are not ascending and unique") {
+        elect_and_commit_noop(n);
+        auto config = with_learner(voters({1, 2, 3}), 4);
+        std::ranges::swap(config.members[2], config.members[3]);
+        CHECK(refusal(n, config) == change_refused::invalid); // out of order
+        config.members[2].id = 3;
+        CHECK(refusal(n, config) == change_refused::invalid); // 3 twice
+        config.members[2].id = 0;
+        CHECK(refusal(n, config) == change_refused::invalid); // 0
+    }
+    SECTION("the entry would not fit into one append_entries") {
+        elect_and_commit_noop(n);
+        auto config = with_learner(voters({1, 2, 3}), 4);
+        config.members[3].raft_address = std::string(2000, 'x');
+        CHECK(refusal(n, config) == change_refused::invalid);
+    }
+    SECTION("a valid change appends one entry, in effect at once") {
+        elect_and_commit_noop(n);
+        const auto next = with_learner(voters({1, 2, 3}), 4);
+        CHECK(n.propose_configuration(next) == log_index{2});
+        CHECK(n.log().back() == config_entry(1, next));
+        CHECK(n.current_configuration() == next);
+        CHECK(n.configuration_index() == 2);
+        CHECK(recipients(n.take_output()) == std::set<node_id>{2, 3, 4}); // the new member gets the log too
+    }
+}
+
+TEST_CASE("no voter may be left", "[membership]") {
+    memory_storage store;
+    node n{make_config(1, {1}), &store};
+    REQUIRE(ticks_until_election(n) != -1); // alone, it wins at once and commits its no-op
+    REQUIRE(n.current_role() == role::leader);
+    REQUIRE(n.commit_index() == 1);
+    CHECK(refusal(n, configuration{}) == change_refused::invalid);
+    auto learner = voters({1});
+    learner.members[0].voter = false;
+    CHECK(refusal(n, learner) == change_refused::invalid);
+}
+
+TEST_CASE("a learner is promoted once it has caught up, and not before", "[membership]") {
+    memory_storage store;
+    node n{config{.self = 1, .bootstrap = with_learner(with_learner(voters({1, 2, 3}), 4), 5)}, &store};
+    elect_and_commit_noop(n);
+    REQUIRE(n.propose(std::vector<std::byte>(1)) == log_index{2});
+    ack(n, 2, 2);
+    REQUIRE(n.commit_index() == 2);
+
+    // Learner 4 is behind the commit index: it stays a learner.
+    ack(n, 4, 1);
+    CHECK_FALSE(n.current_configuration().is_voter(4));
+
+    // Once it has reached the commit index, the leader appends a configuration in which it votes (rule 4).
+    ack(n, 4, 2);
+    CHECK(n.current_configuration() == with_learner(voters({1, 2, 3, 4}), 5));
+    CHECK(n.configuration_index() == 3);
+
+    // Learner 5 has caught up too, but one change at a time (rule 2): it waits until the entry that made 4 a voter
+    // is committed, on three of the four voters now.
+    ack(n, 5, 3);
+    ack(n, 2, 3);
+    CHECK(n.commit_index() == 2);
+    CHECK_FALSE(n.current_configuration().is_voter(5));
+    ack(n, 4, 3);
+    CHECK(n.commit_index() == 3);
+    CHECK(n.current_configuration() == voters({1, 2, 3, 4, 5}));
+    CHECK(n.configuration_index() == 4);
+}
+
+TEST_CASE("a leader that removes itself leads until the change is committed, then steps down", "[membership]") {
+    memory_storage store;
+    node n{make_config(1, {1, 2, 3}), &store};
+    elect_and_commit_noop(n);
+    REQUIRE(n.propose_configuration(voters({2, 3})) == log_index{2});
+
+    // It still leads, but no longer counts itself (rule 5): on 1 and 2 the entry is on two of the three old voters,
+    // but on only one of the two new ones.
+    ack(n, 2, 2);
+    CHECK(n.current_role() == role::leader);
+    CHECK(n.commit_index() == 1);
+
+    // With the copy on 3 it is committed, and the leader steps down.
+    ack(n, 3, 2);
+    CHECK(n.commit_index() == 2);
+    CHECK(n.current_role() == role::follower);
+
+    // As a non-member it never starts an election again.
+    wait_long(n);
+    CHECK(n.current_role() == role::follower);
+    CHECK(n.current_term() == 1);
+}
+
+TEST_CASE("a node that hears from a leader ignores request_vote (rule 6)", "[membership]") {
+    // An up-to-date candidate of a later term: without rule 6 it would get the vote.
+    const request_vote later{.term = 2, .last_log_index = 5, .last_log_term = 1};
+    const auto granted = [](const output& out) {
+        REQUIRE(out.messages.size() == 1);
+        return std::get<request_vote_reply>(out.messages[0].msg).granted;
+    };
+    memory_storage store;
+
+    SECTION("a leader") {
+        node n{make_config(1, {1, 2, 3}), &store};
+        elect(n);
+        n.receive(envelope{.from = 3, .to = 1, .msg = later});
+        CHECK(n.current_role() == role::leader);
+        CHECK(n.current_term() == 1);
+        CHECK(n.take_output().messages.empty());
+    }
+    SECTION("a follower, until the minimum election timeout has passed") {
+        node n{make_config(2, {1, 2, 3}, 5), &store};
+        n.receive(envelope{.from = 1, .to = 2, .msg = append_entries{.term = 1}});
+        (void)n.take_output();
+        for (int i = 1; i < min_timeout; ++i) {
+            n.tick();
+        }
+        n.receive(envelope{.from = 3, .to = 2, .msg = later});
+        CHECK(n.current_term() == 1);
+        CHECK(n.take_output().messages.empty());
+
+        n.tick();                                    // min_timeout ticks without the leader
+        REQUIRE(n.current_role() == role::follower); // its own timeout is longer, with this seed
+        n.receive(envelope{.from = 3, .to = 2, .msg = later});
+        CHECK(n.current_term() == 2);
+        CHECK(granted(n.take_output()));
+    }
+    SECTION("a follower that knows no leader") {
+        node n{make_config(2, {1, 2, 3}), &store};
+        n.receive(envelope{.from = 3, .to = 2, .msg = later});
+        CHECK(n.current_term() == 2);
+        CHECK(granted(n.take_output()));
+    }
+}
+
+TEST_CASE("a removed server cannot depose the leader", "[membership]") {
+    std::vector<memory_storage> stores(3);
+    std::vector<node> nodes;
+    for (node_id id = 1; id <= 3; ++id) {
+        nodes.emplace_back(make_config(id, {1, 2, 3}, std::uint64_t{id} * 17), &stores[id - 1]);
+    }
+    const auto sl = ticks_until_stable_leader(nodes);
+    auto& leader = nodes[sl.leader];
+    const auto removed = nodes[sl.followers[0]].id();
+    const auto term = leader.current_term();
+    REQUIRE(leader.propose_configuration(without(leader.current_configuration(), removed)).has_value());
+    deliver_all(nodes);
+    REQUIRE(leader.commit_index() == leader.last_log_index());
+
+    // The leader no longer sends to the removed server, so it never hears of its removal. It times out again and
+    // again and asks for votes in ever higher terms, but the others hear from the leader and ignore it.
+    for (int i = 0; i < 10 * max_timeout; ++i) {
+        for (auto& n : nodes) {
+            n.tick();
+        }
+        deliver_all(nodes);
+    }
+    CHECK(nodes[removed - 1].current_term() > term);
+    CHECK(leader.current_role() == role::leader);
+    CHECK(leader.current_term() == term);
+    CHECK(nodes[sl.followers[1]].current_term() == term);
+}
+
+TEST_CASE("a new leader changes the configuration only after an entry of its term is committed", "[membership]") {
+    // The 2015 bug (section 5.14, rule 3; the example in step 11.2 of PLAN.md). S1 to S4 vote, S5 is a learner.
+    const auto first = with_learner(voters({1, 2, 3, 4}), 5);
+    std::vector<memory_storage> stores(5);
+    std::vector<node> nodes;
+    const auto start_all = [&] {
+        nodes.clear();
+        for (node_id id = 1; id <= 5; ++id) {
+            nodes.emplace_back(config{.self = id, .bootstrap = first, .random_seed = std::uint64_t{id} * 11},
+                               &stores[id - 1]);
+        }
+    };
+    start_all();
+
+    // S1 leads term 1, and its no-op is committed on S1 to S4.
+    REQUIRE(ticks_until_election(nodes[0]) != -1);
+    deliver_if(nodes, among({1, 2, 3, 4}));
+    REQUIRE(nodes[0].current_role() == role::leader);
+    REQUIRE(nodes[0].commit_index() == 1);
+
+    // 1. S1's heartbeat reaches only S5. Once S5 has caught up, S1 makes it a voter (rule 4), and that entry, too,
+    //    reaches only S5: it is on two of five voters, not committed.
+    for (int i = 0; i < config{}.heartbeat_interval_ticks; ++i) {
+        nodes[0].tick();
+    }
+    deliver_if(nodes, among({1, 5}));
+    REQUIRE(nodes[0].current_configuration() == voters({1, 2, 3, 4, 5}));
+    REQUIRE(nodes[4].current_configuration() == voters({1, 2, 3, 4, 5}));
+    REQUIRE(nodes[0].commit_index() == 1);
+
+    // 2. S2, S3 and S4 hear nothing more. The first of them to time out wins term 2 with the votes of the others.
+    std::vector<node_id> candidates;
+    for (int i = 0; i < max_timeout && candidates.empty(); ++i) {
+        for (node_id id = 2; id <= 4; ++id) {
+            nodes[id - 1].tick();
+            if (nodes[id - 1].current_role() == role::candidate) {
+                candidates.push_back(id);
+            }
+        }
+    }
+    REQUIRE(candidates.size() == 1); // with these seeds; two at once would split the vote
+    const auto c = candidates.front();
+    std::vector<node_id> others;
+    std::ranges::copy_if(std::vector<node_id>{2, 3, 4}, std::back_inserter(others),
+                         [c](node_id id) { return id != c; });
+    auto& leader = nodes[c - 1];
+    deliver_round(nodes, among({2, 3, 4})); // the requests
+    deliver_round(nodes, among({2, 3, 4})); // the votes
+    REQUIRE(leader.current_role() == role::leader);
+    REQUIRE(leader.current_term() == 2);
+
+    // Rule 3: until its no-op is committed, the new leader may not change the configuration. Without the rule it
+    // would remove a server now, and S1 could later win with the votes of S4 and S5: 3 of its 5 voters.
+    CHECK(refusal(leader, without(first, others[1])) == change_refused::term_not_committed);
+
+    SECTION("S1 does not get the no-op: the others refuse its older log") {
+        deliver_if(nodes, among({2, 3, 4}));
+        REQUIRE(leader.commit_index() == 2);
+        // Now the change is allowed. Without others[1], the configuration needs 2 of 3, and two have it.
+        REQUIRE(leader.propose_configuration(without(first, others[1])) == log_index{3});
+        deliver_if(nodes, among({c, others[0]}));
+        REQUIRE(leader.commit_index() == 3);
+
+        // 3. Later nobody hears from a leader (all restart), and S1 asks for votes, counting with its five voters.
+        //    Only S5 says yes, in the same term as S1 and in the next: S1 never gets three votes.
+        start_all();
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ticks_until_new_term(nodes[0]);
+            int granted = 0;
+            deliver_if(nodes, [&granted](const envelope& env) {
+                const auto* reply = std::get_if<request_vote_reply>(&env.msg);
+                granted += (env.to == 1 && reply != nullptr && reply->granted) ? 1 : 0;
+                return true;
+            });
+            CHECK(granted == 1);
+            CHECK(nodes[0].current_role() == role::candidate);
+        }
+    }
+    SECTION("S1 gets the no-op: it replaces S1's configuration entry") {
+        deliver_if(nodes, among({1, c, others[0]}));
+        CHECK(leader.commit_index() == 2);
+        CHECK(nodes[0].current_role() == role::follower);
+        CHECK(nodes[0].current_configuration() == first); // rule 1: the entry is gone, and with it S5's vote
     }
 }

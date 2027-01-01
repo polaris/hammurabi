@@ -639,7 +639,7 @@ it may be gone.
 3. *First an entry of the current term.* A new leader proposes a change only after it has committed an entry
    of its own term; the no-op at the start of the term does that quickly. Without this rule, a change of an old
    term that never committed and a change of a new leader can combine into two disjoint majorities. Diego
-   Ongaro found this bug in 2015, after his dissertation; step 11.2 walks through his example.
+   Ongaro described this bug in 2015, after his dissertation; step 11.2 walks through his example.
 4. *New servers start as learners.* A learner receives the log but does not vote and does not count for
    majorities. A new server with an empty log would otherwise count at once, and the cluster could stall until
    it has caught up: in {1, 2, 3, 4} with an empty 4, a commit needs 3 of the 4, so one slow old node stops
@@ -3365,8 +3365,8 @@ and read confirmations only from the voters of its current configuration.
 
 **Example (the 2015 bug).** Four voters S1–S4, S1 leads term 1, S5 is a learner.
 1. S1 appends a configuration that makes S5 a voter. It reaches only S5.
-2. S2 wins term 2 with the votes of S2, S3 and S4. Without rule 3 it at once proposes removing S4; the new
-   configuration {S1, S2, S3} needs 2 of 3, so S2 and S3 commit it.
+2. S2 wins term 2 with the votes of S2, S3 and S4; from then on its messages reach only S3. Without rule 3 it at
+   once proposes removing S4; the new configuration {S1, S2, S3} needs 2 of 3, so S2 and S3 commit it.
 3. S1 times out and asks for votes in term 3, counting with its own configuration of five voters. S4 (which
    never saw an entry of term 2) and S5 vote for it: S1, S4 and S5 are 3 of 5. S1 leads term 3 and overwrites
    the committed entry.
@@ -3381,6 +3381,40 @@ and refuse S1's older log, so S1 cannot reach three votes.
 - A leader that removes itself steps down after the commit, not before, and meanwhile does not count itself.
 - Followers and the leader ignore `request_vote` within the lease; a removed server cannot depose the leader.
 - The example above with five nodes and delivery by hand: S1 never gets three votes.
+
+**Changes while building it:**
+- The parameter is `const configuration&`: clang-tidy flags a parameter taken by value and only read.
+  `change_error` is `std::variant<not_leader, change_refused>`, and `change_refused` names the three other reasons:
+  `change_pending`, `term_not_committed` and `invalid`.
+- Validity is checked first: an invalid change stays invalid, a blocked one may pass later, so the caller hears
+  the lasting reason at once. "Invalid" also covers what the decoder would refuse (ids not ascending, twice or 0),
+  because every node counts with the entry as soon as it has it, and an entry too large for one `append_entries`,
+  as for commands.
+- After appending, `propose_configuration` calls `maybe_advance_commit`: with fewer voters, an entry that is on
+  enough of them already may be committed at once.
+- `maybe_change_members` handles rules 4 and 5 and runs last in both handlers that raise a match index (a
+  successful `append_entries_reply` with progress, and the `done` branch of `install_snapshot_reply`), because
+  stepping down ends the leader state the handler uses. Promotion walks the leader's `match_index` map, in
+  ascending ids, and stops after the first promotion; rule 2 would refuse a second one anyway. Rule 5 needs no
+  state of its own: a committed configuration without this node as a voter makes it step down, and `tick` lets
+  only voters start elections.
+- Rule 6 broke two tests that deposed a leader with a `request_vote` of a higher term. They now use an
+  `append_entries_reply` and an `append_entries` from the leader of a later term.
+- The 2015 test delivers in rounds (`deliver_round`: collect every output first, then deliver), because
+  delivering while walking the nodes committed the new leader's no-op within the voting round. Restarting all
+  five nodes drops the leases of rule 6, so the logs alone decide S1's election.
+- The learner test is split in two: entries, votes and commits; and read confirmations.
+- Rule 6 protects only while the leader's heartbeats arrive: a follower that misses them for the minimum
+  election timeout takes a removed server's higher term and carries it to the leader with its next answer, as in
+  the dissertation. The handbook says so.
+- 307 tests pass (8 new `[membership]` tests, one of them from the split), also with ASan and UBSan
+  (`halt_on_error=1`); clang-tidy is clean. 300 seeds of `[chaos]` and of `[snapshot]` pass, and so does the
+  smoke test.
+- Handbook: chapter 14 gets a table of the seven rules and five sections (proposing a change, the 2015 bug,
+  promoting learners, a leader that removes itself, removed servers), three decision boxes and four questions.
+  The disturber in chapter 5 now has its RequestVote ignored and deposes the leader with its answer to a
+  heartbeat. Chapters 1, 3, 8, 12, 15 and 16, the glossary and the answers follow; TOUR.md station 17 and
+  ARCHITECTURE.md section 7 cover the changes.
 
 #### Step 11.3: Adding and removing servers from outside
 

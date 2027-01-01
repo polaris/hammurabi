@@ -181,8 +181,22 @@ may be gone.
   startup the host checks that the stored configuration expects it at the addresses of its own `--node` entry, and
   stops otherwise: the others would go on sending to the stored ones.
 
-Changing the members at runtime, one server at a time (dissertation §4.1), builds on this; PLAN.md, section 5.14,
-has the rules.
+The leader changes the members itself, one server at a time (dissertation §4.1); PLAN.md, section 5.14, has the
+seven rules.
+
+- **One voter at a time.** `propose_configuration` appends a configuration that differs from the current one in at
+  most one voter, so every old majority overlaps every new one. It refuses while the previous change is not
+  committed (rule 2), and before an entry of the leader's own term is committed (rule 3, the bug Diego Ongaro
+  described in 2015).
+- **New servers start as learners.** The leader promotes a learner itself once its match index reaches the commit
+  index, with an ordinary one-voter change, so an empty server never holds up commits.
+- **A leader may remove itself.** It leads until the change is committed, without counting itself, then steps
+  down; as a non-member it never starts an election.
+- **Removed servers do not disrupt.** A node ignores RequestVote while it leads, or while it has heard from a
+  leader within the minimum election timeout (dissertation §4.2.3). A removed server gets no more messages, so as
+  long as the leader's heartbeats arrive, its higher term reaches nobody.
+
+Clients cannot ask for a change yet; the admin requests follow in step 11.3 of PLAN.md.
 
 ## 8. Client sessions
 
@@ -244,6 +258,9 @@ libraries), no iteration over unordered containers, no real time.
 | Members in configuration entries, in effect when appended | Every node sees the same changes in the same order, and nobody waits for a commit that nodes learn at different times |
 | The first configuration as a snapshot at index 0, written only with `--bootstrap` | No index shifts; a new server that lacks a flag waits instead of starting a cluster of its own |
 | Addresses in the configuration, as text | A new member's addresses reach everyone through the log; the core stays free of Asio |
+| One voter per change, no joint consensus | Old and new majorities overlap by themselves; every change is an ordinary entry, counted with one configuration |
+| New servers start as learners, promoted by the leader | An empty voter would hold up commits until it caught up; the leader knows every match index anyway |
+| Ignore RequestVote while a leader is heard | One condition in one place keeps removed servers from deposing a working leader |
 | ReadIndex instead of leases | Correct without assumptions about clock drift |
 | One thread per server | No locks; Raft is not CPU-bound |
 | Socket errors as values, disk errors as exceptions | The two must never be confused |

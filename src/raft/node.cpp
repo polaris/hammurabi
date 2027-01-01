@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <expected>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -35,6 +36,18 @@ std::vector<std::byte> slice_of_two(std::span<const std::byte> a, std::span<cons
         out.insert(out.end(), part.begin(), part.end());
     }
     return out;
+}
+
+// The voters of a and b differ in at most one id. Then every majority of one overlaps every majority of the other
+// (section 5.14). Learners count for no majority, so they may come and go.
+bool one_voter_apart(const configuration& a, const configuration& b) {
+    const auto voter_ids = [](const configuration& c) {
+        return c.members | std::views::filter(&member::voter) | std::views::transform(&member::id) |
+               std::ranges::to<std::vector>(); // ascending, like the members
+    };
+    std::vector<node_id> differ;
+    std::ranges::set_symmetric_difference(voter_ids(a), voter_ids(b), std::back_inserter(differ));
+    return differ.size() <= 1;
 }
 
 } // namespace
@@ -107,6 +120,9 @@ void node::tick() {
 }
 
 void node::receive(const envelope& env) {
+    if (std::holds_alternative<request_vote>(env.msg) && hears_from_leader()) {
+        return; // rule 6: no new term, no vote, no answer; a removed server cannot depose a working leader
+    }
     std::visit(
         [&](const auto& m) {
             if (m.term > hard_.term) {
@@ -373,6 +389,7 @@ void node::handle(node_id from, const append_entries_reply& m) {
             if (leader->next_index[from] <= last_log_index()) {
                 send_append_entries(from);
             }
+            maybe_change_members(); // last: it may end our leadership
         }
     } else {
         // Go back, but jump straight to the follower's end if its log is short,
@@ -402,6 +419,7 @@ void node::handle(node_id from, const install_snapshot_reply& m) {
         if (leader->next_index[from] <= last_log_index()) {
             send_append_entries(from);
         }
+        maybe_change_members(); // last: it may end our leadership
         return;
     }
     // Only a new offset sends a piece at once: a duplicate reply must not trigger another send. Otherwise the
@@ -492,6 +510,67 @@ std::expected<log_index, std::variant<not_leader, command_too_large>> node::prop
     maybe_advance_commit();
     broadcast_append_entries();
     return last_log_index();
+}
+
+std::expected<log_index, change_error> node::propose_configuration(const configuration& next) {
+    if (current_role() != role::leader) {
+        return std::unexpected{not_leader{.leader_hint = leader_hint()}};
+    }
+    const log_entry e{.term = current_term(), .kind = entry_kind::configuration, .data = encode(next)};
+    // What the decoder would refuse (ids not ascending, twice or 0) must not enter our log either: every node must
+    // be able to count with the entry the moment it has it.
+    if (!decode_configuration(e.data) || next.voter_count() == 0 || !one_voter_apart(configuration_, next) ||
+        encoded_size(e) > cfg_.max_append_bytes) {
+        return std::unexpected{change_refused::invalid};
+    }
+    if (const auto blocked = change_blocked()) {
+        return std::unexpected{*blocked};
+    }
+    append_to_log(std::span{&e, 1}); // in effect at once (rule 1); sync_peers adds and drops peers
+    maybe_advance_commit();          // fewer voters may commit an entry that is already on enough of them
+    broadcast_append_entries();
+    return last_log_index();
+}
+
+std::optional<change_refused> node::change_blocked() const {
+    if (configuration_index_ > commit_index_) {
+        return change_refused::change_pending; // rule 2: one change at a time
+    }
+    if (term_at(commit_index_) != hard_.term) {
+        return change_refused::term_not_committed; // rule 3: the 2015 bug, see step 11.2
+    }
+    return std::nullopt;
+}
+
+void node::maybe_change_members() {
+    if (configuration_index_ <= commit_index_ && !is_voter()) {
+        // Rule 5: our committed configuration no longer counts us. We step down, and as a non-voter we never start
+        // an election; the voters elect a new leader after an election timeout.
+        become_follower(std::nullopt);
+        return;
+    }
+    if (change_blocked()) {
+        return;
+    }
+    // Rule 4: promote the first learner that has caught up, so that it counts from the start without holding up
+    // commits. The leader's maps hold every member but the leader, in ascending order.
+    for (const auto& [id, match] : std::get<leader_state>(role_).match_index) {
+        if (match >= commit_index_ && !configuration_.is_voter(id)) {
+            auto next = configuration_;
+            std::ranges::find(next.members, id, &member::id)->voter = true;
+            [[maybe_unused]] const auto promoted = propose_configuration(next); // not blocked, one voter more
+            assert(promoted.has_value());
+            return; // the loop is over: the change may have touched the maps
+        }
+    }
+}
+
+bool node::hears_from_leader() const {
+    if (std::holds_alternative<leader_state>(role_)) {
+        return true;
+    }
+    const auto* fs = std::get_if<follower_state>(&role_);
+    return fs != nullptr && fs->leader.has_value() && election_elapsed_ < cfg_.election_timeout_ticks;
 }
 
 void node::send_append_entries(node_id peer) {

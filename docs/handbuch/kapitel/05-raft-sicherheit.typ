@@ -193,7 +193,7 @@ Sicherheit gilt immer. Fortschritt gibt es nur, wenn eine Mehrheit läuft, sich 
 
 *Ein abgeschnittener Leader.* Ein Leader, der nur noch eine Minderheit erreicht, merkt das nicht. Er bleibt Leader seines alten Terms, kann aber nichts mehr committen; die Mehrheit wählt derweil einen neuen Leader. Clients, die den alten fragen, bekommen keine Antwort und versuchen nach einer Wartezeit einen anderen Server (@kap-netz). Lesen kann der alte Leader auch nicht mehr: ReadIndex verlangt die Bestätigung einer Mehrheit (@kap-clients-readindex).
 
-*Ein Störenfried.* Ein Server, der eine Weile vom Netz getrennt war, beginnt eine Wahl nach der anderen und zählt dabei seinen Term hoch. Kommt er zurück, trägt seine erste Nachricht einen höheren Term als der des Leaders, und der tritt zurück (@abb-stoerer). Haben die anderen in der Zwischenzeit weiter committet, ist sein Log veraltet, und er kann nicht gewinnen; eine Wahl kostet er den Cluster trotzdem.
+*Ein Störenfried.* Ein Server, der eine Weile vom Netz getrennt war, beginnt eine Wahl nach der anderen und zählt dabei seinen Term hoch. Kommt er zurück, ignorieren Leader und Follower zwar seine Bitte um Stimmen, solange sie vom Leader hören (Regel 6, @kap-mitglieder-regel6). Aber der Leader schickt ihm Heartbeats, und seine Antwort trägt den höheren Term: Der Leader tritt zurück (@abb-stoerer). Haben die anderen in der Zwischenzeit weiter committet, ist sein Log veraltet, und er kann nicht gewinnen; eine Wahl kostet er den Cluster trotzdem.
 
 #figure(
   sequenz(
@@ -202,16 +202,16 @@ Sicherheit gilt immer. Fortschritt gibt es nur, wenn eine Mehrheit läuft, sich 
       (bei: 2, text: [vom Netz getrennt: Term 3, 4, 5, 6 …], farbe: farbe.candidate),
       (bei: 0, bis: 1, text: [S1 und S2 committen weiter in Term 2], farbe: farbe.leader),
       (bei: 2, text: [wieder verbunden], farbe: farbe.netz),
-      (von: 2, nach: 0, text: [RequestVote(term 7)], farbe: farbe.candidate),
+      (von: 2, nach: 0, text: [RequestVote(term 7) an S1 und S2], farbe: farbe.candidate),
+      (bei: 0, bis: 1, text: [ignoriert: S1 und S2 hören den Leader], farbe: farbe.leader),
+      (von: 0, nach: 2, text: [AppendEntries(term 2)], farbe: farbe.leader),
+      (von: 2, nach: 0, text: [nein, Term 7]),
       (bei: 0, text: [Term 7: Follower], farbe: farbe.follower),
-      (von: 0, nach: 2, text: [nein: dein Log ist veraltet]),
-      (von: 2, nach: 1, text: [RequestVote(term 7)], farbe: farbe.candidate),
-      (von: 1, nach: 2, text: [nein]),
       (bei: 0, text: [Timeout: Term 8, Leader], farbe: farbe.leader),
     ),
     breite: 3.6,
   ),
-  caption: [Ein Störenfried. S3 kommt mit Term 7 zurück. S1 muss zurücktreten, obwohl er gesund war; der Cluster hat eine Election Timeout lang keinen Leader. PreVote würde das verhindern; hammurabi hat es nicht.],
+  caption: [Ein Störenfried. S3 kommt mit Term 7 zurück. Seine Bitte um Stimmen bleibt unbeantwortet, aber seine Antwort auf den nächsten Heartbeat zwingt S1 zum Rücktritt, obwohl er gesund war; der Cluster hat eine Election Timeout lang keinen Leader. PreVote würde das verhindern; hammurabi hat es nicht.],
 ) <abb-stoerer>
 
 Die Dissertation von Ongaro beschreibt dagegen *PreVote*: Ein Server fragt erst unverbindlich, ob er eine Wahl gewinnen könnte, und erhöht seinen Term nur bei einer Mehrheit von Zusagen @ongaro2014diss[§9.6]. Das ändert nur die Lebendigkeit, an der Sicherheit ändert es nichts.
