@@ -3438,6 +3438,50 @@ cluster.
 **Check:** protocol and replica tests for the admin requests; an integration test with real hosts in which a
 fourth host joins, catches up and votes, and one host is removed; the smoke test.
 
+**Changes while building it:**
+- `kv::client_request` is `std::variant<request, admin_request>`. A kind byte after the version tells them apart
+  (1 key-value, 2 admin), and an admin request has a type byte of its own (1 `add_member`, 2 `remove_member`,
+  3 `get_members`). Node ids are `std::uint32_t` there, because `hammurabi_kv` does not depend on `hammurabi_raft`.
+  The decoder checks a member count against the bytes that follow (13 per member at least) before it reserves
+  memory.
+- Admin requests need no session: each names the state it wants, so a retry that finds that state changes nothing.
+  `add_member` for a member with the same addresses, learner or voter, changes nothing; with other addresses it is
+  `invalid_change` (remove the member first). `remove_member` for a node that is not a member changes nothing.
+- "At once if nothing needs to change" became: `change_in_progress` while the current configuration is not
+  committed, because its entry may still be cut off, and ok after a ReadIndex round otherwise. `get_members` goes
+  through ReadIndex too: a deposed leader that does not know it yet must not vouch for a list that a newer leader
+  may have changed. A waiting read now remembers what it answers (`read_answer`: a `get`, the members, or a fixed
+  result), and `read_then_answer` starts one.
+- `change_pending` and `term_not_committed` both become `change_in_progress`; both pass within milliseconds.
+  `invalid` becomes `invalid_change`. The client retries `change_in_progress` after its retry pause until the
+  deadline.
+- Only the host parses addresses, so it checks those of `add_member` before the replica sees them: each must parse
+  and read exactly as the host writes it (`to_string(parse_endpoint(x)) == x`), else `invalid_change`. Addresses
+  are compared as text, by the replica (is this member there already?) and by a restarted server (does the
+  configuration expect me here?). `hammurabi-cli add-node` writes them in that form.
+- `from_member` became `accept_from` and `endpoint_of`. The host remembers at most 64 strangers and starts over
+  when the table is full, a bound against made-up ids; a real stranger sends again with the next heartbeat, and
+  the datagram that just arrived is always answered. Ids 0 and the host's own are refused. A stranger that becomes
+  a member leaves the table.
+- For a change, the client reports `outcome_unknown` if an attempt may have reached a server without an answer
+  (`send_result::unanswered`), `change_in_progress` if the last answer said so, and `unavailable` otherwise.
+  `members` never reports `outcome_unknown`.
+- `cluster.sh` keeps the node list in `run/nodes` (an old `run/size` is converted). `start` without N starts the
+  existing cluster again, `add` is safe to repeat, and `remove` keeps the data directory. Commands check for a
+  cluster before any `$(…)`, because `die` inside a command substitution would only end the subshell.
+- The CLI runs one client call through a template, `finish(io, call)`: clang-tidy flags a coroutine that takes
+  its parameters by reference (`cppcoreguidelines-avoid-reference-coroutine-parameters`).
+- The replica test harness drops messages to members it has no replica for, such as a learner just added.
+- The smoke test also checks that node 4 caught up through the leader's snapshot (its log says "installed the
+  leader's snapshot").
+- 318 tests pass (7 replica, 2 protocol and 2 integration tests are new), also with ASan and UBSan
+  (`halt_on_error=1`); clang-tidy is clean. 300 seeds of `[chaos]` and of `[snapshot]` pass, the fuzzer ran 60 s
+  on a new corpus (1.7 million inputs, no finding), and the smoke test passed three times.
+- Handbook: chapter 14 gets a section on admin requests (protocol, replica, host, tools) with a sequence figure, a
+  table of the answers, three decision boxes, test bullets and five questions. Chapters 1, 5, 9, 11, 12, 15 and
+  16, Appendix A (client protocol version 2), the glossary and the answers follow; so do README, ARCHITECTURE.md
+  section 7 and TOUR.md.
+
 #### Step 11.4: Membership changes under chaos
 
 **Goal:** The simulation changes members at random, under faults, and every safety property and

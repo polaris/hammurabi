@@ -64,8 +64,14 @@ struct registered {
 // What an executed command answers.
 using reply = std::variant<result, registered>;
 
-// Why a request was refused without being executed.
-enum class rejection : std::uint8_t { too_large = 1, malformed = 2, session_expired = 3 };
+// Why a request was refused without being executed. The last two answer admin requests only (section 5.14).
+enum class rejection : std::uint8_t {
+    too_large = 1,
+    malformed = 2,
+    session_expired = 3,
+    change_in_progress = 4, // the previous change of the members is not committed yet: try again
+    invalid_change = 5,     // the change is not allowed, now or later
+};
 
 } // namespace hammurabi::kv
 

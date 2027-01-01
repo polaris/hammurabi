@@ -43,7 +43,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         bytes.insert(bytes.end(), p.state.begin(), p.state.end());
         return bytes;
     });
-    check_round_trip(input, kv::decode_request, [](const kv::request& r) { return kv::encode(r); });
+    check_round_trip(input, kv::decode_request, [](const kv::client_request& r) { return kv::encode(r); });
     check_round_trip(input, kv::decode_response, [](const kv::response& r) { return kv::encode(r); });
     check_round_trip(input, kv::decode_command, [](const kv::command& c) { return kv::encode(c); });
     check_round_trip(

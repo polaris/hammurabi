@@ -58,7 +58,8 @@ asio::awaitable<void> swallow(net::frame_stream stream) {
             co_return;
         }
         const auto request = kv::decode_request(*frame);
-        if (request && std::holds_alternative<kv::register_client>(request->op)) {
+        const auto* kv_request = request ? std::get_if<kv::request>(&*request) : nullptr;
+        if (kv_request != nullptr && std::holds_alternative<kv::register_client>(kv_request->op)) {
             co_await stream.write(kv::encode(kv::response{kv::registered{.client_id = 7}}));
         }
     }

@@ -31,6 +31,8 @@ Ur
   on one directory.
 - **Snapshots** (Raft paper §7): each server compacts its log on its own; a follower that is too far behind gets
   the leader's snapshot in chunks over UDP (InstallSnapshot).
+- **Membership changes** (dissertation §4): servers join and leave a running cluster, one voter at a time. A new
+  server catches up as a learner, and the leader makes it a voter once it has the whole log.
 - **Client sessions** (dissertation §6.3): every write runs at most once, even when the client retries after a
   lost answer.
 - **Linearizable reads with ReadIndex** (dissertation §6.4): a read costs a heartbeat round, not a log entry.
@@ -44,11 +46,12 @@ Ur
 
 | Included | Not included |
 |---|---|
-| Leader election, log replication, commit rules | Changing cluster membership at runtime |
+| Leader election, log replication, commit rules | Joint consensus, leadership transfer |
 | Persistence of term, vote, snapshot and log | Pre-vote, check-quorum, leader leases |
 | Snapshots, InstallSnapshot in chunks | Authentication, encryption |
 | `get`, `put`, `delete`, `cas` | Windows |
 | Client sessions: each write at most once | |
+| Membership changes, one server at a time | |
 | ReadIndex reads | |
 
 ## Quick start
@@ -80,11 +83,16 @@ $cli delete greeting                          # ok
 scripts/cluster.sh status                     # which nodes run
 scripts/cluster.sh kill 1                     # SIGKILL one node: a crash
 scripts/cluster.sh restart 1                  # back, with the same data directory
+scripts/cluster.sh add 4                      # start node 4 and add it to the cluster
+$cli --servers "$(scripts/cluster.sh servers)" members   # one line per server: id, addresses, voter or learner
+scripts/cluster.sh remove 1                   # remove node 1 from the cluster, then stop it
+scripts/cluster.sh stop                       # stop all nodes
+scripts/cluster.sh start                      # start the nodes of the existing cluster again
 scripts/cluster.sh wipe                       # stop everything and delete run/
 ```
 
 `scripts/cluster.sh start 5` starts five nodes; `scripts/cluster.sh servers` prints the matching `--servers` value
-for the CLI.
+for the CLI. The CLI's default `--servers` are nodes 1 to 3, so after `add` and `remove` pass the value explicitly.
 
 ### The CLI
 
@@ -94,13 +102,20 @@ hammurabi-cli [--servers HOST:PORT,...] [--timeout-ms N] [--verbose] COMMAND
   put KEY VALUE
   delete KEY
   cas KEY (--expect VALUE | --expect-absent) NEW
+  add-node ID=HOST:RAFT_PORT:CLIENT_PORT     add a server; it votes once it has caught up
+  remove-node ID                             remove a server
+  members                                    list the servers, one per line
 ```
+
+The admin commands need no session: repeating one is harmless, because adding a member that is there already, or
+removing one that is gone, changes nothing. While another change is not committed yet (the promotion of a new
+server, say), the CLI retries until its timeout.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Success. `get` prints the value, writes print `ok`. |
+| 0 | Success. `get` prints the value, `members` the list, writes and admin commands print `ok`. |
 | 1 | Executed, but negative: `not found`, `cas failed`. |
-| 2 | Not executed, or nobody knows: no server answered in time, or a write's answer was lost (*outcome unknown*). |
+| 2 | Not executed, or nobody knows: no server answered in time, a write's answer was lost (*outcome unknown*), or the cluster refused a change of its members. |
 | 100+ | Usage errors (CLI11), including keys and values over 1 KiB. |
 
 ### The server
@@ -113,7 +128,8 @@ hammurabi-server --id 2 --data-dir run/data/2 --bootstrap \
 Each `--node` is `ID=HOST:RAFT_PORT:CLIENT_PORT`. The server's own entry says where it listens. With `--bootstrap`,
 on an empty data directory, all entries become the members of a new cluster; after that the configuration in the
 data directory counts, and a restart needs only the server's own entry. Without `--bootstrap`, a server on an
-empty data directory has no members and waits for a leader to add it. `scripts/cluster.sh start` passes the flag.
+empty data directory has no members and waits for a leader to add it (`hammurabi-cli add-node`).
+`scripts/cluster.sh start N` passes the flag.
 `--snapshot-every N` takes a snapshot after every N applied entries (default 10 000; 0: never), and `--tick-ms`
 sets the length of a Raft tick (default 10). The server stops on SIGINT or SIGTERM, and on any disk error (after a
 failed `fsync`, nobody knows what is on disk).
@@ -143,8 +159,8 @@ scripts/check.sh                        # formatting, build and all tests: run b
   style of Wing & Gong checks that some order of the operations explains every answer. A deliberately broken read
   path (the leader answers from its own map) is caught; the real one passes.
 - **Integration tests** run real hosts over real sockets on localhost, including a leader that stops mid-test.
-- **Smoke test:** three server processes, a SIGKILLed leader, a restart, and a full cluster restart that must keep
-  all values.
+- **Smoke test:** three server processes, a SIGKILLed leader, a restart, a node that joins and one that is
+  removed, and a full cluster restart that must keep all values.
 - **Fuzzing** (`fuzz/`): libFuzzer feeds every decoder that sees outside bytes and checks that whatever decodes
   encodes back to the same bytes.
 

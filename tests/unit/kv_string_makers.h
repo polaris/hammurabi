@@ -51,6 +51,26 @@ struct Catch::StringMaker<hammurabi::kv::request>
 : hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::request> {};
 
 template<>
+struct Catch::StringMaker<hammurabi::kv::add_member>
+: hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::add_member> {};
+
+template<>
+struct Catch::StringMaker<hammurabi::kv::remove_member>
+: hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::remove_member> {};
+
+template<>
+struct Catch::StringMaker<hammurabi::kv::get_members>
+: hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::get_members> {};
+
+template<>
+struct Catch::StringMaker<hammurabi::kv::admin_request>
+: hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::admin_request> {};
+
+template<>
+struct Catch::StringMaker<hammurabi::kv::client_request>
+: hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::client_request> {};
+
+template<>
 struct Catch::StringMaker<hammurabi::kv::command>
 : hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::command> {};
 
@@ -77,6 +97,14 @@ struct Catch::StringMaker<hammurabi::kv::not_leader>
 template<>
 struct Catch::StringMaker<hammurabi::kv::rejection>
 : hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::rejection> {};
+
+template<>
+struct Catch::StringMaker<hammurabi::kv::member>
+: hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::member> {};
+
+template<>
+struct Catch::StringMaker<hammurabi::kv::members>
+: hammurabi::kv::testing::formatter_string_maker<hammurabi::kv::members> {};
 
 template<>
 struct Catch::StringMaker<hammurabi::kv::response>

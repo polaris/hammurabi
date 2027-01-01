@@ -114,6 +114,14 @@ int main(int argc, char** argv) {
             save(kv::encode(kv::request{.client_id = 7, .sequence = 3, .op = op}));
             save(kv::encode(kv::command{.client_id = 7, .sequence = 3, .op = op}));
         }
+        const std::vector<kv::admin_request> admin{
+            kv::add_member{.id = 4, .raft_address = "127.0.0.1:7004", .client_address = "127.0.0.1:8004"},
+            kv::remove_member{.id = 1},
+            kv::get_members{},
+        };
+        for (const auto& req : admin) {
+            save(kv::encode(req));
+        }
         const std::vector<kv::response> responses{
             kv::result{.code = kv::status::ok, .value = "v"},
             kv::result{.code = kv::status::cas_failed, .value = std::nullopt},
@@ -121,6 +129,11 @@ int main(int argc, char** argv) {
             kv::not_leader{.leader_address = "127.0.0.1:8002"},
             kv::not_leader{},
             kv::rejection::too_large,
+            kv::rejection::change_in_progress,
+            kv::members{
+                .list = {{.id = 1, .raft_address = "127.0.0.1:7001", .client_address = "127.0.0.1:8001", .voter = true},
+                         {.id = 4, .raft_address = "127.0.0.1:7004", .client_address = "127.0.0.1:8004"}},
+                .change_pending = true},
         };
         for (const auto& response : responses) {
             save(kv::encode(response));

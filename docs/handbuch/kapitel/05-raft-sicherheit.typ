@@ -224,7 +224,8 @@ Raft ist mehr als das, was hammurabi umsetzt. Die Teile, die fehlen, sind bewuss
   table(
     columns: (1.2fr, 2.6fr, 1.6fr),
     table.header[Teil][Was er bringt][Quelle],
-    [Änderung der Mitgliedschaft], [Server hinzufügen und entfernen, während der Cluster läuft.], [@ongaro2014[§6], @ongaro2014diss[§4]],
+    [Joint Consensus], [Mehrere Server in einer Änderung austauschen. hammurabi ändert einen Voter auf einmal (@kap-mitglieder-aendern).], [@ongaro2014[§6]],
+    [Leadership Transfer], [Ein Leader übergibt sein Amt gezielt, etwa bevor er sich entfernt oder angehalten wird.], [@ongaro2014diss[§3.10]],
     [PreVote], [Ein zurückkehrender Server stört den Leader nicht mehr (@abb-stoerer).], [@ongaro2014diss[§9.6]],
     [CheckQuorum], [Ein Leader, der keine Mehrheit mehr erreicht, tritt von selbst zurück.], [@ongaro2014diss[§6.2]],
     [Leases], [Lesen ganz ohne Nachrichten, erkauft mit Annahmen über Uhren.], [@ongaro2014diss[§6.4.1]],

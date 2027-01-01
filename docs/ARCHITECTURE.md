@@ -196,7 +196,25 @@ seven rules.
   leader within the minimum election timeout (dissertation §4.2.3). A removed server gets no more messages, so as
   long as the leader's heartbeats arrive, its higher term reaches nobody.
 
-Clients cannot ask for a change yet; the admin requests follow in step 11.3 of PLAN.md.
+An operator changes the members with three **admin requests** in the client protocol (version 2): `add_member`,
+`remove_member` and `get_members`, behind `hammurabi-cli add-node`, `remove-node` and `members`, and
+`scripts/cluster.sh add` and `remove`.
+
+- **No sessions.** Each request names the state it wants ("node 4 is a member, with these addresses", "node 1 is
+  not"), so a retry that finds that state changes nothing. A change is answered once its entry is committed, like
+  a command; an added server is a learner at that point and becomes a voter by itself.
+- **Only the leader answers.** The replica turns a request into the configuration it asks for. If there is
+  nothing to change, it answers `change_in_progress` while the current configuration is not committed, and ok
+  after a ReadIndex round otherwise, as it does for `get_members`: a deposed leader must not vouch for a list a
+  newer leader has changed. `change_pending` and `term_not_committed` from the core become
+  `change_in_progress`, which the client retries until its deadline; `invalid` becomes `invalid_change`.
+- **Strangers.** A new server knows no members, and a lagging follower may not know a new leader yet. The host
+  therefore accepts datagrams from nodes outside the configuration from any address, remembers where each came
+  from (at most 64), and answers there; members must still send from their configured address. The price: a
+  misconfigured server of another cluster, under an id that is not a member here, is heard too.
+- **Addresses in canonical form.** Only the host parses addresses, so it checks those of `add_member` before the
+  replica sees them: each must parse and read exactly as the host writes it (`127.0.0.1:7004`), because addresses
+  are compared as text, by the replica and by a server at its next start.
 
 ## 8. Client sessions
 
@@ -261,6 +279,9 @@ libraries), no iteration over unordered containers, no real time.
 | One voter per change, no joint consensus | Old and new majorities overlap by themselves; every change is an ordinary entry, counted with one configuration |
 | New servers start as learners, promoted by the leader | An empty voter would hold up commits until it caught up; the leader knows every match index anyway |
 | Ignore RequestVote while a leader is heard | One condition in one place keeps removed servers from deposing a working leader |
+| Admin requests in the client protocol, without sessions | A retry finds the requested state and changes nothing; the client's leader search and retries come for free |
+| A change is done when its entry is committed | Like a command; waiting for a promotion would tie the answer to how fast a new server catches up |
+| The host hears strangers and answers where they sent from | A new server must hear a leader it does not know; the same rule as in the core |
 | ReadIndex instead of leases | Correct without assumptions about clock drift |
 | One thread per server | No locks; Raft is not CPU-bound |
 | Socket errors as values, disk errors as exceptions | The two must never be confused |

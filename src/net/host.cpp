@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <format>
@@ -36,11 +37,16 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace hammurabi::net {
 
 namespace {
+
+// At most this many strangers are remembered; then the host starts over. A bound against made-up node ids: a real
+// stranger sends again soon, and the datagram that just arrived is always answered.
+constexpr std::size_t max_strangers = 64;
 
 std::string_view role_name(raft::role r) {
     switch (r) {
@@ -94,6 +100,19 @@ std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints(const raft::conf
         }
     }
     return result;
+}
+
+// An address the way the host writes it: every host can parse it, and equal servers give equal text.
+bool canonical(const std::string& address) {
+    const auto endpoint = parse_endpoint(address);
+    return endpoint && to_string(*endpoint) == address;
+}
+
+// The one check the replica cannot make, since only the host parses addresses: those of a member to add.
+bool addresses_valid(const kv::client_request& req) {
+    const auto* admin = std::get_if<kv::admin_request>(&req);
+    const auto* add = admin != nullptr ? std::get_if<kv::add_member>(admin) : nullptr;
+    return add == nullptr || (canonical(add->raft_address) && canonical(add->client_address));
 }
 
 // "1, 2, 3, 4 (learner)" for the log.
@@ -201,8 +220,8 @@ asio::awaitable<void> host::tick_loop() {
 asio::awaitable<void> host::receive_loop() {
     while (!stopped_) {
         auto [env, sender] = co_await transport_.receive();
-        // Only datagrams that come from the configured address of the node they claim to be from (section 5.6).
-        if (env.to != cfg_.self || !from_member(env.from, sender)) {
+        // A member only from its configured address (section 5.6); a node outside the configuration from anywhere.
+        if (env.to != cfg_.self || !accept_from(env.from, sender)) {
             log::debug("ignored a datagram for node {} from {}, claiming to be node {}", env.to, to_string(sender),
                        env.from);
             continue;
@@ -230,13 +249,14 @@ asio::awaitable<void> host::accept_loop() {
 }
 
 template<typename CompletionToken>
-auto host::async_submit(kv::request request, CompletionToken&& token) {
+auto host::async_submit(kv::client_request request, CompletionToken&& token) {
     // async_initiate is Asio's way to write an asynchronous operation: the lambda starts it, and whatever the token
     // turns into (here a coroutine that resumes) is the handler that completes it.
     return asio::async_initiate<CompletionToken, void(kv::response)>(
-        [this](asio::any_completion_handler<void(kv::response)> handler, const kv::request& req) {
+        [this](asio::any_completion_handler<void(kv::response)> handler, const kv::client_request& req) {
             const request_id id = next_request_id_++;
-            replica_.submit(id, req); // first: if the disk fails here, no handler is left waiting
+            // First: if the disk fails here, no handler is left waiting.
+            std::visit([this, id](const auto& r) { replica_.submit(id, r); }, req);
             waiting_.emplace(id, std::move(handler));
             flush(); // the answer may already be there, such as not_leader
         },
@@ -262,8 +282,9 @@ asio::awaitable<void> host::serve_client(asio::ip::tcp::socket socket) {
         }
         const auto request = kv::decode_request(*frame);
         // A malformed request still had a valid frame around it, so the connection stays usable.
-        const auto response =
-            request ? co_await async_submit(*request, asio::use_awaitable) : kv::response{kv::rejection::malformed};
+        const auto response = !request                     ? kv::response{kv::rejection::malformed}
+                              : !addresses_valid(*request) ? kv::response{kv::rejection::invalid_change}
+                                                           : co_await async_submit(*request, asio::use_awaitable);
         if (stopped_ || !co_await connection->write(kv::encode(response))) {
             break;
         }
@@ -273,9 +294,28 @@ asio::awaitable<void> host::serve_client(asio::ip::tcp::socket socket) {
     connections_.erase(id);
 }
 
-bool host::from_member(raft::node_id id, const asio::ip::udp::endpoint& sender) const {
-    const auto it = raft_endpoints_.find(id);
-    return it != raft_endpoints_.end() && it->second == sender;
+bool host::accept_from(raft::node_id id, const asio::ip::udp::endpoint& sender) {
+    if (id == 0 || id == cfg_.self) {
+        return false; // 0 is no node, and no node sends to itself
+    }
+    if (const auto it = raft_endpoints_.find(id); it != raft_endpoints_.end()) {
+        return it->second == sender;
+    }
+    // Not a member: a leader whose entry has not reached us yet, or a removed server. Its answer goes back to where it
+    // came from (section 5.14).
+    if (strangers_.size() >= max_strangers && !strangers_.contains(id)) {
+        strangers_.clear();
+    }
+    strangers_.insert_or_assign(id, sender);
+    return true;
+}
+
+const asio::ip::udp::endpoint* host::endpoint_of(raft::node_id id) const {
+    if (const auto it = raft_endpoints_.find(id); it != raft_endpoints_.end()) {
+        return &it->second;
+    }
+    const auto it = strangers_.find(id);
+    return it != strangers_.end() ? &it->second : nullptr;
 }
 
 void host::follow_configuration() {
@@ -285,6 +325,7 @@ void host::follow_configuration() {
     }
     members_ = current;
     raft_endpoints_ = raft_endpoints(members_);
+    std::erase_if(strangers_, [this](const auto& s) { return raft_endpoints_.contains(s.first); }); // members now
     log::info("members: {} (configuration of index {})", describe(members_), replica_.node().configuration_index());
 }
 
@@ -294,12 +335,12 @@ void host::flush() {
     auto out = replica_.take_output();
     follow_configuration(); // first: the messages may already go to a member that has just joined
     for (const auto& env : out.messages) {
-        const auto it = raft_endpoints_.find(env.to);
-        if (it == raft_endpoints_.end()) {
-            log::debug("dropped a message to node {}: it is not a member", env.to); // say, removed a moment ago
+        const auto* to = endpoint_of(env.to);
+        if (to == nullptr) {
+            log::debug("dropped a message to node {}: no address known", env.to); // say, removed a moment ago
             continue;
         }
-        transport_.send(env, it->second);
+        transport_.send(env, *to);
     }
     for (auto& [id, response] : out.responses) {
         const auto it = waiting_.find(id);

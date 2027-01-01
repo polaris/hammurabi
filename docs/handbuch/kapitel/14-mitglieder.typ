@@ -4,10 +4,12 @@
 #let types-h = "include/hammurabi/raft/types.h"
 #let host-cpp = "src/net/host.cpp"
 #let replica-cpp = "src/replica/replica.cpp"
+#let protocol-h = "include/hammurabi/kv/protocol.h"
+#let client-cpp = "src/net/client.cpp"
 
 = Mitglieder: Wer zum Cluster gehört <kap-mitglieder>
 
-Bis hierher kannte jeder Server die Mitglieder des Clusters von der Kommandozeile, und sie änderten sich nie. Einen Server zu ersetzen hieß, den ganzen Cluster anzuhalten. Raft kann die Mitglieder im laufenden Betrieb ändern @ongaro2014[§6] @ongaro2014diss[§4]. Dieses Kapitel baut das in zwei Teilen. Zuerst das Fundament: Die Mitglieder kommen aus dem Log und aus dem Speicher, nicht mehr von der Kommandozeile, und gezählt wird nur, wer stimmberechtigt ist. Dann die Änderungen selbst, ein Server auf einmal, mit den Regeln, die sie sicher machen.
+Bis hierher kannte jeder Server die Mitglieder des Clusters von der Kommandozeile, und sie änderten sich nie. Einen Server zu ersetzen hieß, den ganzen Cluster anzuhalten. Raft kann die Mitglieder im laufenden Betrieb ändern @ongaro2014[§6] @ongaro2014diss[§4]. Dieses Kapitel baut das in drei Teilen. Zuerst das Fundament: Die Mitglieder kommen aus dem Log und aus dem Speicher, nicht mehr von der Kommandozeile, und gezählt wird nur, wer stimmberechtigt ist. Dann die Änderungen selbst, ein Server auf einmal, mit den Regeln, die sie sicher machen. Zuletzt der Weg von außen: Ein Betreiber nimmt mit `hammurabi-cli` Server auf und entfernt sie.
 
 == Die Idee <kap-mitglieder-idee>
 
@@ -196,9 +198,9 @@ Der Host nimmt die Adressen der Mitglieder jetzt aus der Konfiguration des Knote
 
 #auszug(host-cpp, "void host::follow_configuration() {")
 
-Eine Nachricht an einen Server ohne Adresse lässt `flush` fallen, mit einer Zeile im Debug-Log. Das kommt vor, wenn ein Server eben entfernt wurde und noch eine Antwort an ihn aussteht. Eine Adresse, die sich nicht lesen lässt, überspringt der Host mit einer Warnung; dieses Mitglied bekommt dann nichts von ihm und kann ihm nichts schicken.
+Eine Nachricht an einen Server, dessen Adresse der Host nicht kennt, lässt `flush` fallen, mit einer Zeile im Debug-Log. Das kommt vor, wenn ein Server eben entfernt wurde und noch eine Antwort an ihn aussteht. Eine Adresse, die sich nicht lesen lässt, überspringt der Host mit einer Warnung; dieses Mitglied bekommt dann nichts von ihm und kann ihm nichts schicken.
 
-Datagramme nimmt der Host bisher nur von Mitgliedern an, und nur von der Adresse, die die Konfiguration für sie nennt (`from_member`, @kap-netz). Ein Server ohne Konfiguration hört also noch niemanden. Das lockert erst der Schritt, der Server im Betrieb aufnimmt: Ein Follower, der zurückliegt, muss auch einem Leader antworten können, den er noch nicht kennt.
+Von Mitgliedern nimmt der Host Datagramme nur an, wenn sie von der Adresse kommen, die die Konfiguration für sie nennt (@kap-netz). Ein Server ohne Konfiguration kennt aber noch kein Mitglied, und ein Follower, der zurückliegt, kennt einen neuen Leader vielleicht noch nicht. Beide müssen trotzdem hören und antworten können; wie der Host das löst, steht in @kap-mitglieder-fremde.
 
 #entscheidung(
   [Adressen in der Konfiguration, als Text],
@@ -329,6 +331,152 @@ Ein Leader ignoriert RequestVote immer, ein Follower nur, solange er in der mini
   preis: [Einen Server, der noch Mitglied ist und zurückkehrt, hält Regel 6 nicht auf. Der Leader schickt ihm Heartbeats, und dessen Antwort trägt den höheren Term (@abb-stoerer); das könnte erst PreVote verhindern. Dasselbe geschieht, wenn ein Follower die Heartbeats eine minimale Election Timeout lang verpasst: Er nimmt den Term des entfernten Servers an und trägt ihn mit seiner nächsten Antwort zum Leader. Und eine Wahl kann sich verzögern, wenn die Anfrage eines Candidates einen Follower kurz vor dem Ende seiner Wartezeit erreicht.],
 )
 
+== Server aufnehmen und entfernen <kap-mitglieder-admin>
+
+Bis hierher konnte nur ein Test eine Änderung anstoßen. Jetzt kann es ein Betreiber, mit drei *Admin-Anfragen* im Client-Protokoll: `add_member` nimmt einen Server als Learner auf, `remove_member` entfernt einen, und `get_members` liest die Liste. An der Kommandozeile sieht das so aus, mit einem vierten Server, der ohne `--bootstrap` startet und wartet, bis ein Leader ihn aufnimmt (@kap-mitglieder-start):
+
+```
+$ scripts/cluster.sh start 3
+$ hammurabi-server --id 4 --data-dir run/data/4 --node 4=127.0.0.1:7004:8004 &
+$ hammurabi-cli add-node 4=127.0.0.1:7004:8004
+ok
+$ hammurabi-cli members
+1 127.0.0.1:7001 127.0.0.1:8001 voter
+2 127.0.0.1:7002 127.0.0.1:8002 voter
+3 127.0.0.1:7003 127.0.0.1:8003 voter
+4 127.0.0.1:7004 127.0.0.1:8004 voter
+$ hammurabi-cli remove-node 1
+ok
+```
+
+Direkt nach `add-node` kann `members` den neuen Server noch als `learner` zeigen; Voter wird er, sobald er aufgeholt hat. `scripts/cluster.sh add 4` erledigt die ersten beiden Schritte in einem, `scripts/cluster.sh remove 1` entfernt den Server und hält ihn an (@kap-mitglieder-werkzeuge). Was zwischen `add-node` und „ok“ geschieht, zeigt @abb-admin-weg.
+
+#figure(
+  sequenz(
+    (([`hammurabi-cli`], farbe.client), ([S1, Leader], farbe.leader), ([S4, neu], farbe.netz), ([S2 und S3], farbe.follower)),
+    (
+      (von: 0, nach: 1, text: [`add_member` 4], farbe: farbe.client),
+      (bei: 1, text: [{1, 2, 3, 4 (Learner)} anhängen], farbe: farbe.leader),
+      (von: 1, nach: 3, text: [AppendEntries mit der Konfiguration], farbe: farbe.leader),
+      (von: 1, nach: 2, text: [AppendEntries], farbe: farbe.leader),
+      (von: 3, nach: 1, text: [Erfolg], farbe: farbe.follower),
+      (von: 1, nach: 0, text: [committed: ok], farbe: farbe.leader),
+      (bei: 1, bis: 2, text: [S4 holt auf: erst der Snapshot in Stücken, dann die Einträge], farbe: farbe.netz),
+      (bei: 1, text: [S4 hat den Commit-Index: {1, 2, 3, 4} anhängen], farbe: farbe.leader),
+    ),
+    breite: 3.3,
+  ),
+  caption: [Ein Server kommt dazu. S1 antwortet, sobald der Eintrag mit dem Learner auf zwei der drei Voter liegt; S4 zählt dafür nicht mit. Voter wird S4 später von selbst, in einer zweiten Änderung, sobald er aufgeholt hat (@kap-mitglieder-befoerdern).],
+) <abb-admin-weg>
+
+=== Das Protokoll, Version 2 <kap-mitglieder-protokoll>
+
+Eine Anfrage ist jetzt entweder eine Anfrage an den Key-Value-Speicher oder eine Admin-Anfrage:
+
+#auszug(protocol-h, "// Admin requests change or list the members", bis: "using client_request")
+
+Auf der Leitung unterscheidet sie ein Byte hinter der Version: 1 für Key-Value, 2 für Admin (@tab-fmt-client). Ids sind hier einfache `uint32_t`, denn `hammurabi_kv` hängt nicht von `hammurabi_raft` ab. Die Antwort auf `get_members` ist eine neue Art, `members`: die Konfiguration des Leaders und ob ihr Eintrag schon committed ist. Dazu kommen zwei Gründe für eine Ablehnung: `change_in_progress`, wenn gerade eine andere Änderung läuft, und `invalid_change`, wenn die Änderung nie erlaubt ist. Das Format hat deshalb die Version 2. Ein Client der Version 1 bekommt Antworten, die er nicht lesen kann, und meldet `protocol_error` (@tab-client-fehler).
+
+Admin-Anfragen laufen ohne Session. Jede nennt den Zustand, den sie will: „4 ist Mitglied, mit diesen Adressen“ oder „1 ist kein Mitglied“. Eine Wiederholung findet diesen Zustand schon vor und ändert nichts.
+
+#entscheidung(
+  [Admin-Anfragen ohne Session],
+  lage: [Der Client wiederholt eine Anfrage, wenn keine Antwort kommt (@kap-netz). Vielleicht hat der erste Versuch schon gewirkt.],
+  optionen: [(a) Admin-Anfragen laufen in Sessions, wie Schreibzugriffe (@kap-clients). (b) Sie sind so gebaut, dass eine Wiederholung nichts ändert, und brauchen keine Session.],
+  wahl: [(b).],
+  grund: [Ist ein Mitglied mit denselben Adressen schon da, oder ein entferntes schon weg, antwortet der Leader „ok“, ohne einen Eintrag anzuhängen. Eine Session kostete bei jedem Aufruf von `hammurabi-cli` einen Eintrag für die Anmeldung und einen der 10~000 Plätze für Sessions, und das für eine Handvoll Änderungen.],
+  preis: [Eine späte Wiederholung kann die Änderung eines anderen zurücknehmen: A entfernt 4, die Antwort geht verloren, B nimmt 4 wieder auf, und die Wiederholung von A entfernt 4 noch einmal. Dafür müssten zwei Betreiber innerhalb derselben Frist von 5 s gegeneinander arbeiten.],
+)
+
+=== In der Replica <kap-mitglieder-replica>
+
+#auszug(replica-cpp, "void replica::submit(request_id id, const kv::admin_request& req) {")
+
+Nur der Leader antwortet. Ein Follower rechnet vielleicht mit einer Konfiguration, die nicht mehr die neueste ist, oder mit einer neueren, deren Eintrag wieder abgeschnitten wird; er leitet weiter wie bei einem Befehl. `get_members` geht den Weg eines Lesezugriffs (@kap-clients-readindex): Die Liste kommt erst, wenn eine Heartbeat-Runde bestätigt hat, dass der Server noch Leader ist. Sonst nennte ein abgesetzter Leader, der davon nichts weiß, eine Liste, die ein neuer Leader längst geändert hat. Damit ReadIndex mehr als ein `get` beantworten kann, merkt sich die Replica zu jedem wartenden Lesezugriff, was er beantwortet (`read_answer`), und `read_then_answer` fasst Anfrage und Merken zusammen.
+
+Für eine Änderung rechnet die Replica aus, welche Konfiguration die Anfrage verlangt:
+
+#auszug(replica-cpp, "// The configuration an admin request asks for", bis: ("std::optional<raft::configuration> requested(raft::configuration config, const kv::remove_member& req) {", "}"))
+
+Ein neuer Server kommt als Learner an die Stelle, die die Ids aufsteigend hält, wie der Decoder es verlangt (@kap-mitglieder-kern). Steht die Id schon mit denselben Adressen da, bleibt alles, wie es ist, ob der Server noch Learner oder schon Voter ist. Steht sie mit anderen Adressen da, ist es ein anderer Server unter derselben Id, und keine Konfiguration erfüllt die Anfrage: `invalid_change`. Eine Adresse ändert man, indem man den Server entfernt und neu aufnimmt (@kap-mitglieder-host).
+
+#auszug(replica-cpp, "void replica::change_members(request_id id, const std::optional<raft::configuration>& next) {")
+
+- *Nichts zu ändern (Zeilen #zeilen(replica-cpp, "if (*next == node_.current_configuration()) {")).* Das ist meist eine Wiederholung. „ok“ darf die Replica aber erst sagen, wenn die Konfiguration sicher ist. Ist ihr Eintrag noch nicht committed, kann ein neuer Leader ihn abschneiden; die Antwort ist dann `change_in_progress`, und der Client fragt wieder. Ist er committed, geht die Antwort über ReadIndex, aus demselben Grund wie bei `get_members`.
+- *Vorschlagen (Zeilen #zeilen(replica-cpp, "const auto index = node_.propose_configuration(*next);", bis: "assert(inserted);")).* Sonst schlägt die Replica die Konfiguration mit `propose_configuration` vor und merkt sich den Index wie bei einem Befehl. Ist der Eintrag committed, antwortet sie „ok“, ein leeres `kv::result` (Zeile #zeile(replica-cpp, "result = kv::result{}; // the node counts")). Alles andere in `take_output` gilt unverändert (@tab-replica-antworten): Überschreibt ein neuer Leader den Eintrag oder tritt dieser Leader vor dem Commit zurück, bekommt der Client `not_leader` und fragt den nächsten.
+- *Abgelehnt.* Die Gründe des Kerns werden zu zwei Antworten:
+
+#auszug(replica-cpp, "kv::response replica::to_response(const raft::change_error& error) const {")
+
+`change_pending` und `term_not_committed` vergehen von selbst, meist in Millisekunden: Die vorige Änderung wird committed, etwa die Beförderung eines Learners, oder der No-op eines neuen Leaders. Für den Client heißt beides dasselbe, „gleich noch einmal“. `invalid` dagegen bleibt: Die Änderung ließe keinen Voter übrig, oder die Konfiguration passte nicht mehr in einen Eintrag.
+
+Auch ein Leader, der sich selbst entfernt, antwortet noch. Sein Eintrag wird committed, die Schleife in `take_output` beantwortet den Client, und erst danach stellt die Prüfung der Rolle fest, dass der Knoten zurückgetreten ist (@kap-mitglieder-selbst).
+
+#figure(
+  table(
+    columns: (2.3fr, 1.5fr, 2.4fr),
+    table.header[Fall][Antwort][Warum],
+    [Der Server ist nicht Leader.], [`not_leader` mit Hinweis], [nur der Leader kennt die neueste Konfiguration sicher],
+    [Die Änderung ist vorgeschlagen, ihr Eintrag committed.], [ok], [die neue Konfiguration gilt auf einer Mehrheit],
+    [Nichts zu ändern, die Konfiguration ist committed.], [ok, nach ReadIndex], [das Ziel ist erreicht, und dieser Server ist noch Leader],
+    [Nichts zu ändern, aber nicht committed; die vorige Änderung ist offen; noch kein Eintrag des eigenen Terms ist committed.], [`change_in_progress`], [vergeht von selbst; der Client fragt wieder],
+    [Kein Voter bliebe übrig; die Id gehört einem Mitglied mit anderen Adressen; der Eintrag wäre zu groß.], [`invalid_change`], [bleibt so],
+    [Eine Adresse steht nicht in der Schreibweise des Hosts.], [`invalid_change`, vom Host], [@kap-mitglieder-fremde],
+    [`get_members`], [die Liste, nach ReadIndex], [wie ein `get`],
+  ),
+  caption: [Die Antworten auf Admin-Anfragen. Wie bei Befehlen bekommt ein Client `not_leader`, wenn der Leader vor dem Commit zurücktritt oder ein neuer Leader den Eintrag überschreibt (@tab-replica-antworten).],
+) <tab-admin-antworten>
+
+#entscheidung(
+  [„ok“, sobald der Eintrag committed ist],
+  lage: [Ein Client will wissen, wann seine Änderung gilt. `add_member` nimmt aber erst einen Learner auf; Voter wird der Server später, von selbst.],
+  optionen: [(a) Antworten, sobald der Eintrag angehängt ist. (b) Antworten, wenn er committed ist. (c) Bei `add_member` warten, bis der Server Voter ist.],
+  wahl: [(b).],
+  grund: [Mit (a) könnte ein neuer Leader den Eintrag noch abschneiden, und „ok“ wäre falsch gewesen. Mit (c) hinge die Antwort davon ab, wie schnell der neue Server aufholt; mit einem großen Snapshot dauert das länger als die Frist des Clients, und die Replica müsste sich Anfragen über eine zweite Änderung hinweg merken. Mit (b) behandelt die Replica eine Änderung wie einen Befehl: committed heißt sicher.],
+  preis: [Nach „ok“ ist ein neuer Server erst Learner. Wer wissen will, wann er mitzählt, fragt mit `members` nach, wie der Smoke-Test es tut.],
+)
+
+=== Im Host: Fremde und Adressen <kap-mitglieder-fremde>
+
+Ein neuer Server kennt niemanden, bis ihn ein Eintrag aufnimmt; seine Konfiguration ist leer. Nähme sein Host wie bisher nur Datagramme von Mitgliedern an, hörte er den Leader nie und holte nie auf. Ebenso ginge es einem Follower, der zurückliegt und den neuen Leader noch nicht als Mitglied kennt, etwa einen Server, der erst später dazukam. Regel 7 sagt, dass der Kern solche Nachrichten annimmt; jetzt lässt der Host sie auch durch:
+
+#auszug(host-cpp, "bool host::accept_from(raft::node_id id, const asio::ip::udp::endpoint& sender) {", bis: ("const asio::ip::udp::endpoint* host::endpoint_of(raft::node_id id) const {", "}"))
+
+Ein Mitglied muss weiter von seiner Adresse aus der Konfiguration senden. Ein *Fremder*, ein Server außerhalb der Konfiguration, darf von überall senden. Der Host merkt sich in `strangers_`, woher, und schickt die Antworten dorthin: `flush` fragt `endpoint_of`, das erst unter den Mitgliedern sucht und dann unter den Fremden. Die Tabelle hält höchstens 64 Fremde; ist sie voll, beginnt der Host von vorn. So wächst sie nicht mit erfundenen Ids, und ein echter Fremder sendet mit dem nächsten Heartbeat wieder. Wird ein Fremder Mitglied, streicht ihn `follow_configuration`, und von da an gilt seine Adresse aus der Konfiguration. Die Id 0 und die eigene nimmt der Host von niemandem an.
+
+#entscheidung(
+  [Der Host hört auch Fremde],
+  lage: [Ein Server ohne Konfiguration, oder mit einer veralteten, muss einem Leader antworten können, den er nicht als Mitglied kennt. Bisher verwarf der Host solche Datagramme.],
+  optionen: [(a) Ein neuer Server bekommt beim Start die Mitglieder auf der Kommandozeile, nur um sie zu hören. (b) Der Host nimmt Datagramme von Servern außerhalb der Konfiguration an und antwortet an ihre Absenderadresse.],
+  wahl: [(b).],
+  grund: [(a) hülfe nur dem neuen Server, nicht dem Follower, der einen neuen Leader noch nicht kennt, und die Liste auf der Kommandozeile wäre nach der nächsten Änderung veraltet. Mit (b) gilt im Host dasselbe wie im Kern: Nachrichten zählen unabhängig von der Konfiguration (Regel 7). Die Adresse braucht der Host nur für die Antwort, und die steht im Datagramm.],
+  preis: [Die Prüfung der Absenderadresse schützt nur noch vor falsch eingerichteten Mitgliedern. Ein Server eines anderen Clusters, dessen Id hier kein Mitglied ist, wird als Fremder gehört, und der Kern verarbeitet seine Nachrichten wie die eines Leaders, den er noch nicht kennt. Dagegen hülfe eine Cluster-Id in jedem Umschlag (@kap-grenzen).],
+)
+
+Die Adressen eines neuen Mitglieds kann die Replica nicht prüfen; sie liest sie so wenig wie der Kern. Also prüft der Host sie, bevor die Anfrage die Replica erreicht (Zeile #zeile(host-cpp, ": !addresses_valid(*request)")):
+
+#auszug(host-cpp, "// An address the way the host writes it", bis: ("bool addresses_valid(const kv::client_request& req) {", "}"))
+
+Eine Adresse muss sich lesen lassen und genau so dastehen, wie der Host sie selbst schreibt: `127.0.0.1:7004`, nicht `localhost:7004`, denn Namen löst der Host nicht auf, und auch nicht `127.0.0.1:07004`, obwohl er daraus denselben Endpunkt läse. Eine Adresse, die kein Host lesen kann, ergäbe ein Mitglied, das niemand erreicht; es holte nie auf und bliebe für immer Learner. Und gleiche Server müssen gleichen Text ergeben. `requested` vergleicht Adressen als Text, wenn es prüft, ob ein Mitglied schon da ist, und beim Neustart vergleicht der Host seine `--node`-Angabe, in seiner eigenen Schreibweise, mit dem Eintrag in der Konfiguration (@kap-mitglieder-host). `hammurabi-cli add-node` bringt die Adressen deshalb selbst in diese Form.
+
+=== Client, Kommandozeile und Skripte <kap-mitglieder-werkzeuge>
+
+`net::client` hat drei neue Methoden, `add_member`, `remove_member` und `members`. Alle drei laufen über `administer`:
+
+#auszug(client-cpp, "asio::awaitable<std::expected<kv::response, client_error>> client::administer(kv::admin_request request) {")
+
+Den Leader sucht `send` wie für jede Anfrage (@abb-client-ablauf). Neu ist die Schleife darum: Auf `change_in_progress` wartet der Client 50 ms und fragt wieder, bis die Frist abläuft. Das ist der häufigste Fall gleich nach `add-node`, denn der Leader befördert den neuen Learner, und bis das committed ist, muss jede weitere Änderung warten. Läuft die Frist ab, unterscheidet der Client wie bei Schreibzugriffen (@tab-client-fehler): Ging eine Änderung ganz hinaus, ohne dass eine Antwort kam, hat sie vielleicht gewirkt, also `outcome_unknown`. Sonst meldet er `change_in_progress`, wenn die letzte Antwort so lautete, und `unavailable`, wenn niemand antwortete. Dafür führt `send` ein neues Feld, `unanswered`: Ein Server könnte die ganze Anfrage bekommen haben, ohne zu antworten. Für `members` gibt es kein `outcome_unknown`, denn es ändert nichts.
+
+`hammurabi-cli` hat drei neue Befehle:
+
+- `add-node ID=HOST:RAFT_PORT:CLIENT_PORT`, in derselben Form wie `--node` beim Server;
+- `remove-node ID`;
+- `members`: ein Mitglied pro Zeile, `ID RAFT CLIENT voter` oder `learner`, leicht zu lesen auch für Skripte. Solange der Eintrag der Konfiguration nicht committed ist, steht auf stderr zusätzlich „note: the last change is not committed yet“.
+
+Die Exit-Codes sind dieselben wie bei den anderen Befehlen (@tab-exit): 0 für „ok“ und für die Liste, 2, wenn die Änderung nicht ausgeführt wurde oder niemand weiß, ob, auch bei `invalid_change` und `change_in_progress`. Eine Angabe, die sich nicht lesen lässt, lehnt schon CLI11 ab, mit einem Code ab 100.
+
+`scripts/cluster.sh` führt die Mitglieder jetzt als Liste in `run/nodes` statt als feste Anzahl. `add ID` trägt den Server in die Liste ein, startet ihn ohne `--bootstrap` und schickt `add-node` an die bisherigen Server, denn der neue kann noch nicht antworten. Beides darf man wiederholen: Ein laufender Server wird nicht noch einmal gestartet, und ein Mitglied zweimal aufzunehmen ändert nichts. `remove ID` schickt `remove-node`, hält den Server an und streicht ihn aus der Liste; sein Verzeichnis bleibt. `start` ohne Zahl startet die Server der Liste wieder (@tab-cluster).
+
 == Tests <kap-mitglieder-tests>
 
 Die Tests mit dem Tag `[membership]` prüfen das Fundament in `tests/unit/raft_membership_tests.cpp`, im Codec, in der Replica und mit echten Dateien:
@@ -345,6 +493,10 @@ Die Tests mit dem Tag `[membership]` prüfen das Fundament in `tests/unit/raft_m
 - Ein Leader, der sich entfernt, führt bis zum Commit weiter, ohne sich mitzuzählen, tritt dann zurück und beginnt nie wieder eine Wahl.
 - Leader und Follower ignorieren RequestVote, solange sie vom Leader hören; danach stimmt der Follower. Ein entfernter Server wirbt in immer höheren Terms, aber der Leader bleibt im Amt.
 - Das Beispiel aus @kap-mitglieder-2015 mit fünf Knoten, Nachricht für Nachricht zugestellt: Vor seinem No-op darf der neue Leader nichts ändern. Danach bekommt S1 in zwei Wahlen je nur die Stimme von S5, oder der No-op ersetzt seinen Konfigurationseintrag.
+- Admin-Anfragen in der Replica, mit dem Tag `[replica][membership]`: Ein Follower leitet weiter. `add_member` hängt einen Learner an und antwortet erst nach dem Commit. `get_members` antwortet erst, wenn eine Heartbeat-Runde den Leader bestätigt hat; ein isolierter Leader antwortet nicht, bis die Verbindung zurück ist. Nichts zu ändern ergibt „ok“ ohne neuen Eintrag, andere Adressen unter derselben Id ergeben `invalid_change`. Solange eine Änderung nicht committed ist, antwortet der Leader `change_in_progress`. Den letzten Voter zu entfernen ist ungültig. Ein Leader, der sich entfernt, bekommt „ok“, tritt zurück, und die übrigen wählen einen neuen.
+- Das Protokoll: Admin-Anfragen und Mitgliederlisten hin und zurück, feste Kodierungen der Version 2, ungültige Bytes an jeder Stelle und eine Anzahl von Mitgliedern, die mehr ankündigt, als Bytes folgen.
+- Mit echten Hosts, in `tests/integration/membership_tests.cpp`: Ein vierter Host tritt bei, holt auf und wird Voter. Host 1 wird entfernt und angehalten, Wiederholungen ändern nichts, und nachdem auch Host 2 angehalten ist, braucht jede Mehrheit den neuen Host 4. Eine Adresse, die der Host nicht lesen kann, ergibt `invalid_change`.
+- Der Smoke-Test nimmt Knoten 4 auf, der über den Snapshot des Leaders aufholt und Voter wird, entfernt Knoten 1 und startet danach den ganzen Cluster neu (@kap-netz).
 
 Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfiguration. Wo ein Test einen Knoten auf vorbereitetem Speicher startet, legt er die erste Konfiguration selbst hinein (`bootstrapped({1, 2, 3})`), denn ein Speicher mit Term oder Einträgen wird nicht mehr gebootstrappt. Die Simulation bootstrappt jeden Knoten mit den Votern 1 bis $n$, bei jedem Start, wie `cluster.sh`.
 
@@ -361,4 +513,9 @@ Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfigu
   [In {1, 2, 3} soll ein neuer, leerer Server 4 dazukommen. Was geschähe, wenn er sofort Voter würde und Server 3 langsam ist?],
   [Warum tritt ein Leader, der sich selbst entfernt, nicht sofort zurück?],
   [Warum ignoriert ein Follower RequestVote nur, solange er vom Leader hört, und nicht immer, wenn er einen Leader kennt?],
+  [Warum brauchen Admin-Anfragen keine Session? Was kann eine späte Wiederholung trotzdem anrichten?],
+  [Warum beantwortet der Leader `get_members` erst nach einer Heartbeat-Runde? Und warum auch eine Änderung, die nichts zu ändern findet?],
+  [`hammurabi-cli add-node` meldet „ok“. Zählt der neue Server dann schon mit? Wie findet ein Skript heraus, wann er Voter ist?],
+  [Warum nimmt der Host Datagramme von Servern an, die nicht in der Konfiguration stehen, und was kostet das?],
+  [Warum prüft der Host die Adressen in `add_member`, und warum muss eine Adresse genau in seiner Schreibweise stehen?],
 )

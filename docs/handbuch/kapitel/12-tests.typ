@@ -12,13 +12,13 @@ Fehler in einem verteilten System brauchen meist eine seltene Reihenfolge von Er
   table(
     columns: (1.1fr, 0.6fr, 3.2fr, 1.4fr),
     table.header[Ebene][Tests][Was sie prüft][Wo],
-    [Unit], [220], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Snapshots, Konfigurationen, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
+    [Unit], [237], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Snapshots, Konfigurationen, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
     [Simulation], [63], [Ein ganzer Cluster in einem Prozess, mit Netzfehlern, Abstürzen und Snapshots: Invarianten, Clients, Linearisierbarkeit.], [`tests/sim/`],
-    [Integration], [16], [Echte Sockets auf `localhost`: UDP-Transport, Frames, Host und Client.], [`tests/integration/`],
+    [Integration], [18], [Echte Sockets auf `localhost`: UDP-Transport, Frames, Host und Client, Server aufnehmen und entfernen.], [`tests/integration/`],
     [Smoke-Test], [Skript], [Echte Prozesse, echte Signale, die echte Kommandozeile, Snapshots auf echten Platten (@kap-netz).], [`scripts/`],
     [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten, Log-Einträge, Konfigurationen und Snapshots mit Millionen zufälliger Eingaben.], [`fuzz/`],
   ),
-  caption: [Die Testebenen. Die 307 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
+  caption: [Die Testebenen. Die 318 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
 ) <tab-testebenen>
 
 Die Unit-Tests des Raft-Knotens bedienen ihn von Hand: Nachrichten hinein, `take_output()`, Ergebnis prüfen. @kap-kern zeigt als Beispiel den Test zu Abbildung 8 des Papers. Dieses Kapitel konzentriert sich auf die Simulation, weil sie das meiste Vertrauen stiftet, und auf die Werkzeuge drumherum.
@@ -301,6 +301,7 @@ Die Integrationstests verwenden echte Sockets auf `localhost`. `test_cluster` st
 - Drei Hosts wählen über UDP einen Leader; hält er an, übernimmt ein anderer.
 - Ein Frame, der ein Gigabyte ankündigt, wird abgewiesen, bevor Speicher reserviert wird.
 - Ein falscher Server beantwortet die Anmeldung mit Client-ID 7 und verschluckt alles andere. Der Client muss dann für ein `put` `outcome_unknown` melden und für ein `get` `unavailable` (@tab-client-fehler).
+- Ein vierter Host ohne `--bootstrap` tritt einem laufenden Cluster bei, holt auf und wird Voter; danach wird Host 1 entfernt (@kap-mitglieder-tests). `add_host` legt einen solchen Host an.
 
 == Fuzzing
 

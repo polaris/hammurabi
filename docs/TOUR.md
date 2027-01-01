@@ -32,7 +32,7 @@ conan profile detect --exist-ok
 conan install . --build=missing -s build_type=Debug -s compiler.cppstd=23 -c tools.cmake.cmaketoolchain:generator=Ninja
 cmake --preset conan-debug
 cmake --build --preset conan-debug
-ctest --preset conan-debug                 # alle 307 Tests
+ctest --preset conan-debug                 # alle 318 Tests
 ctest --preset conan-debug -L chaos        # nur die drei Chaos-Tests
 ```
 
@@ -316,8 +316,8 @@ Index. [Zeile 173](../src/raft/node.cpp#L173) speichert die Stimme, bevor die An
   Lücken.
 - [`evict_if_full`](../src/kv/state_machine.cpp#L219-L227) und [`execute(cas)`](../src/kv/state_machine.cpp#L251-L262).
 - Formate: [`encode(command)`](../src/kv/state_machine.cpp#L264-L270),
-  [`read_operation`](../src/kv/state_machine.cpp#L299-L315), [`request`](../include/hammurabi/kv/protocol.h#L22-L27),
-  [`decode_request`](../src/kv/protocol.cpp#L75-L90).
+  [`read_operation`](../src/kv/state_machine.cpp#L299-L315), [`request`](../include/hammurabi/kv/protocol.h#L23-L28),
+  [`decode_request`](../src/kv/protocol.cpp#L159-L182).
 
 **Fragen**
 
@@ -345,17 +345,18 @@ Index. [Zeile 173](../src/raft/node.cpp#L173) speichert die Stimme, bevor die An
 
 **Lesen**
 
-- [`class replica`](../include/hammurabi/replica/replica.h#L40-L70).
-- [`follows_session_rules`](../src/replica/replica.cpp#L40-L49): offensichtlich falsche Anfragen kommen gar nicht
+- [`class replica`](../include/hammurabi/replica/replica.h#L40-L83).
+- [`follows_session_rules`](../src/replica/replica.cpp#L41-L50): offensichtlich falsche Anfragen kommen gar nicht
   erst ins Log.
-- [`submit`](../src/replica/replica.cpp#L72-L103): Leseanfragen über ReadIndex, Schreibzugriffe über `propose`.
-- [`take_output`](../src/replica/replica.cpp#L105-L201): erst einen Snapshot einspielen, falls einer kommt, dann
+- [`submit`](../src/replica/replica.cpp#L95-L121): Leseanfragen über ReadIndex, Schreibzugriffe über `propose`.
+  Die zweite Fassung von `submit`, für Admin-Anfragen, kommt in Station 17 dran.
+- [`take_output`](../src/replica/replica.cpp#L171-L269): erst einen Snapshot einspielen, falls einer kommt, dann
   anwenden, vielleicht kompaktieren, Leseanfragen beantworten und aufräumen. Die Snapshots kommen in Station 16
   dran.
-- [`to_response`](../src/replica/replica.cpp#L211-L225): aus dem Leader-Hinweis wird mit `std::optional::transform`
+- [`to_response`](../src/replica/replica.cpp#L297-L305): aus dem Leader-Hinweis wird mit `std::optional::transform`
   eine Client-Adresse.
 
-**Test dazu:** [eine wartende Leseanfrage nach Verlust der Mehrheit](../tests/unit/replica_tests.cpp#L580-L600).
+**Test dazu:** [eine wartende Leseanfrage nach Verlust der Mehrheit](../tests/unit/replica_tests.cpp#L599-L619).
 
 **Fragen**
 
@@ -387,8 +388,8 @@ werden. *Handbuch, Kapitel 12.*
 - Der Invariantenprüfer: [`observe_leader`](../tests/sim/invariant_checker.cpp#L17-L27),
   [`check_log_matching`](../tests/sim/invariant_checker.cpp#L41-L59),
   [`check_leader_completeness`](../tests/sim/invariant_checker.cpp#L66-L91).
-- Der simulierte Client: [`tick`](../tests/sim/client.cpp#L39-L53), [`receive`](../tests/sim/client.cpp#L55-L89),
-  [`abandon`](../tests/sim/client.cpp#L146-L161).
+- Der simulierte Client: [`tick`](../tests/sim/client.cpp#L39-L53), [`receive`](../tests/sim/client.cpp#L55-L92),
+  [`abandon`](../tests/sim/client.cpp#L149-L164).
 - Der Linearisierbarkeitsprüfer: [die Spezifikation](../tests/sim/linearizability.cpp#L35-L65),
   [die Suche](../tests/sim/linearizability.cpp#L100-L134),
   [pro Schlüssel](../tests/sim/linearizability.cpp#L158-L173).
@@ -480,12 +481,12 @@ Anhang A des Handbuchs Byte für Byte lesen. Die ersten 17 Byte des Logs sind se
 - [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55) und
   [`receive`](../src/net/udp_transport.cpp#L57-L75).
 - [`frame_stream::read`](../src/net/frame_stream.cpp#L25-L55) und [`write`](../src/net/frame_stream.cpp#L57-L65).
-- [`class host`](../include/hammurabi/net/host.h#L42-L94), besonders die Reihenfolge der Member.
-- [Konstruktor](../src/net/host.cpp#L113-L149), [`stop`](../src/net/host.cpp#L157-L170),
-  [`spawn`](../src/net/host.cpp#L176-L184).
-- Die Koroutinen: [`tick_loop`](../src/net/host.cpp#L186-L199), [`receive_loop`](../src/net/host.cpp#L201-L213),
-  [`accept_loop`](../src/net/host.cpp#L215-L230), [`serve_client`](../src/net/host.cpp#L246-L274).
-- [`async_submit`](../src/net/host.cpp#L232-L244) und [`flush`](../src/net/host.cpp#L291-L317).
+- [`class host`](../include/hammurabi/net/host.h#L42-L98), besonders die Reihenfolge der Member.
+- [Konstruktor](../src/net/host.cpp#L132-L168), [`stop`](../src/net/host.cpp#L176-L189),
+  [`spawn`](../src/net/host.cpp#L195-L203).
+- Die Koroutinen: [`tick_loop`](../src/net/host.cpp#L205-L218), [`receive_loop`](../src/net/host.cpp#L220-L232),
+  [`accept_loop`](../src/net/host.cpp#L234-L249), [`serve_client`](../src/net/host.cpp#L266-L295).
+- [`async_submit`](../src/net/host.cpp#L251-L264) und [`flush`](../src/net/host.cpp#L332-L358).
 
 **Fragen**
 
@@ -523,11 +524,11 @@ Anhang A des Handbuchs Byte für Byte lesen. Die ersten 17 Byte des Logs sind se
 
 **Lesen**
 
-- [`client::execute`](../src/net/client.cpp#L76-L104): erst anmelden, dann dieselbe Anfrage bis zur Antwort.
-- [`client::send`](../src/net/client.cpp#L106-L152): Server der Reihe nach, Leader-Hinweis, Pause.
-- [`client::try_server`](../src/net/client.cpp#L154-L183): ein Versuch.
+- [`client::execute`](../src/net/client.cpp#L96-L124): erst anmelden, dann dieselbe Anfrage bis zur Antwort.
+- [`client::send`](../src/net/client.cpp#L166-L210): Server der Reihe nach, Leader-Hinweis, Pause.
+- [`client::try_server`](../src/net/client.cpp#L219-L248): ein Versuch.
 
-**Test dazu:** [eine verlorene Antwort](../tests/integration/client_tests.cpp#L126-L141).
+**Test dazu:** [eine verlorene Antwort](../tests/integration/client_tests.cpp#L127-L142).
 
 **Fragen**
 
@@ -553,9 +554,11 @@ Anhang A des Handbuchs Byte für Byte lesen. Die ersten 17 Byte des Logs sind se
 **Lesen**
 
 - [`hammurabi-server`](../apps/server/main.cpp#L95-L139): Optionen, Signale, eine Exception beendet mit Code 1.
-- [`hammurabi-cli`](../apps/cli/main.cpp#L96-L167) und [`report`](../apps/cli/main.cpp#L56-L81): Unterbefehle,
+- [`hammurabi-cli`](../apps/cli/main.cpp#L148-L246) und [`report`](../apps/cli/main.cpp#L68-L93): Unterbefehle,
   Größenprüfung vor dem Senden, Exit-Codes.
-- [`scripts/cluster.sh`](../scripts/cluster.sh#L101-L123) (`cmd_start`) und die übrigen Befehle darunter.
+- [`scripts/cluster.sh`](../scripts/cluster.sh#L132-L161) (`cmd_start`) und die übrigen Befehle darunter; welche
+  Knoten zum Cluster gehören, liest [`node_ids`](../scripts/cluster.sh#L43-L50) aus `run/nodes`. `add` und
+  `remove` kommen in Station 17 dran.
 - [`scripts/smoke_test.sh`](../scripts/smoke_test.sh).
 
 **Fragen**
@@ -630,8 +633,8 @@ Snapshot entsteht, und die beiden Dateien, die auch nach einem Absturz zusammenp
 - Die Tests in [`raft_snapshot_tests.cpp`](../tests/unit/raft_snapshot_tests.cpp), zuletzt
   [`lagging_cluster`](../tests/unit/raft_snapshot_tests.cpp#L176-L278) und
   [der Test mit der verlustbehafteten Verbindung](../tests/unit/raft_snapshot_tests.cpp#L793-L836).
-- Die Replica: [wann sie kompaktiert](../src/replica/replica.cpp#L161-L167) und
-  [wie sie einen Snapshot einspielt](../src/replica/replica.cpp#L113-L128).
+- Die Replica: [wann sie kompaktiert](../src/replica/replica.cpp#L229-L235) und
+  [wie sie einen Snapshot einspielt](../src/replica/replica.cpp#L179-L194).
 - Die Simulation: [`log_view`](../tests/sim/invariant_checker.h#L24-L32), wie der Invariantenprüfer ein
   kompaktiertes Log sieht; [`chaos_options`](../tests/sim/sim_tests.cpp#L82-L92), wie oft die Chaos-Läufe
   Snapshots nehmen; und die gezielten Tests [InstallSnapshot nach einem
@@ -643,8 +646,8 @@ Snapshot entsteht, und die beiden Dateien, die auch nach einem Absturz zusammenp
   [Zeilen 295–300](../src/storage/file_storage.cpp#L295-L300); dazu
   [`read_log_header`](../src/storage/file_storage.cpp#L141-L162) und der Test für den
   [Absturz zwischen den beiden Schritten](../tests/unit/file_storage_tests.cpp#L342-L378).
-- Der Server: [`log_changes`](../src/net/host.cpp#L319-L334) und der Abschnitt des Smoke-Tests, in dem
-  [ein Follower über den Snapshot des Leaders aufholt](../scripts/smoke_test.sh#L104-L124).
+- Der Server: [`log_changes`](../src/net/host.cpp#L360-L375) und der Abschnitt des Smoke-Tests, in dem
+  [ein Follower über den Snapshot des Leaders aufholt](../scripts/smoke_test.sh#L105-L125).
 
 **Achte auf:** die Reihenfolge der Speicheraufrufe in `compact` und in `install`; sie ist verschieden, und beide
 Reihenfolgen haben ihren Grund. Darauf, dass `restore` in `output` vor `committed` steht und die Replica ihn
@@ -714,7 +717,8 @@ ls -l run/data/1 && xxd run/data/1/snapshot | head
 
 **Ziel:** Verstehen, woher ein Server weiß, wer zum Cluster gehört, und wie der Leader das ändert: die
 Konfiguration als Eintrag im Log, die erste als Snapshot bei Index 0, gezählt werden nur Voter, der Host liest die
-Adressen aus der Konfiguration, und jede Änderung betrifft höchstens einen Voter. *Handbuch, Kapitel 14.*
+Adressen aus der Konfiguration, und jede Änderung betrifft höchstens einen Voter. Zuletzt der Weg von außen:
+Admin-Anfragen von `hammurabi-cli` bis zum Konfigurationseintrag. *Handbuch, Kapitel 14.*
 
 **Lesen**
 
@@ -737,11 +741,11 @@ Adressen aus der Konfiguration, und jede Änderung betrifft höchstens einen Vot
   in [`compact`](../src/raft/node.cpp#L653-L669) die Konfiguration am Index und in
   [`handle(install_snapshot)`](../src/raft/node.cpp#L234-L282) das Zerlegen der Nutzlast in
   [Zeilen 272–276](../src/raft/node.cpp#L272-L276).
-- Der Host: [`raft_config`](../src/net/host.cpp#L73-L83), im [Konstruktor](../src/net/host.cpp#L113-L149) die
-  Prüfung der eigenen Adressen in [Zeilen 133–144](../src/net/host.cpp#L133-L144),
-  [`from_member`](../src/net/host.cpp#L276-L279), [`follow_configuration`](../src/net/host.cpp#L281-L289) und
-  der Anfang von [`flush`](../src/net/host.cpp#L291-L317). Dazu
-  [`replica::to_response`](../src/replica/replica.cpp#L211-L225), das die Client-Adresse des Leaders aus der
+- Der Host: [`raft_config`](../src/net/host.cpp#L79-L89), im [Konstruktor](../src/net/host.cpp#L132-L168) die
+  Prüfung der eigenen Adressen in [Zeilen 152–163](../src/net/host.cpp#L152-L163),
+  [`accept_from`](../src/net/host.cpp#L297-L311), [`follow_configuration`](../src/net/host.cpp#L321-L330) und
+  der Anfang von [`flush`](../src/net/host.cpp#L332-L358). Dazu
+  [`replica::to_response`](../src/replica/replica.cpp#L297-L305), das die Client-Adresse des Leaders aus der
   Konfiguration nimmt.
 - Eine Änderung: [`change_refused` und `change_error`](../include/hammurabi/raft/node.h#L87-L95),
   [`propose_configuration`](../src/raft/node.cpp#L515-L533) mit [`one_voter_apart`](../src/raft/node.cpp#L41-L51)
@@ -752,17 +756,35 @@ Adressen aus der Konfiguration, und jede Änderung betrifft höchstens einen Vot
   [`handle(install_snapshot_reply)`](../src/raft/node.cpp#L422).
 - Regel 6: der Anfang von [`receive`](../src/raft/node.cpp#L122-L125) und
   [`hears_from_leader`](../src/raft/node.cpp#L568-L574).
+- Von außen: die [Admin-Anfragen](../include/hammurabi/kv/protocol.h#L30-L55) im Client-Protokoll, Version 2.
+  In der Replica [`submit` für Admin-Anfragen](../src/replica/replica.cpp#L123-L135),
+  [`requested`](../src/replica/replica.cpp#L59-L79) für die verlangte Konfiguration,
+  [`change_members`](../src/replica/replica.cpp#L146-L169) mit ReadIndex für „nichts zu ändern“,
+  [`read_then_answer`](../src/replica/replica.cpp#L137-L144), [`answer`](../src/replica/replica.cpp#L279-L286) und
+  [`to_response(change_error)`](../src/replica/replica.cpp#L315-L330). In `take_output` beantwortet
+  [Zeile 208](../src/replica/replica.cpp#L208) einen committeten Konfigurationseintrag.
+- Im Host: [`addresses_valid`](../src/net/host.cpp#L105-L116), bevor die Replica die Anfrage sieht, und
+  [`accept_from` und `endpoint_of`](../src/net/host.cpp#L297-L319) mit der Tabelle der Fremden, die höchstens
+  [64](../src/net/host.cpp#L49) Einträge hält.
+- Im Client [`administer`](../src/net/client.cpp#L145-L164), in der Kommandozeile die Unterbefehle `add-node`,
+  `remove-node` und `members` in [`main`](../apps/cli/main.cpp#L148-L246) mit
+  [`report`](../apps/cli/main.cpp#L105-L117) für die Liste, in `cluster.sh`
+  [`cmd_add` und `cmd_remove`](../scripts/cluster.sh#L189-L218).
 - Die Tests in [`raft_membership_tests.cpp`](../tests/unit/raft_membership_tests.cpp), für die Änderungen ab
   [„a leader refuses a configuration change“](../tests/unit/raft_membership_tests.cpp#L381-L433). Der letzte,
   [der Fehler von 2015](../tests/unit/raft_membership_tests.cpp#L569-L653), stellt Nachrichten von Hand zu,
-  Runde für Runde mit `deliver_round`.
+  Runde für Runde mit `deliver_round`. Die Admin-Anfragen prüfen die
+  [Tests der Replica ab „an admin request at a follower“](../tests/unit/replica_tests.cpp#L798-L916) und mit
+  echten Hosts [`membership_tests.cpp`](../tests/integration/membership_tests.cpp).
 
 **Achte auf:** wann der Kern die Konfiguration neu berechnet und wann nicht: beim Start, beim Anhängen eines
 Konfigurationseintrags, wenn das Kürzen ihren Eintrag entfernt, beim Installieren. Darauf, dass `compact`
 `configuration_index_` vorrückt, ohne die Konfiguration zu ändern. Und darauf, dass der Host ganze
 Konfigurationen vergleicht, nicht ihre Indizes. Bei den Änderungen: dass `propose_configuration` erst prüft, ob
 die Konfiguration gültig ist, und dann, ob gerade eine Änderung erlaubt ist; dass ein Leader, der sich entfernt
-hat, bis zum Commit weiterführt, ohne sich mitzuzählen; und dass ein Leader RequestVote immer ignoriert.
+hat, bis zum Commit weiterführt, ohne sich mitzuzählen; und dass ein Leader RequestVote immer ignoriert. Bei den Admin-Anfragen: dass nur der Leader antwortet, dass
+„nichts zu ändern“ über ReadIndex geht oder `change_in_progress` ergibt, und dass der Host Fremde von überall
+annimmt, Mitglieder aber nur von ihrer Adresse.
 
 **Ausprobieren**
 
@@ -780,6 +802,18 @@ die Sperrdatei und eine leere Log-Datei an und beginnt keine Wahl (mit Strg-C be
 ls -l run/data/4
 ```
 
+Jetzt nimm ihn auf, diesmal über `cluster.sh`, das ihn startet und `add-node` schickt. Bis du `members`
+tippst, hat er längst aufgeholt und ist Voter; `run/4.log` zeigt beide Schritte, erst als Learner, dann als Voter:
+
+```sh
+scripts/cluster.sh add 4
+cli=./build/Debug/apps/cli/hammurabi-cli
+$cli --servers "$(scripts/cluster.sh servers)" members
+scripts/cluster.sh remove 1
+$cli --servers "$(scripts/cluster.sh servers)" members
+grep -h "members" run/4.log
+```
+
 **Fragen**
 
 1. Warum berechnet `append_to_log` die Konfiguration nur neu, wenn ein neuer Eintrag eine Konfiguration ist, und
@@ -794,6 +828,10 @@ ls -l run/data/4
    schon aufgeholt hat?
 7. Die minimale Election Timeout ist 150 ms. Ein Follower hat seit 100 ms nichts vom Leader gehört und bekommt ein
    RequestVote mit höherem Term. Was tut er? Und was täte er nach 200 ms?
+8. Warum antwortet die Replica auf `add_member` für ein Mitglied, das schon da ist, nicht einfach sofort „ok“?
+9. Warum prüft der Host die Adressen in `add_member` und nicht die Replica?
+10. Ein neuer Server bekommt sein erstes AppendEntries. Warum verwirft `accept_from` es nicht, obwohl der Absender
+    in keiner Konfiguration steht, die der Server kennt?
 
 <details><summary>Antworten</summary>
 
@@ -823,6 +861,19 @@ ls -l run/data/4
 7. Nach 100 ms ignoriert er es ganz (Regel 6): kein neuer Term, keine Stimme, keine Antwort. Nach 200 ms nimmt er
    den Term an, vergisst den Leader und stimmt für den Candidate, wenn dessen Log mindestens so aktuell ist wie
    seines; so verläuft jede Wahl nach dem Ausfall eines Leaders.
+8. Nur eine committete Konfiguration sagt sicher, wer Mitglied ist. Einen Eintrag, der noch nicht committed ist,
+   kann ein neuer Leader abschneiden; dann antwortet die Replica `change_in_progress`, und der Client fragt
+   wieder. Auch eine committete Konfiguration kann ein neuerer Leader schon geändert haben, ohne dass dieser
+   Server davon weiß. Deshalb bestätigt erst eine ReadIndex-Runde, dass er noch Leader ist, wie bei
+   `get_members`.
+9. Die Replica liest Adressen nie, so wenig wie der Kern; beide sollen nicht wissen, was eine Adresse ist. Nur der
+   Host kann sie mit `parse_endpoint` lesen und mit `to_string` in seiner eigenen Schreibweise vergleichen. Dass
+   es genau diese Schreibweise sein muss, liegt am Vergleich als Text: in `requested` und beim Neustart des neuen
+   Servers, der seine `--node`-Angabe mit der Konfiguration vergleicht.
+10. Der neue Server hat noch gar keine Konfiguration; jeder Absender ist für ihn ein Fremder. Verwürfe der Host
+    Fremde, hörte der neue Server den Leader nie und holte nie auf. `accept_from` merkt sich die Absenderadresse,
+    und `endpoint_of` schickt die Antwort dorthin. Sobald der Server eine Konfiguration hat, in der der Leader
+    steht, muss dieser von seiner Adresse aus der Konfiguration senden.
 
 </details>
 
@@ -835,27 +886,27 @@ System erklären.
 
 Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
 
-1. [CLI `main`](../apps/cli/main.cpp#L96-L167) baut die Operation und ruft
-   [`client::execute`](../src/net/client.cpp#L76-L104).
+1. [CLI `main`](../apps/cli/main.cpp#L148-L246) baut die Operation und ruft
+   [`client::execute`](../src/net/client.cpp#L96-L124).
 2. `execute` meldet eine Session an und schickt dann die Anfrage mit Nummer 1 über
-   [`send`](../src/net/client.cpp#L106-L152) und [`try_server`](../src/net/client.cpp#L154-L183).
-3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L246-L274) den Frame, dekodiert die Anfrage und wartet
-   in [`async_submit`](../src/net/host.cpp#L232-L244).
-4. [`replica::submit`](../src/replica/replica.cpp#L72-L103) kodiert den Befehl und ruft
+   [`send`](../src/net/client.cpp#L166-L210) und [`try_server`](../src/net/client.cpp#L219-L248).
+3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L266-L295) den Frame, dekodiert die Anfrage und wartet
+   in [`async_submit`](../src/net/host.cpp#L251-L264).
+4. [`replica::submit`](../src/replica/replica.cpp#L95-L121) kodiert den Befehl und ruft
    [`node::propose`](../src/raft/node.cpp#L501-L513).
 5. `propose` hängt den Eintrag über [`append_to_log`](../src/raft/node.cpp#L313-L320) an; das landet in
    [`file_storage::append`](../src/storage/file_storage.cpp#L308-L319) mit einem `fsync`.
 6. [`send_append_entries`](../src/raft/node.cpp#L576-L604) erzeugt die Nachrichten; nach
-   [`flush`](../src/net/host.cpp#L291-L317) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
+   [`flush`](../src/net/host.cpp#L332-L358) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
    sie ab.
-7. Auf Knoten 2 nimmt [`receive_loop`](../src/net/host.cpp#L201-L213) das Datagramm an;
+7. Auf Knoten 2 nimmt [`receive_loop`](../src/net/host.cpp#L220-L232) das Datagramm an;
    [`handle(append_entries)`](../src/raft/node.cpp#L186-L232) speichert den Eintrag und antwortet.
 8. Zurück auf Knoten 1: [`handle(append_entries_reply)`](../src/raft/node.cpp#L370-L401) erhöht `match_index`,
    [`maybe_advance_commit`](../src/raft/node.cpp#L434-L455) erkennt die Mehrheit.
-9. [`replica::take_output`](../src/replica/replica.cpp#L105-L201) wendet den Eintrag mit
+9. [`replica::take_output`](../src/replica/replica.cpp#L171-L269) wendet den Eintrag mit
    [`state_machine::apply`](../src/kv/state_machine.cpp#L90-L135) an und findet den wartenden Client in `pending_`.
-10. [`flush`](../src/net/host.cpp#L291-L317) postet den Handler, `serve_client` schreibt die Antwort, und
-    [`report`](../apps/cli/main.cpp#L56-L81) druckt „ok“.
+10. [`flush`](../src/net/host.cpp#L332-L358) postet den Handler, `serve_client` schreibt die Antwort, und
+    [`report`](../apps/cli/main.cpp#L68-L93) druckt „ok“.
 
 **Zum Schluss:** Erkläre jemandem in fünf Minuten, ohne Notizen,
 
