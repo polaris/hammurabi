@@ -27,6 +27,14 @@ public:
     std::expected<reply, rejection> apply(std::uint64_t index, const command& cmd);
     [[nodiscard]] result read(const get& op) const; // used by ReadIndex in phase 8
 
+    // The whole state, data and sessions, as bytes (step 10.1). Keys and client ids come in ascending order, so
+    // equal state machines give equal bytes: every node writes the same snapshot for the same log index.
+    [[nodiscard]] std::vector<std::byte> snapshot() const;
+    // Rebuilds a state machine from snapshot(). Accepts only what snapshot() writes: keys and client ids in
+    // ascending order, each once, and at most max_sessions sessions.
+    [[nodiscard]] static std::expected<state_machine, wire::decode_error>
+    restore(std::span<const std::byte> bytes, std::size_t max_sessions = default_max_sessions);
+
     // Data and sessions: two copies that applied the same log are equal (the simulation checks this).
     bool operator==(const state_machine&) const = default;
 
@@ -56,6 +64,10 @@ private:
 
 void write(wire::writer& w, const operation& op);
 [[nodiscard]] operation read_operation(wire::reader& r);
+
+// A result: u8 status │ optional string value. The client protocol and the snapshot both use it.
+void write_result(wire::writer& w, const result& r);
+[[nodiscard]] result read_result(wire::reader& r);
 
 } // namespace hammurabi::kv
 

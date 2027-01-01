@@ -1,7 +1,7 @@
 // libFuzzer target for every decoder that sees bytes from outside: datagrams from peers, frames from clients,
-// and records from the log file (step 9.1). libFuzzer calls LLVMFuzzerTestOneInput with millions of inputs and
-// mutates the ones that reach new code. Address and UB sanitizers turn every out-of-bounds read, overflow or
-// giant allocation into a crash, and so does the round-trip check below.
+// records from the log file (step 9.1) and snapshots (step 10.1). libFuzzer calls LLVMFuzzerTestOneInput with millions
+// of inputs and mutates the ones that reach new code. Address and UB sanitizers turn every out-of-bounds read, overflow
+// or giant allocation into a crash, and so does the round-trip check below.
 #include <hammurabi/kv/protocol.h>
 #include <hammurabi/kv/state_machine.h>
 #include <hammurabi/raft/codec.h>
@@ -40,5 +40,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     check_round_trip(input, kv::decode_request, [](const kv::request& r) { return kv::encode(r); });
     check_round_trip(input, kv::decode_response, [](const kv::response& r) { return kv::encode(r); });
     check_round_trip(input, kv::decode_command, [](const kv::command& c) { return kv::encode(c); });
+    check_round_trip(
+        input, [](std::span<const std::byte> bytes) { return kv::state_machine::restore(bytes); },
+        [](const kv::state_machine& sm) { return sm.snapshot(); });
     return 0;
 }

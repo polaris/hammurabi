@@ -3017,6 +3017,12 @@ Equal states give equal bytes.
   state.
 - `max_sessions` is configuration, not state, so it is not in the bytes.
 
+**Changes while building it:**
+- `restore` also rejects client id 0: it means "no session" (section 5.8), so no session can have it.
+- A session's last result is encoded like a result in the client protocol. `write_result` and `read_result`
+  now live next to `write(operation)` in `state_machine.cpp`, and `protocol.cpp` uses them too.
+- `make_corpus` adds two snapshots: an empty one, and one with a key, a session and a stored result with a value.
+
 **Check:** `[kv]` tests:
 - An empty state machine and one with data and sessions survive the round trip (`operator==`).
 - A restored state machine still answers a retry with the stored result and evicts the same session as the
