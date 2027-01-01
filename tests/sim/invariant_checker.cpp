@@ -1,17 +1,41 @@
 #include "sim/invariant_checker.h"
 
+#include <hammurabi/raft/codec.h>
 #include <hammurabi/raft/format.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <format>
+#include <iterator>
 #include <map>
+#include <optional>
 #include <ranges>
+#include <utility>
+#include <vector>
 
 namespace hammurabi::sim {
 
+namespace {
+
+// How many voters are in one configuration and not in the other. The checker counts on its own instead of using
+// the node's one_voter_apart: it is meant to catch mistakes in that code too.
+std::size_t voters_changed(const raft::configuration& a, const raft::configuration& b) {
+    const auto voter_ids = [](const raft::configuration& c) {
+        return c.members | std::views::filter(&raft::member::voter) | std::views::transform(&raft::member::id) |
+               std::ranges::to<std::vector>(); // ascending, as in every configuration
+    };
+    std::vector<raft::node_id> changed;
+    std::ranges::set_symmetric_difference(voter_ids(a), voter_ids(b), std::back_inserter(changed));
+    return changed.size();
+}
+
+} // namespace
+
 log_view view_of(const raft::node& n) {
-    return {.snapshot_index = n.snapshot_index(), .snapshot_term = n.snapshot_term(), .entries = n.log()};
+    return {.snapshot_index = n.snapshot_index(),
+            .snapshot_term = n.snapshot_term(),
+            .snapshot_config = &n.snapshot_configuration(),
+            .entries = n.log()};
 }
 
 void invariant_checker::observe_leader(raft::node_id id, raft::term_t term, const log_view& log, tick_t now) {
@@ -55,6 +79,41 @@ void invariant_checker::check_log_matching(raft::node_id a, const log_view& a_lo
                                                   "{}, but differ at index {}: {} vs. {}",
                                                   a, b, a_log.at(anchor).term, anchor, i, a_log.at(i), b_log.at(i)));
         }
+    }
+}
+
+void invariant_checker::check_configurations(raft::node_id id, const log_view& log) {
+    // A node that joined did not bootstrap: its snapshot at index 0 holds no members, while every configuration of a
+    // cluster has at least one voter. Its first configuration entry has nothing to be compared with, so it is kept
+    // here and not recorded as checked.
+    const raft::configuration* previous =
+        log.snapshot_config != nullptr && !log.snapshot_config->members.empty() ? log.snapshot_config : nullptr;
+    std::optional<raft::configuration> first_of_joined;
+    for (auto index = log.snapshot_index + 1; index <= log.last_index(); ++index) {
+        const auto& entry = log.at(index);
+        if (entry.kind != raft::entry_kind::configuration) {
+            continue;
+        }
+        const auto key = std::pair{index, entry.term};
+        if (const auto checked = configurations_.find(key); checked != configurations_.end()) {
+            previous = &checked->second;
+            continue;
+        }
+        auto config = raft::decode_configuration(entry.data);
+        if (!config) {
+            throw invariant_violation(
+                std::format("node {} holds a configuration at index {} that does not decode", id, index));
+        }
+        if (previous == nullptr) {
+            previous = &first_of_joined.emplace(std::move(*config));
+            continue;
+        }
+        if (voters_changed(*previous, *config) > 1) {
+            throw invariant_violation(std::format("Membership violated: node {} has {} at index {} right after {}: "
+                                                  "they differ in more than one voter",
+                                                  id, *config, index, *previous));
+        }
+        previous = &configurations_.try_emplace(key, std::move(*config)).first->second; // map nodes stay put
     }
 }
 

@@ -1,13 +1,16 @@
 #include "sim/cluster.h"
 
+#include "sim/admin.h"
 #include "sim/client.h"
 #include "sim/client_packet.h"
 #include "sim/history.h"
 #include "sim/invariant_checker.h"
 #include "sim/types.h"
 
+#include <hammurabi/kv/format.h>
 #include <hammurabi/kv/protocol.h>
 #include <hammurabi/kv/state_machine.h>
+#include <hammurabi/overloaded.h>
 #include <hammurabi/raft/format.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
@@ -21,8 +24,11 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace hammurabi::sim {
@@ -58,22 +64,25 @@ cluster::cluster(std::size_t size, std::uint64_t seed, cluster_options options)
 , seeder_{seed}
 , net_{seeder_()}
 , client_net_{seeder_()}
-, members_{std::views::iota(raft::node_id{1}, static_cast<raft::node_id>(size) + 1) | std::ranges::to<std::vector>()} {
-    for (const auto id : members_) {
-        addresses_.emplace(id, std::format("{}", endpoint::node(id)));
+, initial_{std::views::iota(raft::node_id{1}, static_cast<raft::node_id>(size) + 1) | std::ranges::to<std::vector>()} {
+    for (const auto id : initial_) {
+        const auto& address = addresses_.emplace(id, std::format("{}", endpoint::node(id))).first->second;
+        admin_.learn(address, id);
     }
-    for (const auto id : members_) {
+    for (const auto id : initial_) {
         storages_.emplace(id, std::make_unique<raft::memory_storage>());
         replicas_.emplace(id, make_replica(id));
     }
 }
 
 // A fresh seed on every start: a real server seeds from std::random_device, so a restarted node does not repeat
-// its election timeouts. Every start passes the bootstrap, as cluster.sh start does: only the first start, on an
-// empty storage, uses it.
+// its election timeouts. A node of the initial cluster passes the bootstrap on every start, as cluster.sh start
+// does: only the first start, on an empty storage, uses it. A node started later never does, as cluster.sh add
+// starts it without --bootstrap.
 std::unique_ptr<replica> cluster::make_replica(raft::node_id id) {
+    const bool initial = std::ranges::find(initial_, id) != initial_.end();
     return std::make_unique<replica>(raft::config{.self = id,
-                                                  .bootstrap = voters(members_),
+                                                  .bootstrap = initial ? std::optional{voters(initial_)} : std::nullopt,
                                                   .max_append_bytes = options_.max_append_bytes,
                                                   .random_seed = seeder_()},
                                      storages_.at(id).get(), options_.snapshot_every);
@@ -94,6 +103,12 @@ void cluster::step() {
         for (const auto& packet : client_net_.deliver(now_)) {
             deliver(packet);
         }
+        for (const auto& request : admin_.take_done()) {
+            record(std::format("t={} done    {}", now_, request));
+            if (const auto* removal = std::get_if<kv::remove_member>(&request)) {
+                removed_.insert(removal->id);
+            }
+        }
         for (const auto& [id, r] : replicas_) {
             r->tick();
             distribute(id, r->take_output());
@@ -105,10 +120,17 @@ void cluster::step() {
                 client_net_.send(std::move(packet), now_);
             }
         }
+        admin_.tick(now_);
+        for (auto& packet : admin_.take_output()) {
+            record(std::format("t={} send    {}", now_, packet));
+            client_net_.send(std::move(packet), now_);
+        }
         for (const auto& [id, r] : replicas_) {
+            const auto log = view_of(r->node());
             if (r->node().current_role() == raft::role::leader) {
-                invariant_checker_.observe_leader(id, r->node().current_term(), view_of(r->node()), now_);
+                invariant_checker_.observe_leader(id, r->node().current_term(), log, now_);
             }
+            invariant_checker_.check_configurations(id, log);
         }
         for (auto a = replicas_.begin(); a != replicas_.end(); ++a) {
             for (auto b = std::next(a); b != replicas_.end(); ++b) {
@@ -121,11 +143,16 @@ void cluster::step() {
     }
 }
 
-// A packet from the client network: a request goes to a replica, under a fresh request id; a response to its client.
+// A packet from the client network: a request goes to a replica, under a fresh request id; a response to the client
+// or the admin that waits for it.
 void cluster::deliver(const client_packet& packet) {
-    if (packet.to.role == endpoint::kind::client) {
+    if (packet.to.role != endpoint::kind::node) {
         record(std::format("t={} deliver {}", now_, packet));
-        clients_.at(packet.to.id - 1).receive(packet, now_);
+        if (packet.to.role == endpoint::kind::client) {
+            clients_.at(packet.to.id - 1).receive(packet, now_);
+        } else {
+            admin_.receive(packet, now_);
+        }
         return;
     }
     const auto target = replicas_.find(packet.to.id);
@@ -135,8 +162,12 @@ void cluster::deliver(const client_packet& packet) {
     }
     record(std::format("t={} deliver {}", now_, packet));
     const auto id = next_request_id_++;
-    routes_.emplace(id, route{.client = packet.from, .op_number = packet.op_number, .node = packet.to.id});
-    target->second->submit(id, std::get<kv::request>(packet.body));
+    routes_.emplace(id, route{.requester = packet.from, .op_number = packet.op_number, .node = packet.to.id});
+    std::visit(overloaded{
+                   [](const kv::response&) { throw std::logic_error("a node got a response"); },
+                   [&](const auto& request) { target->second->submit(id, request); }, // a request or an admin request
+               },
+               packet.body);
 }
 
 // One replica's output: Raft messages into the Raft network, committed entries to the invariant checker, answers
@@ -163,7 +194,7 @@ void cluster::distribute(raft::node_id id, replica_output output) {
         }
         client_packet packet{
             .from = endpoint::node(id),
-            .to = waiting->second.client,
+            .to = waiting->second.requester,
             .op_number = waiting->second.op_number,
             .body = std::move(response),
         };
@@ -245,20 +276,67 @@ const kv::state_machine& cluster::machine(raft::node_id id) const {
 
 void cluster::crash(raft::node_id id) {
     assert(is_up(id));
-    replicas_.erase(id);
-    // The host process died with the replica, and so did its client connections.
-    std::erase_if(routes_, [id](const auto& entry) { return entry.second.node == id; });
+    take_down(id);
     record(std::format("t={} crash   node {}", now_, id));
 }
 
 void cluster::restart(raft::node_id id) {
-    assert(!is_up(id));
+    assert(!is_up(id) && !stopped_.contains(id));
     replicas_.emplace(id, make_replica(id));
     record(std::format("t={} restart node {}", now_, id));
 }
 
 bool cluster::is_up(raft::node_id id) const {
     return replicas_.contains(id);
+}
+
+void cluster::take_down(raft::node_id id) {
+    replicas_.erase(id);
+    // The host process died with the replica, and so did its client connections.
+    std::erase_if(routes_, [id](const auto& entry) { return entry.second.node == id; });
+}
+
+raft::node_id cluster::start_node() {
+    const auto id = storages_.rbegin()->first + 1; // a new id, even after the highest one was stopped for good
+    const auto& address = addresses_.emplace(id, std::format("{}", endpoint::node(id))).first->second;
+    storages_.emplace(id, std::make_unique<raft::memory_storage>());
+    replicas_.emplace(id, make_replica(id));
+    for (auto& c : clients_) {
+        c.learn(address, id);
+    }
+    admin_.learn(address, id);
+    record(std::format("t={} start   node {}", now_, id));
+    return id;
+}
+
+void cluster::add_member(raft::node_id id) {
+    const auto& address = addresses_.at(id);
+    admin_.enqueue(kv::add_member{.id = id, .raft_address = address, .client_address = address});
+}
+
+void cluster::remove_member(raft::node_id id) {
+    admin_.enqueue(kv::remove_member{.id = id});
+}
+
+bool cluster::admin_done() const {
+    return admin_.idle();
+}
+
+void cluster::stop_removed() {
+    for (const auto id : removed_) {
+        if (is_up(id)) {
+            take_down(id);
+        }
+        stopped_.insert(id);
+        record(std::format("t={} stop    node {} (removed)", now_, id));
+    }
+    removed_.clear();
+}
+
+std::vector<raft::node_id> cluster::node_ids() const {
+    return storages_ | std::views::keys |
+           std::views::filter([this](raft::node_id id) { return !stopped_.contains(id); }) |
+           std::ranges::to<std::vector>();
 }
 
 void cluster::submit(raft::node_id id, const kv::request& req) {
@@ -316,10 +394,10 @@ std::string cluster::history() const {
 
 std::string cluster::describe() const {
     std::string result;
-    for (const auto id : members_) {
+    for (const auto id : storages_ | std::views::keys) {
         const auto r = replicas_.find(id);
         if (r == replicas_.end()) {
-            result += std::format("{}: down\n", id);
+            result += std::format("{}: {}\n", id, stopped_.contains(id) ? "stopped" : "down");
             continue;
         }
         const auto& n = r->second->node();

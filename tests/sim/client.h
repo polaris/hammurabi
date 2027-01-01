@@ -36,6 +36,8 @@ class client {
 public:
     // nodes maps the client address of each node ("n1") to its id: leader hints name addresses.
     client(std::uint32_t id, std::map<std::string, raft::node_id> nodes, std::uint64_t seed, client_config cfg);
+    // A node started later (step 11.4): from now on the client tries it too, and follows hints to it.
+    void learn(const std::string& address, raft::node_id id);
 
     void tick(tick_t now);
     void receive(const client_packet& packet, tick_t now);
@@ -69,7 +71,7 @@ private:
 
     std::uint32_t id_;
     std::map<std::string, raft::node_id> nodes_;
-    std::vector<raft::node_id> members_; // sorted: "the next node" wraps around in id order
+    std::vector<raft::node_id> ids_; // sorted: "the next node" wraps around in id order
     std::mt19937_64 rng_;
     client_config cfg_;
 

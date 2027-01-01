@@ -1,6 +1,7 @@
 #ifndef HAMMURABI_SIM_CLUSTER_H
 #define HAMMURABI_SIM_CLUSTER_H
 
+#include "sim/admin.h"
 #include "sim/client.h"
 #include "sim/client_packet.h"
 #include "sim/history.h"
@@ -20,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -34,8 +36,8 @@ struct cluster_options {
     std::size_t max_append_bytes = raft::config{}.max_append_bytes; // per message: entries, or a snapshot's piece
 };
 
-// A whole cluster of replicas, and the clients that use it, in one process. The cluster also plays the host of
-// phase 7: it hands client requests to the replicas and routes their answers back.
+// A whole cluster of replicas, the clients that use it and the admin that changes its members, in one process. The
+// cluster also plays the host of phase 7: it hands client requests to the replicas and routes their answers back.
 class cluster {
 public:
     cluster(std::size_t size, std::uint64_t seed, cluster_options options = {});
@@ -70,6 +72,21 @@ public:
     void restart(raft::node_id id);
     [[nodiscard]] bool is_up(raft::node_id id) const;
 
+    // Starts a node with an empty storage and without a bootstrap, as cluster.sh add does (step 11.4): it knows
+    // nothing until a leader adds it and sends it the log. Its id follows every id used so far; the clients and the
+    // admin learn its address.
+    raft::node_id start_node();
+    // Hand an admin request to the admin, which sends it until a leader answers ok.
+    void add_member(raft::node_id id);
+    void remove_member(raft::node_id id);
+    [[nodiscard]] bool admin_done() const;
+    // Stops every node whose removal the admin got answered with ok, for good, as cluster.sh remove does once
+    // remove-node returns. Until then a removed node runs on. If it missed its removal, it times out and asks for
+    // votes: what rule 6 of section 5.14 is there for.
+    void stop_removed();
+    // Every node started and not stopped for good, up or down, in ascending order.
+    [[nodiscard]] std::vector<raft::node_id> node_ids() const;
+
     // Adds a client and returns its id (1, 2, …). It starts at the next step.
     std::uint32_t add_client(const client_config& cfg);
     [[nodiscard]] bool clients_done() const;
@@ -81,14 +98,15 @@ public:
     [[nodiscard]] tick_t now() const;
     [[nodiscard]] const invariant_checker& checker() const;
     [[nodiscard]] std::string history() const;
-    [[nodiscard]] std::string describe() const; // role and term of every node, e.g. "1: follower t=7", or "3: down"
+    // Role and term of every node ever started, e.g. "1: follower t=7", "3: down" or "4: stopped".
+    [[nodiscard]] std::string describe() const;
 
 private:
     static constexpr std::size_t history_limit = 200;
 
-    // Who waits for the answer to a request a replica has not answered yet.
+    // Who waits for the answer to a request a replica has not answered yet: a client or the admin.
     struct route {
-        endpoint client;
+        endpoint requester;
         std::uint64_t op_number = 0;
         raft::node_id node = 0; // the replica that has the request: if it crashes, nobody will answer
     };
@@ -98,18 +116,22 @@ private:
     std::mt19937_64 seeder_;
     network<raft::envelope> net_;
     network<client_packet> client_net_;
-    std::vector<raft::node_id> members_;
-    std::map<raft::node_id, std::string> addresses_; // client address of each node: "n1", "n2", …
+    std::vector<raft::node_id> initial_;             // the nodes of the constructor: only they bootstrap
+    std::map<raft::node_id, std::string> addresses_; // client address of every node ever started: "n1", "n2", …
     // Declared before replicas_ so it is destroyed after them: each replica holds a raw pointer to its storage.
-    std::map<raft::node_id, std::unique_ptr<raft::memory_storage>> storages_;
-    std::map<raft::node_id, std::unique_ptr<replica>> replicas_; // only the nodes that are up
-    std::vector<client> clients_;                                // client id = index + 1
+    std::map<raft::node_id, std::unique_ptr<raft::memory_storage>> storages_; // of every node ever started
+    std::map<raft::node_id, std::unique_ptr<replica>> replicas_;              // only the nodes that are up
+    std::set<raft::node_id> removed_; // removal answered with ok, not stopped yet
+    std::set<raft::node_id> stopped_; // for good: never restarted
+    std::vector<client> clients_;     // client id = index + 1
+    admin admin_{};
     std::map<request_id, route> routes_;
     request_id next_request_id_ = 1;
     std::deque<std::string> history_;
     invariant_checker invariant_checker_;
 
     [[nodiscard]] std::unique_ptr<replica> make_replica(raft::node_id id);
+    void take_down(raft::node_id id); // the replica and its unanswered requests are gone
     void deliver(const client_packet& packet);
     void distribute(raft::node_id id, replica_output output);
     void record(std::string line);

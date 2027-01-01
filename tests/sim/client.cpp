@@ -28,12 +28,17 @@ namespace hammurabi::sim {
 client::client(std::uint32_t id, std::map<std::string, raft::node_id> nodes, std::uint64_t seed, client_config cfg)
 : id_{id}
 , nodes_{std::move(nodes)}
-, members_{nodes_ | std::views::values | std::ranges::to<std::vector>()}
+, ids_{nodes_ | std::views::values | std::ranges::to<std::vector>()}
 , rng_{seed}
 , cfg_{cfg} {
-    assert(!members_.empty() && cfg_.keys > 0);
-    std::ranges::sort(members_);
-    target_ = members_[random_between(rng_, 0, members_.size() - 1)];
+    assert(!ids_.empty() && cfg_.keys > 0);
+    std::ranges::sort(ids_);
+    target_ = ids_[random_between(rng_, 0, ids_.size() - 1)];
+}
+
+void client::learn(const std::string& address, raft::node_id id) {
+    nodes_.emplace(address, id);
+    ids_.insert(std::ranges::upper_bound(ids_, id), id);
 }
 
 void client::tick(tick_t now) {
@@ -194,8 +199,8 @@ kv::operation client::random_operation(std::uint64_t op_number) {
 }
 
 raft::node_id client::next_node() const {
-    const auto next = std::ranges::upper_bound(members_, target_);
-    return next == members_.end() ? members_.front() : *next;
+    const auto next = std::ranges::upper_bound(ids_, target_);
+    return next == ids_.end() ? ids_.front() : *next;
 }
 
 } // namespace hammurabi::sim

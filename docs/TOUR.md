@@ -32,7 +32,7 @@ conan profile detect --exist-ok
 conan install . --build=missing -s build_type=Debug -s compiler.cppstd=23 -c tools.cmake.cmaketoolchain:generator=Ninja
 cmake --preset conan-debug
 cmake --build --preset conan-debug
-ctest --preset conan-debug                 # alle 318 Tests
+ctest --preset conan-debug                 # alle 335 Tests
 ctest --preset conan-debug -L chaos        # nur die drei Chaos-Tests
 ```
 
@@ -165,9 +165,9 @@ und 8.*
   [`memory_storage`](../include/hammurabi/raft/node.h#L64-L77).
 - [`output`](../include/hammurabi/raft/node.h#L99-L111): Nachrichten, ein Snapshot zum Neuaufsetzen, committete
   Einträge, fertige und gescheiterte Leseanfragen.
-- [`class node`](../include/hammurabi/raft/node.h#L113-L249): öffentliche Funktionen, die drei Rollen
-  ([Zeilen 150–175](../include/hammurabi/raft/node.h#L150-L175)) und die Member
-  ([Zeilen 231–248](../include/hammurabi/raft/node.h#L231-L248)).
+- [`class node`](../include/hammurabi/raft/node.h#L113-L251): öffentliche Funktionen, die drei Rollen
+  ([Zeilen 152–177](../include/hammurabi/raft/node.h#L152-L177)) und die Member
+  ([Zeilen 233–250](../include/hammurabi/raft/node.h#L233-L250)).
 
 **Achte auf:** Der Knoten hat keine Sockets, keine Uhr, keine Threads. Die einzige Wirkung nach außen sind Aufrufe
 von `storage`.
@@ -383,20 +383,20 @@ werden. *Handbuch, Kapitel 12.*
 **Lesen**
 
 - Das Netz: [`send`](../tests/sim/network.h#L121-L137) und [`deliver`](../tests/sim/network.h#L140-L150).
-- Der Cluster: [`step`](../tests/sim/cluster.cpp#L82-L122), [`distribute`](../tests/sim/cluster.cpp#L144-L174),
-  [`crash` und `restart`](../tests/sim/cluster.cpp#L246-L258).
-- Der Invariantenprüfer: [`observe_leader`](../tests/sim/invariant_checker.cpp#L17-L27),
-  [`check_log_matching`](../tests/sim/invariant_checker.cpp#L41-L59),
-  [`check_leader_completeness`](../tests/sim/invariant_checker.cpp#L66-L91).
-- Der simulierte Client: [`tick`](../tests/sim/client.cpp#L39-L53), [`receive`](../tests/sim/client.cpp#L55-L92),
-  [`abandon`](../tests/sim/client.cpp#L149-L164).
+- Der Cluster: [`step`](../tests/sim/cluster.cpp#L91-L144), [`distribute`](../tests/sim/cluster.cpp#L175-L205),
+  [`crash` und `restart`](../tests/sim/cluster.cpp#L277-L287).
+- Der Invariantenprüfer: [`observe_leader`](../tests/sim/invariant_checker.cpp#L41-L51),
+  [`check_log_matching`](../tests/sim/invariant_checker.cpp#L65-L83),
+  [`check_leader_completeness`](../tests/sim/invariant_checker.cpp#L125-L150).
+- Der simulierte Client: [`tick`](../tests/sim/client.cpp#L44-L58), [`receive`](../tests/sim/client.cpp#L60-L97),
+  [`abandon`](../tests/sim/client.cpp#L154-L169).
 - Der Linearisierbarkeitsprüfer: [die Spezifikation](../tests/sim/linearizability.cpp#L35-L65),
   [die Suche](../tests/sim/linearizability.cpp#L100-L134),
   [pro Schlüssel](../tests/sim/linearizability.cpp#L158-L173).
-- Chaos: [Fehlerlagen](../tests/sim/sim_tests.cpp#L95-L118), [Abstürze](../tests/sim/sim_tests.cpp#L137-L152),
-  [Invarianten unter Chaos](../tests/sim/sim_tests.cpp#L669-L718),
-  [Linearisierbarkeit unter Chaos](../tests/sim/sim_tests.cpp#L759-L799),
-  [die vergessene Stimme](../tests/sim/sim_tests.cpp#L935-L978).
+- Chaos: [Fehlerlagen](../tests/sim/sim_tests.cpp#L97-L120), [Abstürze](../tests/sim/sim_tests.cpp#L139-L155),
+  [Invarianten unter Chaos](../tests/sim/sim_tests.cpp#L745-L794),
+  [Linearisierbarkeit unter Chaos](../tests/sim/sim_tests.cpp#L835-L875),
+  [die vergessene Stimme](../tests/sim/sim_tests.cpp#L1165-L1208).
 
 **Ausprobieren**
 
@@ -413,7 +413,7 @@ ersetzen oder `log_ok` ganz weglassen, und sieh zu, welcher Test ihn findet. Dan
 2. Warum gibt `abandon` nach einem aufgegebenen nummerierten Schreibzugriff die Session auf?
 3. Was zeigt der Test „die vergessene Stimme“ außer dem Fehler selbst?
 4. Der Test „chaos with proposals“ schlägt `put`s in einer Session vor, die nie angemeldet wurde. Warum genügt das,
-   und warum prüft er am Ende das Log des Leaders?
+   und warum fragt er am Ende den Invariantenprüfer, wie viele Befehle committed wurden, statt ins Log zu sehen?
 
 <details><summary>Antworten</summary>
 
@@ -423,9 +423,11 @@ ersetzen oder `log_ok` ganz weglassen, und sieh zu, welcher Test ihn findet. Dan
    lehnte jede weitere Anfrage als `malformed` ab. Mit einer neuen Session beginnt die Nummerierung bei 1.
 3. Dass der Invariantenprüfer anschlägt. Ein Prüfer, der nie anschlägt, könnte auch nichts prüfen.
 4. Der Test braucht nur Einträge im Log, die sich voneinander unterscheiden; was die Zustandsmaschine antwortet
-   (`session_expired`), ist ihm gleich. Die Prüfung am Ende stellt sicher, dass wirklich Befehle repliziert wurden.
-   Früher schlug er `get`s ohne Session vor und prüfte nur, dass er etwas vorgeschlagen hatte. Seit ReadIndex
-   (Schritt 8.2) kamen diese `get`s nie ins Log, und der Test bestand mit No-ops allein (Handbuch, Kapitel 12).
+   (`session_expired`), ist ihm gleich. Die Prüfung am Ende stellt sicher, dass wirklich Befehle committed wurden,
+   nicht nur No-ops. Früher schlug er `get`s ohne Session vor und prüfte nur, dass er etwas vorgeschlagen hatte.
+   Seit ReadIndex (Schritt 8.2) kamen diese `get`s nie ins Log, und der Test bestand mit No-ops allein (Handbuch,
+   Kapitel 12). Ins Log zu sehen reicht seit den Snapshots nicht mehr: Die Befehle können schon kompaktiert sein.
+   Der Invariantenprüfer hat jeden committeten Eintrag gesehen und zählt sie.
 
 </details>
 
@@ -635,11 +637,11 @@ Snapshot entsteht, und die beiden Dateien, die auch nach einem Absturz zusammenp
   [der Test mit der verlustbehafteten Verbindung](../tests/unit/raft_snapshot_tests.cpp#L793-L836).
 - Die Replica: [wann sie kompaktiert](../src/replica/replica.cpp#L229-L235) und
   [wie sie einen Snapshot einspielt](../src/replica/replica.cpp#L179-L194).
-- Die Simulation: [`log_view`](../tests/sim/invariant_checker.h#L24-L32), wie der Invariantenprüfer ein
-  kompaktiertes Log sieht; [`chaos_options`](../tests/sim/sim_tests.cpp#L82-L92), wie oft die Chaos-Läufe
+- Die Simulation: [`log_view`](../tests/sim/invariant_checker.h#L24-L35), wie der Invariantenprüfer ein
+  kompaktiertes Log sieht; [`chaos_options`](../tests/sim/sim_tests.cpp#L83-L93), wie oft die Chaos-Läufe
   Snapshots nehmen; und die gezielten Tests [InstallSnapshot nach einem
-  Absturz](../tests/sim/sim_tests.cpp#L862-L883) und [Neustart aller Knoten aus ihren
-  Snapshots](../tests/sim/sim_tests.cpp#L885-L905).
+  Absturz](../tests/sim/sim_tests.cpp#L938-L959) und [Neustart aller Knoten aus ihren
+  Snapshots](../tests/sim/sim_tests.cpp#L961-L981).
 - Die Platte: [`save_snapshot`](../src/storage/file_storage.cpp#L331-L336) und
   [`replace_log`](../src/storage/file_storage.cpp#L338-L358); in [`load`](../src/storage/file_storage.cpp#L245-L302)
   das Überspringen in [Zeile 282](../src/storage/file_storage.cpp#L282) und das Aufräumen in
@@ -718,7 +720,9 @@ ls -l run/data/1 && xxd run/data/1/snapshot | head
 **Ziel:** Verstehen, woher ein Server weiß, wer zum Cluster gehört, und wie der Leader das ändert: die
 Konfiguration als Eintrag im Log, die erste als Snapshot bei Index 0, gezählt werden nur Voter, der Host liest die
 Adressen aus der Konfiguration, und jede Änderung betrifft höchstens einen Voter. Zuletzt der Weg von außen:
-Admin-Anfragen von `hammurabi-cli` bis zum Konfigurationseintrag. *Handbuch, Kapitel 14.*
+Admin-Anfragen von `hammurabi-cli` bis zum Konfigurationseintrag. Und schließlich die Simulation: ein Admin, der
+Mitglieder ändert, und ein Chaos-Test, der dabei einen Fehler im Kern fand, behoben durch Regel 8. *Handbuch,
+Kapitel 14 und 12.*
 
 **Lesen**
 
@@ -733,10 +737,11 @@ Admin-Anfragen von `hammurabi-cli` bis zum Konfigurationseintrag. *Handbuch, Kap
 - Die aktuelle Konfiguration: [`configuration_at`](../src/raft/node.cpp#L332-L342),
   [`truncate_log_from` und `append_to_log`](../src/raft/node.cpp#L314-L330), dann
   [`set_configuration` und `sync_peers`](../src/raft/node.cpp#L344-L366).
-- Wer zählt: [`majority` und `is_voter`](../include/hammurabi/raft/node.h#L202-L204),
+- Wer zählt: [`majority` und `is_voter`](../include/hammurabi/raft/node.h#L204-L206),
   [`maybe_advance_commit`](../src/raft/node.cpp#L444-L465), [`confirmed`](../src/raft/node.cpp#L491-L497),
   [`become_leader_if_won`](../src/raft/node.cpp#L738-L747) und in [`tick`](../src/raft/node.cpp#L107-L120) die
-  Regel, dass nur Voter eine Wahl beginnen.
+  Frage [`may_campaign`](../src/raft/node.cpp#L122-L130), wer eine Wahl beginnt: jeder Voter und, bis seine
+  Entfernung committed ist, ein früherer Voter (Regel 8).
 - Snapshots: [`slice_of_two`](../src/raft/node.cpp#L24-L39), [`set_snapshot`](../src/raft/node.cpp#L368-L372),
   in [`compact`](../src/raft/node.cpp#L663-L679) die Konfiguration am Index und in
   [`handle(install_snapshot)`](../src/raft/node.cpp#L244-L292) das Zerlegen der Nutzlast in
@@ -776,6 +781,18 @@ Admin-Anfragen von `hammurabi-cli` bis zum Konfigurationseintrag. *Handbuch, Kap
   Runde für Runde mit `deliver_round`. Die Admin-Anfragen prüfen die
   [Tests der Replica ab „an admin request at a follower“](../tests/unit/replica_tests.cpp#L798-L916) und mit
   echten Hosts [`membership_tests.cpp`](../tests/integration/membership_tests.cpp).
+- Regel 8 in den Tests: [„a former voter campaigns until its removal is committed, a former learner
+  never“](../tests/unit/raft_membership_tests.cpp#L311-L348) und das Beispiel aus Abbildung 4.6 der Dissertation,
+  [„a leader that removed itself and lost its leadership wins again“](../tests/unit/raft_membership_tests.cpp#L350-L387).
+- In der Simulation: der Admin mit [`tick`](../tests/sim/admin.cpp#L34-L53) und
+  [`receive`](../tests/sim/admin.cpp#L55-L88); im Cluster [`start_node` bis `node_ids`](../tests/sim/cluster.cpp#L299-L340)
+  und in `step` die Zeilen für den Admin, [`take_done`](../tests/sim/cluster.cpp#L106-L111) und
+  [`tick`](../tests/sim/cluster.cpp#L123-L127). Im Invariantenprüfer
+  [`check_configurations`](../tests/sim/invariant_checker.cpp#L85-L118) mit
+  [`voters_changed`](../tests/sim/invariant_checker.cpp#L22-L30). Zuletzt der Chaos-Test
+  [„members change under chaos“](../tests/sim/sim_tests.cpp#L1076-L1135) mit
+  [`change_random_member`](../tests/sim/sim_tests.cpp#L238-L259),
+  [`leader_voters`](../tests/sim/sim_tests.cpp#L232-L236) und [`configured`](../tests/sim/sim_tests.cpp#L225-L230).
 
 **Achte auf:** wann der Kern die Konfiguration neu berechnet und wann nicht: beim Start, beim Anhängen eines
 Konfigurationseintrags, wenn das Kürzen ihren Eintrag entfernt, beim Installieren. Darauf, dass `compact`
@@ -784,7 +801,10 @@ Konfigurationen vergleicht, nicht ihre Indizes. Bei den Änderungen: dass `propo
 die Konfiguration gültig ist, und dann, ob gerade eine Änderung erlaubt ist; dass ein Leader, der sich entfernt
 hat, bis zum Commit weiterführt, ohne sich mitzuzählen; und dass ein Leader RequestVote immer ignoriert. Bei den Admin-Anfragen: dass nur der Leader antwortet, dass
 „nichts zu ändern“ über ReadIndex geht oder `change_in_progress` ergibt, und dass der Host Fremde von überall
-annimmt, Mitglieder aber nur von ihrer Adresse.
+annimmt, Mitglieder aber nur von ihrer Adresse. Bei Regel 8: dass ein früherer Voter nur bis zum Commit wirbt, dass
+seine eigene Stimme dabei nicht zählt und dass ein früherer Learner nie wirbt. In der Simulation: dass der Prüfer
+die Konfigurationen in jedem Log prüft, nicht nur im Log des Leaders, und dass der Chaos-Test nie den letzten
+Voter entfernt, aber auch nicht wartet, bis ein neuer Knoten Voter ist.
 
 **Ausprobieren**
 
@@ -814,6 +834,18 @@ $cli --servers "$(scripts/cluster.sh servers)" members
 grep -h "members" run/4.log
 ```
 
+In der Simulation: erst die gezielten Tests und der Chaos-Test mit seinen 20 Seeds, dann ein einzelner Seed, in
+dem der Leader von zwei Votern sich entfernt.
+
+```sh
+./build/Debug/tests/sim/sim_tests "[membership]"
+HAMMURABI_SEED=14 ./build/Debug/tests/sim/sim_tests "cluster: members change under chaos\, and the history stays linearizable"
+```
+
+Schalte Regel 8 ab, in [`may_campaign`](../src/raft/node.cpp#L122-L130) nur noch `return is_voter();`, und
+wiederhole den Seed: Der Lauf bleibt stehen, bis die Frist abläuft, und die Meldung zeigt zwei Knoten, von denen
+einer Candidate bleibt. Danach `git checkout src/`.
+
 **Fragen**
 
 1. Warum berechnet `append_to_log` die Konfiguration nur neu, wenn ein neuer Eintrag eine Konfiguration ist, und
@@ -832,6 +864,13 @@ grep -h "members" run/4.log
 9. Warum prüft der Host die Adressen in `add_member` und nicht die Replica?
 10. Ein neuer Server bekommt sein erstes AppendEntries. Warum verwirft `accept_from` es nicht, obwohl der Absender
     in keiner Konfiguration steht, die der Server kennt?
+11. Warum prüft der Invariantenprüfer die Konfigurationen in jedem Log und nicht nur im Log des Leaders?
+12. Warum läuft ein entfernter Knoten in der Simulation bis zur nächsten Epoche weiter, statt sofort angehalten zu
+    werden?
+13. Warum fragt `may_campaign` nach `configuration_at(configuration_index_ - 1)` und nicht einfach, ob der Knoten in
+    seiner neuesten Konfiguration fehlt?
+14. Warum entfernt der Chaos-Test niemanden, solange der Leader weniger als zwei Voter zählt, wartet aber auch nicht,
+    bis ein neuer Knoten Voter ist?
 
 <details><summary>Antworten</summary>
 
@@ -874,6 +913,25 @@ grep -h "members" run/4.log
     Fremde, hörte der neue Server den Leader nie und holte nie auf. `accept_from` merkt sich die Absenderadresse,
     und `endpoint_of` schickt die Antwort dorthin. Sobald der Server eine Konfiguration hat, in der der Leader
     steht, muss dieser von seiner Adresse aus der Konfiguration senden.
+11. Eine Konfiguration gilt ab dem Anhängen, auf jedem Server, auch wenn ihr Eintrag nie committed wird. Ein
+    Follower zählt nach ihr, sobald er Candidate wird. Zwei Konfigurationen, die sich in zwei Votern unterscheiden,
+    in irgendeinem Log, genügen schon für zwei Mehrheiten ohne gemeinsamen Server. Und der Leader hat nicht jedes
+    Log gesehen: Ein Follower kann Einträge eines früheren Leaders halten, die der heutige nie hatte.
+12. Damit der Test sieht, was ein entfernter Server tut, der weiterläuft: Hat er seine Entfernung verpasst, wirbt
+    er in immer höheren Terms um Stimmen, und Regel 6 muss den Leader schützen. So ist es auch in Wirklichkeit:
+    `cluster.sh remove` hält den Server erst nach dem „ok“ an, und ein vergessener Prozess läuft vielleicht noch
+    länger.
+13. Fehlen allein reicht nicht: Auch ein entfernter Learner fehlt, und ein Server, der nie Mitglied war. Ihre
+    Stimmen zählten nie, also hängt keine Mehrheit von ihnen ab; ihre Wahlen störten nur. Gebraucht werden kann
+    nur, wer in der Konfiguration davor Voter war, denn mit der zählen die Server vielleicht noch, die den neuen
+    Eintrag nicht haben. Weil der neueste Konfigurationseintrag noch nicht committed ist, liegt er hinter dem
+    Snapshot, und die Konfiguration davor steht im Log oder im Snapshot; `configuration_at` findet sie in beiden
+    Fällen.
+14. Den letzten Voter zu entfernen lehnt der Leader ab, und der Admin hielte die Ablehnung für einen Fehler im Test;
+    das ist die einzige Änderung, die der Test nie verlangen darf. Auf Beförderungen zu warten hieße dagegen, die
+    schwierigen Zustände zu meiden: Änderungen, die sich mit Beförderungen überschneiden (Regel 2), und
+    Zweier-Cluster, in denen ohne Regel 8 alles stehen bleibt. Eine Fassung des Tests, die wartete, fand beide
+    Fehler nicht mehr.
 
 </details>
 

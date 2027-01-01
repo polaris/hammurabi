@@ -1,6 +1,7 @@
 include(Catch)
 
-add_library(hammurabi_sim STATIC client.cpp
+add_library(hammurabi_sim STATIC admin.cpp
+                                 client.cpp
                                  cluster.cpp
                                  invariant_checker.cpp
                                  linearizability.cpp)
@@ -13,6 +14,7 @@ hammurabi_target_sanitizers(hammurabi_sim)
 hammurabi_target_clang_tidy(hammurabi_sim)
 
 add_executable(sim_tests sim_tests.cpp
+                         admin_tests.cpp
                          client_tests.cpp
                          linearizability_tests.cpp)
 

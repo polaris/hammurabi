@@ -196,7 +196,7 @@ eight rules.
   is committed, the others may still count with the old configuration and need its vote, which it refuses because
   their logs lack the entry (dissertation §4.2.2, Figure 4.6). So a node that was a voter in the configuration
   before its latest one asks for votes until that configuration is committed; its own vote does not count
-  (`may_campaign`, rule 8).
+  (`may_campaign`, rule 8). The membership chaos test found the deadlock this prevents.
 - **Removed servers do not disrupt.** A node ignores RequestVote while it leads, or while it has heard from a
   leader within the minimum election timeout (dissertation §4.2.3). A removed server gets no more messages, so as
   long as the leader's heartbeats arrive, its higher term reaches nobody.
@@ -220,6 +220,15 @@ An operator changes the members with three **admin requests** in the client prot
 - **Addresses in canonical form.** Only the host parses addresses, so it checks those of `add_member` before the
   replica sees them: each must parse and read exactly as the host writes it (`127.0.0.1:7004`), because addresses
   are compared as text, by the replica and by a server at its next start.
+
+In the simulation, a simulated admin sends these requests like the CLI does, and never gives up. A chaos test
+adds and removes servers while nodes crash and the network fails, and the invariant checker makes sure that
+consecutive configurations in every log differ in at most one voter. The test acts like an impatient operator:
+between one and five members, without waiting for a new server to become a voter, so that its changes overlap
+with promotions (rule 2) and clusters of two make a missing rule 8 show. But it removes no member while the
+leader's configuration has fewer than two voters, since the last voter cannot be removed. A configuration must
+fit into one entry: five members with addresses like `n12` need 112 bytes, so that test raises `max_append_bytes`
+to 150 where the other chaos tests use 100.
 
 ## 8. Client sessions
 
@@ -254,7 +263,7 @@ change state; the code re-checks what it needs after every `co_await`.
 | Suite | Drives | Checks |
 |---|---|---|
 | `unit_tests` | single objects | each rule, codec round trips, file formats, torn writes, crashes while compacting |
-| `sim_tests` | whole clusters in one process, seeded | the four safety invariants after every step; linearizability of client histories under loss, duplication, delay, partitions, crashes and snapshots |
+| `sim_tests` | whole clusters in one process, seeded | the four safety invariants and one voter per membership change in every log, after every step; linearizability of client histories under loss, duplication, delay, partitions, crashes, snapshots and membership changes |
 | `integration_tests` | real hosts on localhost sockets | elections, the TCP protocol, the client's failover |
 | `scripts/smoke_test.sh` | real processes and signals | writes across a killed leader, a restart, a follower catching up through the leader's snapshot, and a full cluster restart |
 | `fuzz/decode_fuzzer` | libFuzzer | no crash, and decode-then-encode gives back the input |
@@ -293,3 +302,5 @@ libraries), no iteration over unordered containers, no real time.
 | Socket errors as values, disk errors as exceptions | The two must never be confused |
 | `async_initiate` for waiting on the replica | Asio's standard way to write an operation; works with any completion token |
 | Linearizability checker in the simulation | Invariants show Raft is safe; only client histories show the whole system is correct |
+| Check the configurations of every log, not only committed ones | A configuration counts from the moment it is appended, so a wrong one could do harm before it is committed |
+| The simulated admin never gives up | Admin requests are idempotent, and the chaos test needs a known end state to compare the configuration with |

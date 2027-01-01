@@ -9,7 +9,7 @@
 
 = Mitglieder: Wer zum Cluster gehört <kap-mitglieder>
 
-Bis hierher kannte jeder Server die Mitglieder des Clusters von der Kommandozeile, und sie änderten sich nie. Einen Server zu ersetzen hieß, den ganzen Cluster anzuhalten. Raft kann die Mitglieder im laufenden Betrieb ändern @ongaro2014[§6] @ongaro2014diss[§4]. Dieses Kapitel baut das in drei Teilen. Zuerst das Fundament: Die Mitglieder kommen aus dem Log und aus dem Speicher, nicht mehr von der Kommandozeile, und gezählt wird nur, wer stimmberechtigt ist. Dann die Änderungen selbst, ein Server auf einmal, mit den Regeln, die sie sicher machen. Zuletzt der Weg von außen: Ein Betreiber nimmt mit `hammurabi-cli` Server auf und entfernt sie.
+Bis hierher kannte jeder Server die Mitglieder des Clusters von der Kommandozeile, und sie änderten sich nie. Einen Server zu ersetzen hieß, den ganzen Cluster anzuhalten. Raft kann die Mitglieder im laufenden Betrieb ändern @ongaro2014[§6] @ongaro2014diss[§4]. Dieses Kapitel baut das in drei Teilen. Zuerst das Fundament: Die Mitglieder kommen aus dem Log und aus dem Speicher, nicht mehr von der Kommandozeile, und gezählt wird nur, wer stimmberechtigt ist. Dann die Änderungen selbst, ein Server auf einmal, mit den Regeln, die sie sicher machen. Zuletzt der Weg von außen: Ein Betreiber nimmt mit `hammurabi-cli` Server auf und entfernt sie. Die Simulation prüft am Ende alles zusammen, unter Chaos (@kap-tests-chaos-mitglieder).
 
 == Die Idee <kap-mitglieder-idee>
 
@@ -55,7 +55,7 @@ Das Paper bietet zwei Auswege. *Joint Consensus* geht über eine Zwischenkonfigu
 
 Allgemein: Kommt zu $n$ Servern einer dazu, hat eine alte Mehrheit mindestens $floor(n\/2) + 1$ Server und eine neue mindestens $floor((n+1)\/2) + 1$. Zusammen sind das mindestens $n + 2$, es gibt aber nur $n + 1$ Server. Für das Entfernen gilt dasselbe in umgekehrter Richtung. Größere Änderungen werden zu einer Folge solcher Schritte. hammurabi baut keinen Joint Consensus; ein Server nach dem anderen ist einfacher und reicht.
 
-Die Konfiguration ist selbst ein *Eintrag im Log*, mit eigener Art. So steht jede Änderung an einer festen Stelle zwischen den Befehlen, und jeder Server sieht dieselben Änderungen in derselben Reihenfolge. Sieben Regeln aus dem Entwurf (PLAN.md, Abschnitt 5.14) machen das sicher; @tab-regeln zeigt, wo dieses Kapitel sie erklärt. Zwei davon gelten schon im Fundament:
+Die Konfiguration ist selbst ein *Eintrag im Log*, mit eigener Art. So steht jede Änderung an einer festen Stelle zwischen den Befehlen, und jeder Server sieht dieselben Änderungen in derselben Reihenfolge. Acht Regeln aus dem Entwurf (PLAN.md, Abschnitt 5.14) machen das sicher und halten den Cluster in Gang; @tab-regeln zeigt, wo dieses Kapitel sie erklärt. Zwei davon gelten schon im Fundament:
 
 - *Gültig ab dem Anhängen.* Ein Server benutzt die neueste Konfiguration in seinem Log, ob committed oder nicht. Schneidet er den Eintrag wieder ab, gilt die vorige.
 - *Nachrichten sind unabhängig von der Konfiguration.* Ein Server nimmt Einträge von Servern an, die er nicht als Mitglieder kennt, und stimmt auch für sie. Ein Server, der zurückliegt, kennt den neuen Leader vielleicht noch nicht. Nur das Zählen richtet sich nach der Konfiguration: Stimmen, Commits und Bestätigungen für Lesezugriffe.
@@ -71,6 +71,7 @@ Die Konfiguration ist selbst ein *Eintrag im Log*, mit eigener Art. So steht jed
     [5], [Ein Leader, der sich entfernt, führt bis zum Commit weiter.], [Jemand muss den Eintrag verteilen und zählen.], [@kap-mitglieder-selbst],
     [6], [RequestVote wird ignoriert, solange ein Leader lebt.], [Ein entfernter Server erfährt nichts von seiner Entfernung und wirbt um Stimmen.], [@kap-mitglieder-regel6],
     [7], [Nachrichten gelten unabhängig von der Konfiguration.], [Ein Server, der zurückliegt, kennt den neuen Leader vielleicht noch nicht.], [@kap-mitglieder-idee],
+    [8], [Ein früherer Voter wirbt um Stimmen, bis seine Entfernung committed ist.], [Vielleicht kann nur er gewählt werden, denn die anderen brauchen noch seine Stimme.], [@kap-mitglieder-regel8],
   ),
   caption: [Die Regeln für Änderungen der Mitglieder, nach PLAN.md, Abschnitt 5.14.],
 ) <tab-regeln>
@@ -136,7 +137,7 @@ Vier Stellen zählen, und alle fragen `is_voter`:
 #auszug(node-cpp, "void node::maybe_advance_commit() {", bis: "std::ranges::sort(matched, std::greater{});")
 
 - *Lesezugriffe.* `confirmed` zählt für ReadIndex nur die Runden von Votern (@kap-clients-readindex), und den Leader selbst nur, wenn er Voter ist.
-- *Wahlen.* Nur ein Voter beginnt eine Wahl, mit einer Ausnahme: Ein früherer Voter wirbt um Stimmen, bis seine Entfernung committed ist (Regel 8 in PLAN.md, Abschnitt 5.14). Ein Learner, oder ein Server ohne Konfiguration, setzt seinen Timer zurück und wartet (Zeile #zeile(node-cpp, "if (may_campaign()) {")). Ein Learner soll den Cluster nicht stören; er ist Mitglied, um aufzuholen, ohne dass sich eine Mehrheit ändert. Jede Wahl, die er begänne, erhöhte den Term und setzte den Leader ab, etwa weil der Learner eine Weile nichts gehört hat. Gewänne er, führte den Cluster ein Server, der in keiner seiner Mehrheiten zählt.
+- *Wahlen.* Nur ein Voter beginnt eine Wahl, mit einer Ausnahme, Regel 8 (@kap-mitglieder-regel8). Ein Learner, oder ein Server ohne Konfiguration, setzt seinen Timer zurück und wartet (Zeile #zeile(node-cpp, "if (may_campaign()) {")). Ein Learner soll den Cluster nicht stören; er ist Mitglied, um aufzuholen, ohne dass sich eine Mehrheit ändert. Jede Wahl, die er begänne, erhöhte den Term und setzte den Leader ab, etwa weil der Learner eine Weile nichts gehört hat. Gewänne er, führte den Cluster ein Server, der in keiner seiner Mehrheiten zählt.
 
 Gesendet wird an alle: `broadcast_append_entries` schickt jedem Mitglied außer sich selbst Einträge, Voter wie Learner (Zeile #zeile(node-cpp, "for (const auto& m : configuration_.members) { // voters and learners")).
 
@@ -308,13 +309,76 @@ Ein neuer Server hat ein leeres Log. Nähme ihn der Leader gleich als Voter auf,
 
 == Ein Leader entfernt sich selbst <kap-mitglieder-selbst>
 
-Ein Leader darf sich selbst aus der Konfiguration nehmen. Von dem Moment an, in dem er den Eintrag anhängt, gilt für ihn die neue Konfiguration (Regel 1), in der er nicht mehr zählt. Er führt trotzdem weiter, bis der Eintrag committed ist (Regel 5): Jemand muss ihn verteilen und die Bestätigungen zählen, und die Mehrheit dafür kommt allein aus den Votern der neuen Konfiguration. Ist der Eintrag committed, tritt er zurück; das ist der erste Teil von `maybe_change_members`. Als Nicht-Mitglied beginnt er danach nie wieder eine Wahl (@kap-mitglieder-zaehlen), und die übrigen Voter wählen nach einer Election Timeout einen neuen Leader.
+Ein Leader darf sich selbst aus der Konfiguration nehmen. Von dem Moment an, in dem er den Eintrag anhängt, gilt für ihn die neue Konfiguration (Regel 1), in der er nicht mehr zählt. Er führt trotzdem weiter, bis der Eintrag committed ist (Regel 5): Jemand muss ihn verteilen und die Bestätigungen zählen, und die Mehrheit dafür kommt allein aus den Votern der neuen Konfiguration. Ist der Eintrag committed, tritt er zurück; das ist der erste Teil von `maybe_change_members`. Weil er weiß, dass seine Entfernung committed ist, beginnt er danach nie wieder eine Wahl (@kap-mitglieder-zaehlen), und die übrigen Voter wählen nach einer Election Timeout einen neuen Leader. Was geschieht, wenn er vor dem Commit ausfällt, zeigt der nächste Abschnitt.
 
 Damit endet eine Amtszeit in hammurabi auf einem zweiten Weg: nicht nur bei einem höheren Term, sondern auch, wenn die committete Konfiguration den Leader nicht mehr zählt (@tab-wechsel). Beide Wege führen über `become_follower`, also scheitern auch hier die wartenden Lesezugriffe, und ihre Clients fragen den nächsten Leader.
 
+== Wenn er vorher ausfällt <kap-mitglieder-regel8>
+
+Regel 5 setzt voraus, dass der Leader bis zum Commit durchhält. Verliert er sein Amt vorher, etwa durch einen Neustart, kann der Cluster für immer stehen bleiben. Die Dissertation zeigt das mit zwei Servern @ongaro2014diss[§4.2.2, Abb. 4.6]: S1 führt {S1, S2} und hängt {S2} an, nimmt sich also selbst heraus. Bevor der Eintrag S1 verlässt, startet S1 neu (@abb-regel8-logs).
+
+#figure(
+  logbild(
+    (
+      ([S1], (1, (t: 1, c: [−1]))),
+      ([S2], (1,)),
+    ),
+    breite: 0.9,
+    hervor: ((0, 2),),
+  ),
+  caption: [Die Logs, als S1 neu startet. Eintrag 2 nimmt S1 heraus, und nur S1 hat ihn. S1 zählt deshalb mit {S2}, S2 noch mit {S1, S2}.],
+) <abb-regel8-logs>
+
+Jeder zählt mit der Konfiguration in seinem eigenen Log (Regel 1). S2 kennt Eintrag 2 nicht und zählt mit {S1, S2}: Er braucht zwei Stimmen, also auch die von S1. Die verweigert S1, denn dem Log von S2 fehlt Eintrag 2, und für ein älteres Log stimmt niemand (@kap-sicherheit). S1 zählt mit {S2}, in der er kein Voter mehr ist. Dürften nur Voter um Stimmen werben, wartete S1 für immer, und S2 verlöre jede Wahl. Keiner würde je Leader, obwohl beide laufen und sich erreichen. Gewählt werden kann nur S1, und nur S1 hat den Eintrag, der die Lage auflöst.
+
+Regel 8 erlaubt es ihm: Ein früherer Voter wirbt um Stimmen, bis die Konfiguration committed ist, die ihm seine Stimme genommen hat. `tick` fragt dafür `may_campaign` statt `is_voter`:
+
+#auszug(node-cpp, "// Rule 8: until the configuration that took our vote away is committed", bis: ("bool node::may_campaign() const {", "}"))
+
+- *Gezählt wird nach der neuesten Konfiguration.* S1 fragt die Voter von {S2}, also nur S2, und zählt nur deren Stimmen; seine eigene zählt nicht. Eine Mehrheit von {S2} ist S2 allein. Gewinnt S1, verteilt er Eintrag 2 und seinen No-op, und sobald S2 beide hat, sind sie committed. Dann tritt S1 zurück (Regel 5), und S2 gewinnt die nächste Wahl allein (@abb-regel8-ablauf).
+- *Die Sicherheit bleibt.* An der Rechnung aus @kap-mitglieder-idee ändert sich nichts. Jede Mehrheit von {S2} und jede von {S1, S2} haben einen Server gemeinsam, S2, und der stimmt in einem Term nur einmal. Für die Sicherheit zählt nicht, wer kandidiert, sondern wer die Stimmen gibt und nach welcher Konfiguration sie gezählt werden.
+- *Nur bis zum Commit.* Weiß S1, dass die Konfiguration committed ist, braucht ihn niemand mehr: Eine Mehrheit der neuen Voter hat den Eintrag und kann unter sich wählen. Von da an wartet er wie jeder Server außerhalb seiner Konfiguration.
+- *Nur frühere Voter.* `configuration_at(configuration_index_ - 1)` liefert die Konfiguration vor der neuesten. Wer dort Learner war, dessen Stimme hat nie gezählt, also hängt auch keine Mehrheit von ihm ab.
+
+#figure(
+  sequenz(
+    (([S1], farbe.leader), ([S2], farbe.follower)),
+    (
+      (bei: 0, text: [Leader in Term 1: hängt {S2} an, als Index 2], farbe: farbe.leader),
+      (bei: 0, text: [Neustart, bevor Eintrag 2 ihn verlässt], farbe: farbe.fehler),
+      (bei: 1, text: [Timeout: Term 2, zählt mit {S1, S2}], farbe: farbe.candidate),
+      (von: 1, nach: 0, text: [RequestVote(term 2, letzter Eintrag 1)], farbe: farbe.candidate),
+      (von: 0, nach: 1, text: [nein: dein Log ist älter]),
+      (bei: 0, text: [Timeout: Term 3, zählt mit {S2} (Regel 8)], farbe: farbe.candidate),
+      (von: 0, nach: 1, text: [RequestVote(term 3, letzter Eintrag 2)], farbe: farbe.candidate),
+      (von: 1, nach: 0, text: [ja]),
+      (bei: 0, text: [Leader mit der Stimme von S2, dem einzigen Voter], farbe: farbe.leader),
+      (von: 0, nach: 1, text: [AppendEntries: No-op 3 hinter Eintrag 2], farbe: farbe.leader),
+      (von: 1, nach: 0, text: [nein, mein Log endet bei 1]),
+      (von: 0, nach: 1, text: [AppendEntries: Einträge 2 und 3], farbe: farbe.leader),
+      (von: 1, nach: 0, text: [ok, bis 3]),
+      (bei: 0, text: [3 committed, also auch 2: Rücktritt (Regel 5)], farbe: farbe.follower),
+      (bei: 1, text: [Timeout: Term 4, zählt mit {S2}: Leader], farbe: farbe.leader),
+    ),
+    breite: 5.2,
+  ),
+  caption: [Regel 8 löst die Lage aus @abb-regel8-logs auf. Ohne sie wiederholten sich die drei Zeilen unter dem Neustart für immer: S2 wirbt, S1 lehnt ab, und S1 selbst wirbt nie. Die Ablehnung danach ist die gewöhnliche Konsistenzprüfung (@kap-log): Ein neuer Leader beginnt jeden Follower hinter seinem Log, und S2 fehlt Eintrag 2.],
+) <abb-regel8-ablauf>
+
+Gefunden hat den Fehler der Chaos-Test aus @kap-tests-chaos-mitglieder, in einem von 1000 Läufen; seit er den Cluster bis auf einen Server schrumpfen lässt, bleiben ohne Regel 8 127 von 1000 stehen (@tab-mutationen). Am Ende stand der Cluster still: Der alte Leader hatte seine Entfernung angehängt und sein Amt verloren, bevor der Eintrag committed war, und der einzige Voter der neuen Konfiguration kannte den Eintrag nicht. Die erste Fassung von Phase 11 ließ nur Voter werben. Die Dissertation nennt die Regel am Ende von §4.2.2, als eine von zwei Folgen der Selbstentfernung, die „überraschen mögen“: Ein Server, der nicht in seiner eigenen neuesten Konfiguration steht, soll trotzdem Wahlen beginnen, denn bis zum Commit wird er vielleicht noch gebraucht; seine eigene Stimme zählt er dabei nicht. Die Lücke betraf nur die Lebendigkeit; die Sicherheit war nie in Gefahr, und kein Invariantenprüfer schlug an. Sichtbar wurde sie, weil der Test am Ende verlangt, dass Clients und Admin fertig werden.
+
+#entscheidung(
+  [Ein früherer Voter wirbt bis zum Commit],
+  lage: [Ein Server ist in seiner neuesten Konfiguration kein Voter mehr, aber die ist noch nicht committed. Die anderen zählen vielleicht noch mit der alten und brauchen seine Stimme.],
+  optionen: [(a) Nur Voter werben um Stimmen, wie in der ersten Fassung. (b) Jeder Server, der nicht in seiner neuesten Konfiguration steht, wirbt bis zum Commit, wie es die Dissertation wörtlich sagt. (c) Nur wer in der Konfiguration davor Voter war, wirbt bis zum Commit.],
+  wahl: [(c).],
+  grund: [(a) kann den Cluster für immer anhalten (@abb-regel8-ablauf). (b) ließe auch einen entfernten Learner werben, dessen Stimme nie gezählt hat; ihn braucht keine Mehrheit, er störte nur. (c) trifft genau die Server, die gebraucht werden können, und steht an einer Stelle, in `may_campaign`.],
+  preis: [Ein früherer Voter, der nie erfährt, dass seine Entfernung committed ist, wirbt weiter, in immer höheren Terms, bis man ihn anhält. Regel 6 hält ihn von einem Cluster mit Leader fern (@kap-mitglieder-regel6). Ist sein Log so aktuell wie das einer Mehrheit, kann er sogar noch einmal gewinnen; dann committet er seinen No-op, erfährt so vom Commit seiner Entfernung und tritt zurück.],
+)
+
 == Entfernte Server stören nicht <kap-mitglieder-regel6>
 
-Entfernt der Leader einen Follower, schickt er ihm ab sofort nichts mehr, denn der Follower steht nicht mehr in der Konfiguration. Der entfernte Server erfährt deshalb nie von seiner Entfernung. Für ihn bleibt alles beim Alten, bis seine Election Timeout abläuft; dann wirbt er um Stimmen, in einem höheren Term, und danach immer wieder. Ohne Gegenmaßnahme übernähme jeder Server diesen Term, der Leader träte zurück, und der Cluster wählte neu, immer wieder, bis jemand den entfernten Server anhält. Regel 6 @ongaro2014diss[§4.2.3] steht deshalb ganz am Anfang von `receive`:
+Entfernt der Leader einen Follower, schickt er ihm ab sofort nichts mehr, denn der Follower steht nicht mehr in der Konfiguration. Der entfernte Server erfährt deshalb nie von seiner Entfernung. Für ihn bleibt alles beim Alten, bis seine Election Timeout abläuft; dann wirbt er um Stimmen, in einem höheren Term, und danach immer wieder. Ebenso wirbt ein früherer Voter nach Regel 8, der den Commit seiner Entfernung nicht mehr mitbekommt. Ohne Gegenmaßnahme übernähme jeder Server diesen Term, der Leader träte zurück, und der Cluster wählte neu, immer wieder, bis jemand den entfernten Server anhält. Regel 6 @ongaro2014diss[§4.2.3] steht deshalb ganz am Anfang von `receive`:
 
 #auszug(node-cpp, "void node::receive(const envelope& env) {", zeilen: 4)
 
@@ -349,7 +413,7 @@ $ hammurabi-cli remove-node 1
 ok
 ```
 
-Direkt nach `add-node` kann `members` den neuen Server noch als `learner` zeigen; Voter wird er, sobald er aufgeholt hat. `scripts/cluster.sh add 4` erledigt die ersten beiden Schritte in einem, `scripts/cluster.sh remove 1` entfernt den Server und hält ihn an (@kap-mitglieder-werkzeuge). Was zwischen `add-node` und „ok“ geschieht, zeigt @abb-admin-weg.
+Direkt nach `add-node` kann `members` den neuen Server noch als `learner` zeigen; Voter wird er, sobald er aufgeholt hat. Wer danach einen anderen Server entfernen will, wartet, bis `members` den neuen als `voter` zeigt. Solange er Learner ist, zählt er nicht, und wer Voter entfernt, während die neuen noch Learner sind, landet womöglich bei einem einzigen Voter, dessen Entfernung der Leader dann ablehnt (@kap-tests-chaos-mitglieder). `scripts/cluster.sh add 4` erledigt die ersten beiden Schritte in einem, `scripts/cluster.sh remove 1` entfernt den Server und hält ihn an (@kap-mitglieder-werkzeuge). Was zwischen `add-node` und „ok“ geschieht, zeigt @abb-admin-weg.
 
 #figure(
   sequenz(
@@ -433,7 +497,7 @@ Auch ein Leader, der sich selbst entfernt, antwortet noch. Sein Eintrag wird com
   optionen: [(a) Antworten, sobald der Eintrag angehängt ist. (b) Antworten, wenn er committed ist. (c) Bei `add_member` warten, bis der Server Voter ist.],
   wahl: [(b).],
   grund: [Mit (a) könnte ein neuer Leader den Eintrag noch abschneiden, und „ok“ wäre falsch gewesen. Mit (c) hinge die Antwort davon ab, wie schnell der neue Server aufholt; mit einem großen Snapshot dauert das länger als die Frist des Clients, und die Replica müsste sich Anfragen über eine zweite Änderung hinweg merken. Mit (b) behandelt die Replica eine Änderung wie einen Befehl: committed heißt sicher.],
-  preis: [Nach „ok“ ist ein neuer Server erst Learner. Wer wissen will, wann er mitzählt, fragt mit `members` nach, wie der Smoke-Test es tut.],
+  preis: [Nach „ok“ ist ein neuer Server erst Learner. Wer wissen will, wann er mitzählt, fragt mit `members` nach, wie der Smoke-Test es tut, und wer als Nächstes einen Server entfernen will, muss darauf warten (@kap-mitglieder-admin).],
 )
 
 === Im Host: Fremde und Adressen <kap-mitglieder-fremde>
@@ -484,21 +548,25 @@ Die Tests mit dem Tag `[membership]` prüfen das Fundament in `tests/unit/raft_m
 - Bootstrapping schreibt den Snapshot bei Index 0 einmal. Ein Neustart mit einer anderen oder ohne Bootstrap-Konfiguration behält die gespeicherte, und ein Speicher mit Term oder Einträgen wird nie gebootstrappt.
 - Ein Server ohne Bootstrap hat keine Mitglieder, beginnt keine Wahl und schreibt nichts, bis ein Leader ihm das Log bringt.
 - Ein Konfigurationseintrag gilt, sobald er angehängt ist. Das Kürzen nimmt ihn zurück, Eintrag für Eintrag, und ein Neustart findet dieselbe Konfiguration.
-- Ein Learner bekommt Einträge, zählt aber weder für Stimmen noch für Commits noch für Lesezugriffe. Eine Stimme von außerhalb der Konfiguration zählt nicht. Learner und Fremde beginnen nie eine Wahl.
+- Ein Learner bekommt Einträge, zählt aber weder für Stimmen noch für Commits noch für Lesezugriffe. Eine Stimme von außerhalb der Konfiguration zählt nicht. Learner und Server, die nie Mitglied waren, beginnen nie eine Wahl.
 - Ein Snapshot trägt die Konfiguration an seinem Index, auch nach einem Neustart. Ein Follower übernimmt sie mit dem Snapshot des Leaders; eine Nutzlast, deren Konfiguration sich nicht lesen lässt, lehnt er ab wie eine beschädigte.
 - Der Codec: Konfigurationen hin und zurück, auch leere und mit Learnern; Ids, die nicht aufsteigen, doppelt oder 0 sind; zu große Anzahlen; Konfigurationseinträge mit ungültigen Daten; die Nutzlast eines Snapshots.
 - Die Snapshot-Datei hält die Konfiguration, auch die bei Index 0. Eine wohlgeformte Datei mit Version 1, mit einem Term für Index 0 oder mit einer unlesbaren Konfiguration hält `load` an.
 - Jeder Grund, aus dem ein Leader eine Änderung ablehnt; eine gültige Änderung hängt genau einen Eintrag an, der sofort gilt.
 - Ein Learner wird befördert, sobald er den Commit-Index erreicht hat, und nicht vorher; ein zweiter wartet, bis die erste Beförderung committed ist.
 - Ein Leader, der sich entfernt, führt bis zum Commit weiter, ohne sich mitzuzählen, tritt dann zurück und beginnt nie wieder eine Wahl.
+- Regel 8: Ein früherer Voter, dessen Entfernung noch nicht committed ist, wirbt bei den Votern seiner neuesten Konfiguration; ein früherer Learner wirbt nie, und nach dem Commit wirbt keiner mehr. Das Beispiel aus @abb-regel8-logs mit zwei Knoten: Ohne Regel 8 bleibt S2 für immer Candidate; mit ihr gewinnt S1, committet seine Entfernung, tritt zurück, und S2 führt allein.
 - Leader und Follower ignorieren RequestVote, solange sie vom Leader hören; danach stimmt der Follower. Ein entfernter Server wirbt in immer höheren Terms, aber der Leader bleibt im Amt.
 - Das Beispiel aus @kap-mitglieder-2015 mit fünf Knoten, Nachricht für Nachricht zugestellt: Vor seinem No-op darf der neue Leader nichts ändern. Danach bekommt S1 in zwei Wahlen je nur die Stimme von S5, oder der No-op ersetzt seinen Konfigurationseintrag.
 - Admin-Anfragen in der Replica, mit dem Tag `[replica][membership]`: Ein Follower leitet weiter. `add_member` hängt einen Learner an und antwortet erst nach dem Commit. `get_members` antwortet erst, wenn eine Heartbeat-Runde den Leader bestätigt hat; ein isolierter Leader antwortet nicht, bis die Verbindung zurück ist. Nichts zu ändern ergibt „ok“ ohne neuen Eintrag, andere Adressen unter derselben Id ergeben `invalid_change`. Solange eine Änderung nicht committed ist, antwortet der Leader `change_in_progress`. Den letzten Voter zu entfernen ist ungültig. Ein Leader, der sich entfernt, bekommt „ok“, tritt zurück, und die übrigen wählen einen neuen.
 - Das Protokoll: Admin-Anfragen und Mitgliederlisten hin und zurück, feste Kodierungen der Version 2, ungültige Bytes an jeder Stelle und eine Anzahl von Mitgliedern, die mehr ankündigt, als Bytes folgen.
 - Mit echten Hosts, in `tests/integration/membership_tests.cpp`: Ein vierter Host tritt bei, holt auf und wird Voter. Host 1 wird entfernt und angehalten, Wiederholungen ändern nichts, und nachdem auch Host 2 angehalten ist, braucht jede Mehrheit den neuen Host 4. Eine Adresse, die der Host nicht lesen kann, ergibt `invalid_change`.
 - Der Smoke-Test nimmt Knoten 4 auf, der über den Snapshot des Leaders aufholt und Voter wird, entfernt Knoten 1 und startet danach den ganzen Cluster neu (@kap-netz).
+- In der Simulation (@kap-tests-mitglieder), mit dem Tag `[sim][membership]`: Ein Knoten, der später startet, wird aufgenommen, holt über einen Snapshot auf und wird Voter. Ein entfernter Follower wird angehalten, und die beiden übrigen arbeiten weiter. Ein entfernter Leader tritt zurück, und die übrigen wählen einen neuen. Ein entfernter Knoten, der von seiner Entfernung nichts mitbekommen hat, läuft weiter und wirbt in immer höheren Terms, aber der Leader bleibt Leader, im selben Term (Regel 6).
+- Der Invariantenprüfer sieht nach jedem Schritt in jedem Log nach, ob aufeinanderfolgende Konfigurationen sich in höchstens einem Voter unterscheiden (@tab-invarianten).
+- Der Chaos-Test `cluster: members change under chaos, and the history stays linearizable` nimmt Server auf und entfernt sie, während Netz und Knoten ausfallen, Snapshots entstehen und Clients arbeiten (@kap-tests-chaos-mitglieder). Der simulierte Admin und sein Verhalten bei Hinweisen, fehlenden Antworten und `change_in_progress` haben eigene Tests.
 
-Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfiguration. Wo ein Test einen Knoten auf vorbereitetem Speicher startet, legt er die erste Konfiguration selbst hinein (`bootstrapped({1, 2, 3})`), denn ein Speicher mit Term oder Einträgen wird nicht mehr gebootstrappt. Die Simulation bootstrappt jeden Knoten mit den Votern 1 bis $n$, bei jedem Start, wie `cluster.sh`.
+Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfiguration. Wo ein Test einen Knoten auf vorbereitetem Speicher startet, legt er die erste Konfiguration selbst hinein (`bootstrapped({1, 2, 3})`), denn ein Speicher mit Term oder Einträgen wird nicht mehr gebootstrappt. Die Simulation bootstrappt die Knoten, mit denen sie beginnt, mit den Votern 1 bis $n$, bei jedem Start, wie `cluster.sh start`; Knoten, die sie später startet, nie.
 
 #fragen(
   [Drei Server sollen zu fünf werden. Warum darf man nicht beide neuen Server in einem Schritt aufnehmen, wohl aber nacheinander?],
@@ -512,6 +580,8 @@ Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfigu
   [Warum reicht Regel 2 nicht, und was genau verhindert Regel 3 im Beispiel aus @abb-fehler-2015?],
   [In {1, 2, 3} soll ein neuer, leerer Server 4 dazukommen. Was geschähe, wenn er sofort Voter würde und Server 3 langsam ist?],
   [Warum tritt ein Leader, der sich selbst entfernt, nicht sofort zurück?],
+  [Im Beispiel aus @abb-regel8-logs: Warum gewinnt S2 nicht einfach allein, so wie am Ende von @abb-regel8-ablauf? Und warum kann S1 gewinnen, obwohl seine eigene Stimme nicht zählt?],
+  [Warum wirbt ein früherer Voter bis zum Commit um Stimmen, ein früherer Learner aber nie? Was kostet es, dass ein früherer Voter wirbt?],
   [Warum ignoriert ein Follower RequestVote nur, solange er vom Leader hört, und nicht immer, wenn er einen Leader kennt?],
   [Warum brauchen Admin-Anfragen keine Session? Was kann eine späte Wiederholung trotzdem anrichten?],
   [Warum beantwortet der Leader `get_members` erst nach einer Heartbeat-Runde? Und warum auch eine Änderung, die nichts zu ändern findet?],

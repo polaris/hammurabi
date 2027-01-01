@@ -24,6 +24,9 @@ struct invariant_violation : std::logic_error {
 struct log_view {
     raft::log_index snapshot_index = 0;
     raft::term_t snapshot_term = 0; // the term of the entry at snapshot_index
+    // The configuration at snapshot_index (step 11.4). Empty on a node that joined and has no snapshot yet; nullptr
+    // where a test builds a view without one.
+    const raft::configuration* snapshot_config = nullptr;
     std::span<const raft::log_entry> entries{};
 
     [[nodiscard]] raft::log_index last_index() const { return snapshot_index + entries.size(); }
@@ -45,6 +48,10 @@ public:
     // Checks Log Matching between the logs of nodes a and b, on the indexes both still hold.
     static void check_log_matching(raft::node_id a, const log_view& a_log, raft::node_id b, const log_view& b_log);
 
+    // Called by the cluster after each step, for each node that is up. Checks that consecutive configurations in the
+    // node's log, the snapshot's first, differ in at most one voter (section 5.14).
+    void check_configurations(raft::node_id id, const log_view& log);
+
     // How many committed entries of this kind the checker has seen, each index once.
     [[nodiscard]] std::size_t committed_count(raft::entry_kind kind) const;
 
@@ -64,6 +71,11 @@ private:
     };
 
     std::map<raft::log_index, handout> committed_;
+
+    // Configuration entries already checked against the configuration before them, by index and term. By Log
+    // Matching, every log that holds the same index and term has the same configurations up to there, so the check
+    // holds for it too.
+    std::map<std::pair<raft::log_index, raft::term_t>, raft::configuration> configurations_;
 };
 
 } // namespace hammurabi::sim

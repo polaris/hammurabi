@@ -137,11 +137,11 @@ failed `fsync`, nobody knows what is on disk).
 ## Tests
 
 ```sh
-ctest --preset conan-debug              # everything: about 300 tests, a few seconds
+ctest --preset conan-debug              # everything: 335 tests, a few seconds
 ctest --preset conan-debug -L chaos     # only the randomized fault-injection tests
 ctest --preset conan-debug -L integration
 HAMMURABI_SEED=7 ./build/Debug/tests/sim/sim_tests "[chaos]"   # replay one seed of the chaos tests
-HAMMURABI_SEEDS=1000 ./build/Debug/tests/sim/sim_tests "[chaos]" # a long run: seeds 1 to 1000 (about 7 minutes)
+HAMMURABI_SEEDS=1000 ./build/Debug/tests/sim/sim_tests "[chaos]" # a long run: seeds 1 to 1000 (about 9 minutes)
 scripts/smoke_test.sh                   # real processes, signals, the CLI and snapshots
 scripts/check.sh                        # formatting, build and all tests: run before pushing
 ```
@@ -151,10 +151,10 @@ scripts/check.sh                        # formatting, build and all tests: run b
 - **Unit tests** for the codec, the Raft node (every rule of the paper's Figure 2), the state machine, sessions,
   the replica and the file storage, including torn writes and corrupt files.
 - **Deterministic simulation** (`tests/sim`): whole clusters in one process, with a simulated network that loses,
-  duplicates, delays and reorders messages and splits the cluster, plus crashes and restarts. One seed reproduces
-  a run exactly.
+  duplicates, delays and reorders messages and splits the cluster, plus crashes and restarts, and a simulated
+  admin that adds and removes servers. One seed reproduces a run exactly.
 - **Invariants** checked after every step: Election Safety, Log Matching, Leader Completeness and State Machine
-  Safety.
+  Safety, and that consecutive configurations in every log differ in at most one voter.
 - **Linearizability checker:** simulated clients record every operation with its start and end; a search in the
   style of Wing & Gong checks that some order of the operations explains every answer. A deliberately broken read
   path (the leader answers from its own map) is caught; the real one passes.
@@ -205,15 +205,21 @@ hammurabi-cli ──TCP──▶ hammurabi-server
 - **Data directories of earlier versions cannot be read.** A log from before snapshots has no header, and a
   snapshot file from before configurations has version 1; the server says so and stops. Start the whole cluster
   again with empty data directories (`scripts/cluster.sh wipe`).
-- **No membership changes yet.** The members are stored as a configuration in the log, but nothing changes them
-  at runtime.
-- **Never delete the data directory of a single node.** It would come back as a new member that has forgotten its
-  votes and its log; Raft's safety depends on both. `scripts/cluster.sh wipe` deletes the whole cluster at once.
+- **One server at a time.** There is no joint consensus, so replacing a server takes two changes, and no
+  leadership transfer: a leader that removes itself leaves the cluster without a leader for an election timeout.
+  A configuration must fit into one log entry, which allows about 30 members with addresses like
+  `127.0.0.1:7001`. `add-node` answers once the new server is a learner; wait until `members` lists it as a voter
+  before removing another server, because a learner does not count yet.
+- **Never delete the data directory of a single node.** It would come back as a member that has forgotten its
+  votes and its log; Raft's safety depends on both. To replace a node, remove it and add a new one under a new id
+  (`scripts/cluster.sh remove` and `add`); `scripts/cluster.sh wipe` deletes the whole cluster at once.
 - **Bit rot is treated like a torn write.** A damaged record in the middle of the log cuts off everything after
   it, which can lose entries this node had confirmed. Telling the two apart needs more than a per-record checksum.
 - **Small values.** Key and value together are limited to 1 KiB, so that every command fits into one UDP datagram.
-- **No security.** A datagram is accepted only from the address that the configuration gives for the node it
-  claims to come from; that catches misconfiguration, not attackers.
+- **No security.** A datagram from a member is accepted only from the address that the configuration gives for
+  it; that catches some misconfiguration, not attackers. A server that is not a member, such as one that is
+  joining, is heard from any address, and there is no cluster id: a misconfigured server of another cluster whose
+  id is not a member here can disturb this one.
 
 ## History
 
