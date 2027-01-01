@@ -60,7 +60,7 @@ Der Compiler hält einen Teil dieser Ordnung durch: Bindet der Raft-Kern aus Ver
     [`src/<bibliothek>/`], [Implementierung, eine `CMakeLists.txt` pro Bibliothek],
     [`apps/server/`, `apps/cli/`], [die beiden Programme, je eine `main.cpp`],
     [`tests/unit/`, `tests/sim/`, `tests/integration/`], [die drei Test-Suiten (@kap-tests)],
-    [`fuzz/`], [der Fuzzer für die Decoder der Nachrichten und Log-Einträge],
+    [`fuzz/`], [der Fuzzer für die Decoder der Nachrichten, Log-Einträge und Snapshots],
     [`scripts/`], [`check.sh`, `cluster.sh`, `smoke_test.sh`],
     [`docs/`], [Plan, Architektur, dieses Handbuch, die Tour],
   ),
@@ -69,9 +69,9 @@ Der Compiler hält einen Teil dieser Ordnung durch: Bindet der Raft-Kern aus Ver
 
 == Der Kern reagiert nur: Sans-I/O
 
-Das Herz von hammurabi, `raft::node`, hat keine Sockets, keine Uhr, keine Threads und keine Dateien. Er kennt vier Eingaben und eine Ausgabe:
+Das Herz von hammurabi, `raft::node`, hat keine Sockets, keine Uhr, keine Threads und keine Dateien. Er kennt fünf Eingaben und eine Ausgabe:
 
-#auszug("include/hammurabi/raft/node.h", "class node {", zeilen: 12)
+#auszug("include/hammurabi/raft/node.h", "class node {", bis: "void compact(log_index up_to, std::vector<std::byte> state);")
 
 Was der Knoten zu sagen hat, sammelt er in einem `output`, den der Aufrufer abholt:
 
@@ -84,17 +84,19 @@ Was der Knoten zu sagen hat, sammelt er in einem `output`, den der Aufrufer abho
     spacing: (8mm, 4mm),
     node-stroke: 0.6pt,
     node-corner-radius: 3pt,
-    node((0, 0), [`tick()`], fill: hell(farbe.netz), stroke: farbe.netz, width: 30mm, name: <t>),
-    node((0, 1), [`receive(envelope)`], fill: hell(farbe.netz), stroke: farbe.netz, width: 30mm, name: <r>),
-    node((0, 2), [`propose(bytes)`], fill: hell(farbe.client), stroke: farbe.client, width: 30mm, name: <p>),
-    node((0, 3), [`request_read(id)`], fill: hell(farbe.client), stroke: farbe.client, width: 30mm, name: <q>),
-    node((1, 1.5), align(center)[*`raft::node`*\ #text(size: 7.5pt)[Terms, Stimmen, Log,\ Commit, Lese-Runden]], fill: hell(farbe.candidate), stroke: farbe.candidate, width: 34mm, height: 24mm, name: <n>),
-    node((2, 1.5), align(left)[*`take_output()`*\ #text(size: 7.5pt)[`messages`: zu senden\ `committed`: anzuwenden\ `reads_ready`: zu beantworten\ `reads_failed`: weiterzuleiten]], fill: hell(farbe.follower), stroke: farbe.follower, width: 42mm, name: <o>),
-    node((1, 3.6), [`storage`: `save_hard_state`, `append`, `truncate`], fill: hell(farbe.disk), stroke: farbe.disk, width: 58mm, name: <s>),
+    node((0, 0), [`tick()`], fill: hell(farbe.netz), stroke: farbe.netz, width: 38mm, name: <t>),
+    node((0, 1), [`receive(envelope)`], fill: hell(farbe.netz), stroke: farbe.netz, width: 38mm, name: <r>),
+    node((0, 2), [`compact(index, bytes)`], fill: hell(farbe.disk), stroke: farbe.disk, width: 38mm, name: <c>),
+    node((0, 3), [`propose(bytes)`], fill: hell(farbe.client), stroke: farbe.client, width: 38mm, name: <p>),
+    node((0, 4), [`request_read(id)`], fill: hell(farbe.client), stroke: farbe.client, width: 38mm, name: <q>),
+    node((1, 2), align(center)[*`raft::node`*\ #text(size: 7.5pt)[Terms, Stimmen, Log,\ Snapshot, Commit,\ Lese-Runden]], fill: hell(farbe.candidate), stroke: farbe.candidate, width: 34mm, height: 24mm, name: <n>),
+    node((2, 2), align(left)[*`take_output()`*\ #text(size: 7.5pt)[`messages`: zu senden\ `restore`: neu aufsetzen\ `committed`: anzuwenden\ `reads_ready`: zu beantworten\ `reads_failed`: weiterzuleiten]], fill: hell(farbe.follower), stroke: farbe.follower, width: 42mm, name: <o>),
+    node((1, 5.3), [`storage`: `save_hard_state`, `append`, `truncate`, `save_snapshot`], fill: hell(farbe.disk), stroke: farbe.disk, width: 70mm, name: <s>),
     edge(<t>, <n>, "-|>"),
     edge(<r>, <n>, "-|>"),
     edge(<p>, <n>, "-|>"),
     edge(<q>, <n>, "-|>"),
+    edge(<c>, <n>, "-|>"),
     edge(<n>, <o>, "-|>"),
     edge(<n>, <s>, "-|>", [synchron, vor jeder Antwort], label-side: left),
   )
@@ -108,7 +110,7 @@ Wer den Knoten antreibt, ist ihm gleich. Es gibt drei Treiber: die Unit-Tests, d
   [Ein Raft-Kern ohne I/O],
   lage: [Der Code von 2019 verflocht Raft-Regeln, Threads, Sockets und Zeit. Für Raft gab es keinen einzigen Test. Jeder hätte echte Sockets öffnen und echte Zeit abwarten müssen, und sein Ausgang hätte vom Scheduling der Threads abgehangen.],
   optionen: [Ein Knoten mit eigenen Threads und Sockets; ein Knoten, dem man Schnittstellen für Netz und Uhr hereinreicht; ein Knoten, der nur auf Aufrufe reagiert und Ergebnisse als Daten zurückgibt.],
-  wahl: [Der Knoten reagiert nur. Eingaben sind `tick`, `receive`, `propose` und `request_read`, die Ausgabe holt `take_output` ab.],
+  wahl: [Der Knoten reagiert nur. Eingaben sind `tick`, `receive`, `propose`, `request_read` und `compact`, die Ausgabe holt `take_output` ab.],
   grund: [Ein Test bestimmt jedes einzelne Ereignis und seine Reihenfolge. Es gibt kein Schlafen, keine Ports und keine Zufälle durch Scheduling. Erst das macht die deterministische Simulation möglich: Tausende Fehlerfälle pro Sekunde, jeder aus einem Seed wiederholbar. etcd/raft und TigerBeetle sind genauso gebaut @etcdraft.],
   preis: [Jemand muss den Knoten antreiben. Der Host übernimmt das, und er muss die Ausgabe nach jedem Ereignis abholen. Vergisst er es, bleiben Nachrichten liegen.],
 )

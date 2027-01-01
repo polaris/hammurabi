@@ -16,7 +16,7 @@ Fehler in einem verteilten System brauchen meist eine seltene Reihenfolge von Er
     [Simulation], [59], [Ein ganzer Cluster in einem Prozess, mit Netzfehlern und Abstürzen: Invarianten, Clients, Linearisierbarkeit.], [`tests/sim/`],
     [Integration], [16], [Echte Sockets auf `localhost`: UDP-Transport, Frames, Host und Client.], [`tests/integration/`],
     [Smoke-Test], [Skript], [Echte Prozesse, echte Signale, die echte Kommandozeile (@kap-netz).], [`scripts/`],
-    [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten und Log-Einträge mit Millionen zufälliger Eingaben.], [`fuzz/`],
+    [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten, Log-Einträge und Snapshots mit Millionen zufälliger Eingaben.], [`fuzz/`],
   ),
   caption: [Die Testebenen. Die 237 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
 ) <tab-testebenen>
@@ -222,7 +222,7 @@ Drei Tests werfen alles zusammen, was schiefgehen kann:
 
 Ein Chaos-Lauf besteht aus *Epochen* von 50 bis 300 Ticks. Eine Epoche ist lang genug für Wahlen; ein Fehler, der nur einen Tick dauerte, würde Raft kaum stören. Zu Beginn jeder Epoche würfelt der Test eine neue Lage aus:
 
-#auszug("tests/sim/sim_tests.cpp", "void apply_random_faults(", zeilen: 24)
+#auszug("tests/sim/sim_tests.cpp", "void apply_random_faults(")
 
 Ein Drittel der Epochen hat keine Teilung, damit zwischendurch auch Leader gewählt werden können. Die Verzögerung bleibt weit unter dem Wahl-Timeout von mindestens 15 Ticks. Der Linearisierbarkeits-Test stört zusätzlich das Client-Netz, und in jeder Epoche kann ein Knoten abstürzen oder ein abgestürzter neu starten, aber nie so viele, dass die Mehrheit fehlt:
 
@@ -299,11 +299,11 @@ Die Integrationstests verwenden echte Sockets auf `localhost`. `test_cluster` st
 
 Die Decoder sind der einzige Code, der Bytes von außen liest: Datagramme anderer Server, Frames von Clients, Einträge aus der Log-Datei. Ein *Fuzzer* füttert sie mit Millionen von Eingaben. Nur `decode_hard_state` fehlt: 22 Byte fester Länge mit CRC, die nur der Server selbst schreibt. libFuzzer misst dabei, welche Zweige eine Eingabe erreicht, und verändert bevorzugt die Eingaben, die neuen Code erreicht haben. So arbeitet er sich in die Tiefe der Decoder vor.
 
-#auszug("fuzz/decode_fuzzer.cpp", "template<typename Decode, typename Encode>", zeilen: 22)
+#auszug("fuzz/decode_fuzzer.cpp", "template<typename Decode, typename Encode>", bis: ("extern \"C\" int LLVMFuzzerTestOneInput(", "}"))
 
 Zwei Dinge machen aus einer Eingabe einen Fund. Erstens die Sanitizer: AddressSanitizer bricht bei jedem Zugriff außerhalb eines Puffers ab, UndefinedBehaviorSanitizer bei undefiniertem Verhalten wie dem Überlauf einer vorzeichenbehafteten Zahl. Zweitens die Probe in `check_round_trip`: Was sich dekodieren lässt, muss beim Kodieren wieder genau dieselben Bytes ergeben. Sonst nähme der Decoder zwei Schreibweisen derselben Nachricht an oder überginge Bytes.
 
-- Die Startmenge an Eingaben erzeugt `make_corpus`: eine gültige Kodierung jeder Nachrichtenart, 23 Dateien.
+- Die Startmenge an Eingaben erzeugt `make_corpus`: eine gültige Kodierung jeder Nachrichtenart und zwei Snapshots der Zustandsmaschine, 25 Dateien.
 - Mit `HAMMURABI_FUZZ` bekommen auch die Bibliotheken `-fsanitize=fuzzer-no-link`. Sonst sähe libFuzzer nur die Zweige der kleinen Fuzzer-Datei, nicht die in den Decodern, und könnte nicht steuern.
 - 60 Sekunden ergaben lokal 2,7 Millionen Eingaben, etwa 45 000 pro Sekunde, ohne Absturz.
 - Als Gegenprobe wurde ein Fehler eingebaut: Ein Wahrheitswert-Byte ungleich 1 galt als `false`. Nach etwa einer Sekunde fand der Fuzzer die vier Bytes `01 01 02 02`. Darin steht eine 2 für ein optionales Feld; sie wird zu „fehlt“ dekodiert und als 0 zurückkodiert, und die Probe schlägt fehl.

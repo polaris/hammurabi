@@ -219,7 +219,7 @@ Ein Lesezugriff kommt über `request_read` herein. Vor dem ersten Commit des Ter
 
 Fertige Lesezugriffe gibt `take_output` heraus, *nach* den committeten Einträgen. Die Lesezugriffe liegen in Ankunftsreihenfolge in einer `std::deque`; Runden und Read-Indexe wachsen entlang dieser Folge. Der erste, der noch nicht fertig ist, hält deshalb alle späteren auf:
 
-#auszug("src/raft/node.cpp", "if (auto* leader = std::get_if<leader_state>(&role_)) {", nach: "output node::take_output() {", zeilen: 9)
+#auszug("src/raft/node.cpp", "if (auto* leader = std::get_if<leader_state>(&role_)) {", nach: "output node::take_output() {")
 
 Die Reihenfolge in der Ausgabe ist Teil des Vertrags zwischen Knoten und Replica: Die Replica wendet erst die Einträge an und beantwortet dann die Lesezugriffe (@kap-replica). Tritt der Leader zurück, landen alle wartenden Lesezugriffe in `reads_failed` (`fail_reads`, aufgerufen in `become_follower`), und die Replica schickt die Clients zum neuen Leader.
 

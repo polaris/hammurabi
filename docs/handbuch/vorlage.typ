@@ -144,18 +144,22 @@
   ]
 }
 
-// Questions at the end of a chapter, with a pointer to the answers
-// (section <antworten-N> in the chapter with the answers).
+// Questions at the end of a chapter, with a pointer to the answers: the section <antworten-LABEL> in the chapter
+// with the answers, where LABEL is this chapter's label. Labels, not numbers: a new chapter moves the numbers.
 #let fragen(..items) = {
   heading(level: 2, numbering: none, outlined: false)[Verständnisfragen]
   enum(..items)
   context {
-    let ziel = label("antworten-" + str(counter(heading).get().first()))
+    let kapitel = query(selector(heading.where(level: 1)).before(here())).last()
+    let ziel = label("antworten-" + str(kapitel.label))
     if query(ziel).len() > 0 {
       block(above: 0.8em, text(size: 9pt, fill: luma(80))[Antworten in #ref(ziel).])
     }
   }
 }
+
+// The number of the chapter with this label, for tables that point to chapters: #knr(<kap-wahl>) gives 3.
+#let knr(ziel) = context str(counter(heading).at(query(ziel).first().location()).first())
 
 // Small label inside diagrams.
 #let klein(body) = text(size: 8pt, body)
@@ -172,7 +176,10 @@
 //
 //   von:    text in the first line (its first occurrence, after `nach` if given)
 //   bis:    text in the last line, searched from the first line on; without it the range ends at the closing brace
-//           on the indentation of the first line ("}" or "};"), so a function, struct or class comes out whole
+//           on the indentation of the first line ("}" or "};"), so a function, struct or class comes out whole.
+//           An array of markers is searched one after the other, each after the previous one; the marker "}" is the
+//           closing brace of the block that starts on the previous one's line. ("struct b {", "}") ends a range
+//           of several structs with the whole of struct b.
 //   zeilen: alternatively, the number of lines
 //
 // A marker that is not found stops the build: the handbook never points to code that no longer exists.
@@ -192,9 +199,23 @@
   if zeilen != none {
     j = i + zeilen - 1
   } else if bis != none {
-    let k = alle.slice(i).position(z => z.contains(bis))
-    assert(k != none, message: pfad + ": end not found: " + bis)
-    j = i + k
+    let marken = if type(bis) == array { bis } else { (bis,) }
+    let k = none
+    for m in marken {
+      if k != none and m == "}" {
+        let einzug = alle.at(k).len() - alle.at(k).trim(at: start).len()
+        let schluss = alle.at(k).slice(0, einzug)
+        let d = alle.slice(k + 1).position(z => z == schluss + "}" or z == schluss + "};")
+        assert(d != none, message: pfad + ": closing brace not found after: " + alle.at(k))
+        k = k + 1 + d
+      } else {
+        let ab2 = if k == none { i } else { k + 1 }
+        let d = alle.slice(ab2).position(z => z.contains(m))
+        assert(d != none, message: pfad + ": end not found: " + m)
+        k = ab2 + d
+      }
+    }
+    j = k
   } else {
     let einzug = alle.at(i).len() - alle.at(i).trim(at: start).len()
     let schluss = alle.at(i).slice(0, einzug)

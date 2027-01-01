@@ -3061,6 +3061,17 @@ snapshot.
 - A leader cannot send entries a follower needs if they are compacted. Until step 10.3 it sends nothing then;
   only tests compact in this step.
 
+**Changes while building it:**
+- `struct snapshot` lives in `raft/types.h`, next to `log_entry`, not in `node.h`: `raft/format.h` gives it a
+  formatter for logs and test output, and that header knows only the types and the messages.
+- In `handle(append_entries)` the snapshot needs three small changes: a `prev_log_index` inside the snapshot
+  passes the consistency check, the loop that skips known entries also skips every index up to the snapshot,
+  and `last_verified` is at least the snapshot's index.
+- `file_storage::save_snapshot` throws `std::logic_error` until step 10.5. Nothing compacts a node on
+  `file_storage` before then.
+- The new tests got their own file, `tests/unit/raft_snapshot_tests.cpp`. The helpers it shares with
+  `raft_node_tests.cpp` (building nodes, electing, delivering) moved to `tests/unit/raft_test_helpers.h`.
+
 **Check:** `[snapshot]` tests on the node:
 - `compact` drops the prefix, keeps the suffix and persists both (`memory_storage::load` shows them).
 - `term_at` at the boundary; a proposal after compaction gets the next index.

@@ -11,7 +11,7 @@ Die Kapitel 3 bis 5 haben die Funktionen des Kerns dort gezeigt, wo sie im Verfa
   table(
     columns: (2.2fr, 3fr, 0.6fr),
     table.header[Datei][Inhalt][Zeilen],
-    [`include/hammurabi/raft/types.h`], [`node_id`, `term_t`, `log_index`, `log_entry`], [#umfang("include/hammurabi/raft/types.h")],
+    [`include/hammurabi/raft/types.h`], [`node_id`, `term_t`, `log_index`, `log_entry`, `snapshot`], [#umfang("include/hammurabi/raft/types.h")],
     [`include/hammurabi/raft/messages.h`], [die vier Nachrichten, `message` als `std::variant`, `envelope`], [#umfang("include/hammurabi/raft/messages.h")],
     [`include/hammurabi/raft/node.h`], [`config`, `hard_state`, `storage`, `memory_storage`, `output`, `node`], [#umfang("include/hammurabi/raft/node.h")],
     [`src/raft/node.cpp`], [die ganze Logik von Raft], [#umfang(node-cpp)],
@@ -35,14 +35,15 @@ Drei Gewohnheiten ziehen sich durch den ganzen Code:
 
 == Der Zustand eines Knotens
 
-#auszug("include/hammurabi/raft/node.h", "config cfg_;", zeilen: 12)
+#auszug("include/hammurabi/raft/node.h", "config cfg_;", bis: "output out_;")
 
 #figure(
   table(
     columns: (1.3fr, 0.9fr, 3fr),
     table.header[Feld][Art][Bedeutung],
     [`hard_`], [persistent], [aktueller Term und Stimme; geschrieben über `save_hard_state`],
-    [`log_`], [persistent], [das Log; Eintrag _i_ an `log_[i - 1]`; geschrieben über `append` und `truncate`],
+    [`snapshot_`], [persistent], [der Snapshot: Index, Term und Bytes; geschrieben über `save_snapshot` (@kap-snapshots)],
+    [`log_`], [persistent], [die Einträge nach dem Snapshot; Eintrag _i_ an `log_[i - s - 1]`, _s_ der Index des Snapshots; geschrieben über `append` und `truncate`],
     [`commit_index_`], [flüchtig], [höchster bekannter committeter Index; wächst nur],
     [`handed_out_`], [flüchtig], [bis wohin `take_output` Einträge herausgegeben hat; im Papier `lastApplied`],
     [`role_`], [flüchtig], [Follower, Candidate oder Leader, jeweils mit eigenen Daten (@kap-wahl)],
@@ -54,7 +55,7 @@ Drei Gewohnheiten ziehen sich durch den ganzen Code:
   caption: [Was ein Knoten im Speicher hält. Persistent ist nur, was Raft verlangt (@kap-sicherheit); alles andere baut ein Neustart neu auf.],
 ) <tab-knoten-zustand>
 
-Der Konstruktor lädt den persistenten Zustand und zieht die erste Election Timeout. Jeder Knoten beginnt als Follower, ohne bekannten Leader:
+Der Konstruktor lädt den persistenten Zustand und zieht die erste Election Timeout. Jeder Knoten beginnt als Follower, ohne bekannten Leader. Gibt es einen Snapshot, beginnen `commit_index_` und `handed_out_` bei seinem Index, und der Snapshot wartet in `out_` auf das erste `take_output` (@kap-snapshots-kern):
 
 #auszug("src/raft/node.cpp", "node::node(config cfg, storage* store)")
 
@@ -66,26 +67,27 @@ Jede öffentliche Eingabe läuft vollständig durch, ohne zu warten: Sie liest u
   table(
     columns: (2.2fr, 0.8fr, 3fr, 0.8fr),
     table.header[Funktion][Zeile][Aufgabe][Kapitel],
-    [`tick`], [#zeile(node-cpp, "void node::tick() {")], [Heartbeat fällig? Election Timeout abgelaufen?], [3],
-    [`receive`], [#zeile(node-cpp, "void node::receive(const envelope& env) {")], [Term vergleichen, dann `reject_stale` oder `handle`], [3],
-    [`reject_stale` (4×)], [#zeile(node-cpp, "void node::reject_stale(")], [Nachricht aus altem Term: „nein“ oder verwerfen], [3],
-    [`handle(request_vote)`], [#zeile(node-cpp, "void node::handle(node_id from, const request_vote& m) {")], [Stimme vergeben oder nicht], [3],
-    [`handle(request_vote_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const request_vote_reply& m) {")], [Stimme zählen], [3],
-    [`handle(append_entries)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries& m) {")], [Konsistenzprüfung, anhängen, Commit übernehmen], [4],
-    [`truncate_log_from`, `append_to_log`], [#zeile(node-cpp, "void node::truncate_log_from(")–#ende(node-cpp, "void node::append_to_log(")], [Log ändern: erst über `storage_` auf die Platte, dann im Speicher], [4],
-    [`advance_commit_index`], [#zeile(node-cpp, "void node::advance_commit_index(")], [Commit-Index übernehmen; er sinkt nie], [4],
-    [`handle(append_entries_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries_reply& m) {")], [`match_index`, `next_index`, Runden], [4, 6],
-    [`maybe_advance_commit`], [#zeile(node-cpp, "void node::maybe_advance_commit() {")], [Commit-Regel mit sortierten `match_index`], [4],
-    [`request_read`, `start_reads`, `confirmed`, `fail_reads`], [#zeile(node-cpp, "node::request_read(read_id id) {")–#ende(node-cpp, "void node::fail_reads() {")], [ReadIndex], [6],
-    [`propose`], [#zeile(node-cpp, "node::propose(std::vector<std::byte> command) {")], [Befehl anhängen und verteilen], [4],
-    [`send_append_entries`, `broadcast_append_entries`], [#zeile(node-cpp, "void node::send_append_entries(node_id peer) {")–#ende(node-cpp, "void node::broadcast_append_entries() {")], [Stapel bauen und senden], [4],
-    [`take_output`], [#zeile(node-cpp, "output node::take_output() {")], [Ausgabe herausgeben], [8],
-    [`adopt_term`, `become_follower`, `become_candidate`, `become_leader_if_won`, `become_leader`], [#zeile(node-cpp, "void node::adopt_term(term_t term) {")–#ende(node-cpp, "void node::become_leader() {")], [Rollenwechsel], [3, 8],
-    [`reset_election_timer`], [#zeile(node-cpp, "void node::reset_election_timer() {")], [neue zufällige Timeout], [3],
-    [`send`], [#zeile(node-cpp, "void node::send(node_id to, message msg) {")], [Nachricht in `out_` legen], [8],
-    [`term_at`], [#zeile(node-cpp, "term_t node::term_at(log_index index) const {")], [Term an einem Index, 0 für Index 0], [4],
+    [`tick`], [#zeile(node-cpp, "void node::tick() {")], [Heartbeat fällig? Election Timeout abgelaufen?], [#knr(<kap-wahl>)],
+    [`receive`], [#zeile(node-cpp, "void node::receive(const envelope& env) {")], [Term vergleichen, dann `reject_stale` oder `handle`], [#knr(<kap-wahl>)],
+    [`reject_stale` (4×)], [#zeile(node-cpp, "void node::reject_stale(")], [Nachricht aus altem Term: „nein“ oder verwerfen], [#knr(<kap-wahl>)],
+    [`handle(request_vote)`], [#zeile(node-cpp, "void node::handle(node_id from, const request_vote& m) {")], [Stimme vergeben oder nicht], [#knr(<kap-wahl>)],
+    [`handle(request_vote_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const request_vote_reply& m) {")], [Stimme zählen], [#knr(<kap-wahl>)],
+    [`handle(append_entries)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries& m) {")], [Konsistenzprüfung, anhängen, Commit übernehmen], [#knr(<kap-log>)],
+    [`truncate_log_from`, `append_to_log`], [#zeile(node-cpp, "void node::truncate_log_from(")–#ende(node-cpp, "void node::append_to_log(")], [Log ändern: erst über `storage_` auf die Platte, dann im Speicher], [#knr(<kap-log>)],
+    [`advance_commit_index`], [#zeile(node-cpp, "void node::advance_commit_index(")], [Commit-Index übernehmen; er sinkt nie], [#knr(<kap-log>)],
+    [`handle(append_entries_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries_reply& m) {")], [`match_index`, `next_index`, Runden], [#knr(<kap-log>), #knr(<kap-clients>)],
+    [`maybe_advance_commit`], [#zeile(node-cpp, "void node::maybe_advance_commit() {")], [Commit-Regel mit sortierten `match_index`], [#knr(<kap-log>)],
+    [`request_read`, `start_reads`, `confirmed`, `fail_reads`], [#zeile(node-cpp, "node::request_read(read_id id) {")–#ende(node-cpp, "void node::fail_reads() {")], [ReadIndex], [#knr(<kap-clients>)],
+    [`propose`], [#zeile(node-cpp, "node::propose(std::vector<std::byte> command) {")], [Befehl anhängen und verteilen], [#knr(<kap-log>)],
+    [`send_append_entries`, `broadcast_append_entries`], [#zeile(node-cpp, "void node::send_append_entries(node_id peer) {")–#ende(node-cpp, "void node::broadcast_append_entries() {")], [Stapel bauen und senden], [#knr(<kap-log>)],
+    [`take_output`], [#zeile(node-cpp, "output node::take_output() {")], [Ausgabe herausgeben], [#knr(<kap-kern>)],
+    [`compact`], [#zeile(node-cpp, "void node::compact(")], [Anfang des Logs durch einen Snapshot ersetzen], [#knr(<kap-snapshots>)],
+    [`adopt_term`, `become_follower`, `become_candidate`, `become_leader_if_won`, `become_leader`], [#zeile(node-cpp, "void node::adopt_term(term_t term) {")–#ende(node-cpp, "void node::become_leader() {")], [Rollenwechsel], [#knr(<kap-wahl>), #knr(<kap-kern>)],
+    [`reset_election_timer`], [#zeile(node-cpp, "void node::reset_election_timer() {")], [neue zufällige Timeout], [#knr(<kap-wahl>)],
+    [`send`], [#zeile(node-cpp, "void node::send(node_id to, message msg) {")], [Nachricht in `out_` legen], [#knr(<kap-kern>)],
+    [`term_at`], [#zeile(node-cpp, "term_t node::term_at(log_index index) const {")], [Term an einem Index; an der Grenze der des Snapshots], [#knr(<kap-log>), #knr(<kap-snapshots>)],
   ),
-  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen #zeile(node-cpp, "role node::current_role() const {")–#ende(node-cpp, "std::span<const log_entry> node::log() const {")) und `memory_storage` (Zeilen #zeile(node-cpp, "memory_storage::memory_storage(")–#ende(node-cpp, "void memory_storage::truncate(")).],
+  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen #zeile(node-cpp, "role node::current_role() const {")–#ende(node-cpp, "std::span<const log_entry> node::log() const {")) und `memory_storage` (Zeilen #zeile(node-cpp, "memory_storage::memory_storage(")–#ende(node-cpp, "void memory_storage::save_snapshot(")).],
 ) <tab-funktionen>
 
 Die Überladungen von `handle` und `reject_stale` gehören zum Muster von `receive` (@kap-wahl): `std::visit` packt die Nachricht aus, und der Compiler wählt die passende Überladung. Kommt eine fünfte Nachrichtenart hinzu, übersetzt der Code erst, wenn es für sie ein `handle` und ein `reject_stale` gibt.
@@ -116,7 +118,7 @@ Die Reihenfolge ist Absicht: `fail_reads()` braucht den Leader-Zustand noch, als
 
 #auszug("src/raft/node.cpp", "output node::take_output() {")
 
-- *Zeile #zeile(node-cpp, "assert(", nach: "output node::take_output() {")* prüft die Ordnung der drei Zähler: Herausgegeben wird nur Committetes, und committed ist nur, was im Log steht.
+- *Zeile #zeile(node-cpp, "assert(", nach: "output node::take_output() {")* prüft die Ordnung der vier Zähler: Der Snapshot enthält nur Herausgegebenes, herausgegeben wird nur Committetes, und committed ist nur, was im Log steht.
 - *Zeilen #zeilen(node-cpp, "const auto fresh =", bis: "handed_out_ = commit_index_;")* geben die neu committeten Einträge mit ihrem Index heraus. `std::views::zip` läuft dabei im Gleichschritt über `iota(handed_out_ + 1)` und den Ausschnitt des Logs.
 - *Zeilen #zeilen(node-cpp, "if (auto* leader = std::get_if<leader_state>(&role_)) {", nach: "output node::take_output() {")* geben bestätigte Lesezugriffe frei, deren Read-Index erreicht ist (@kap-clients-readindex).
 - *Zeile #zeile(node-cpp, "return std::exchange(out_, {});")* gibt `out_` zurück und hinterlässt einen leeren Puffer. `std::exchange` erledigt beides in einem Ausdruck.
@@ -131,9 +133,11 @@ Der Kern prüft seine wichtigsten Annahmen mit `assert`. Alle Tests laufen im De
     table.header[Stelle][Prüfung][Was sie bedeutet],
     [Konstruktor], [`election_timeout_ticks > 0`, `storage_ != nullptr`], [Konfiguration und Speicher sind brauchbar],
     [`handle(append_entries)`], [der Knoten ist kein Leader], [Election Safety: kein zweiter Leader im selben Term; zugleich Leader Append-Only],
-    [`truncate_log_from`], [`index >= 1`], [Index 0 ist kein Eintrag],
+    [`truncate_log_from`], [`index > snapshot_.last_index`], [der Snapshot hält committete Einträge, und die weichen nie ab],
     [`send_append_entries`], [`next_index <= last_log_index() + 1`], [der Leader schickt nichts hinter seinem Log-Ende],
-    [`take_output`], [`handed_out_ <= commit_index_ <= last_log_index()`], [die drei Zähler sind geordnet],
+    [`take_output`], [`snapshot_.last_index <= handed_out_ <= commit_index_ <= last_log_index()`], [die vier Zähler sind geordnet],
+    [`compact`], [`snapshot_.last_index < up_to <= handed_out_`], [kompaktiert wird nur Herausgegebenes, und nur vorwärts],
+    [`term_at`], [`snapshot_.last_index <= index <= last_log_index()`], [unter dem Snapshot gibt es keine Terms mehr],
     [`adopt_term`], [`term > hard_.term`], [Terms wachsen nur],
   ),
   caption: [Die `assert`s in `node.cpp`. Sie prüfen Programmierfehler, keine Eingaben. Der Codec prüft nur die Form einer Nachricht; dass ihr Inhalt stimmt, setzt Raft voraus, denn kein Server lügt (@tab-fehlermodell).],
@@ -143,7 +147,7 @@ Der Kern prüft seine wichtigsten Annahmen mit `assert`. Alle Tests laufen im De
 
 Für Tests gibt es eine Speicherschnittstelle im Arbeitsspeicher. Sie ist so einfach, dass sie offensichtlich richtig ist:
 
-#auszug("src/raft/node.cpp", "memory_storage::memory_storage(persistent_state initial)", zeilen: 17)
+#auszug("src/raft/node.cpp", "memory_storage::memory_storage(persistent_state initial)", bis: ("void memory_storage::save_snapshot(", "}"))
 
 In der Simulation lebt eine `memory_storage` länger als ihr Knoten. Ein „Absturz“ zerstört den Knoten mit allem Flüchtigen; der „Neustart“ baut einen neuen Knoten auf derselben `memory_storage`. Das bildet eine perfekte Platte nach und erlaubt Tausende Neustarts pro Sekunde (@kap-tests).
 

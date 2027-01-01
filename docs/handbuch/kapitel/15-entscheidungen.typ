@@ -10,7 +10,7 @@ Die Kapitel davor begründen jede Entscheidung dort, wo sie wirkt. Dieses Kapite
 
 #figure(
   table(
-    columns: (2.1fr, 1.5fr, 3.6fr, 0.9fr),
+    columns: (2fr, 1.5fr, 3.4fr, 1.2fr),
     table.header[Frage][Gewählt][Weil][Mehr in],
     gruppe[Algorithmus],
     [Welcher Konsens-Algorithmus?], [Raft], [verständlich, vollständig beschrieben (Abbildung 2 des Papers) und erprobt], [@kap-grundlagen],
@@ -20,7 +20,7 @@ Die Kapitel davor begründen jede Entscheidung dort, wo sie wirkt. Dieses Kapite
     [Wie viel schickt eine AppendEntries-Nachricht?], [bis 1300 Byte Einträge], [passt in ein Datagramm ohne Fragmentierung], [@kap-log],
     [Wie werden Wiederholungen sicher?], [Sessions, angemeldet über das Log], [jede Nummer wirkt höchstens einmal; die Client-ID ist eindeutig, ohne Zufall], [@kap-clients],
     [Wie wird linearisierbar gelesen?], [ReadIndex], [kein Eintrag im Log, keine Annahme über Uhren], [@kap-clients-readindex],
-    [Was fehlt bewusst?], [Snapshots, Mitgliedschaftsänderungen, PreVote], [für das Ziel nicht nötig; jedes wäre ein eigenes Projekt], [@kap-grenzen],
+    [Was fehlt bewusst?], [Snapshots, Mitgliedschafts-?änderungen, PreVote], [für das Ziel nicht nötig; jedes wäre ein eigenes Projekt], [@kap-grenzen],
     gruppe[Architektur],
     [Wo steckt die Raft-Logik?], [Kern ohne I/O], [derselbe Code läuft im Host, im Unit-Test und in der Simulation], [@kap-architektur],
     [Wie werden Rollen dargestellt?], [`std::variant`], [jede Rolle hat genau ihre Daten; ein Wechsel ist eine Zuweisung, kein Objekt löscht sich selbst], [@kap-wahl],

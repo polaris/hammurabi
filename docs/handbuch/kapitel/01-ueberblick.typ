@@ -117,7 +117,7 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
 
 Der Produktionscode umfasst damit gut 4000 Zeilen, die Tests sind mit über 7000 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
 
-Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 237 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
+Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 252 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
 
 == Wie dieses Handbuch aufgebaut ist
 
@@ -125,17 +125,18 @@ Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft 
   table(
     columns: (auto, 1fr),
     table.header[Kapitel][Inhalt],
-    [2], [Das Problem: Replikation, Konsens, Mehrheiten, das Fehlermodell],
-    [3–5], [Raft im Detail: Wahl, Log-Replikation, Sicherheit und Persistenz],
-    [6], [Clients: Sessions gegen doppelte Ausführung, linearisierbares Lesen],
-    [7], [Architektur: Schichten, Sans-I/O, ein Thread, Fehlerbehandlung],
-    [8–11], [Der Code: Raft-Kern, Replica und Formate, Persistenz, Netz und Programme],
-    [12], [Wie das alles getestet ist],
-    [13–14], [Alle Entscheidungen auf einen Blick; Grenzen und Ausblick],
-    [15], [Antworten auf die Verständnisfragen der Kapitel],
+    [#knr(<kap-grundlagen>)], [Das Problem: Replikation, Konsens, Mehrheiten, das Fehlermodell],
+    [#knr(<kap-wahl>)–#knr(<kap-sicherheit>)], [Raft im Detail: Wahl, Log-Replikation, Sicherheit und Persistenz],
+    [#knr(<kap-clients>)], [Clients: Sessions gegen doppelte Ausführung, linearisierbares Lesen],
+    [#knr(<kap-architektur>)], [Architektur: Schichten, Sans-I/O, ein Thread, Fehlerbehandlung],
+    [#knr(<kap-kern>)–#knr(<kap-netz>)], [Der Code: Raft-Kern, Replica und Formate, Persistenz, Netz und Programme],
+    [#knr(<kap-tests>)], [Wie das alles getestet ist],
+    [#knr(<kap-snapshots>)], [Snapshots: das Log begrenzen und Snapshots verschicken],
+    [#knr(<kap-entscheidungen>)–#knr(<kap-grenzen>)], [Alle Entscheidungen auf einen Blick; Grenzen und Ausblick],
+    [#knr(<kap-antworten>)], [Antworten auf die Verständnisfragen der Kapitel],
     [A–B], [Alle Formate byte-genau; Glossar],
   ),
-  caption: [Lesepfad. Wer Raft schon kennt, kann nach Kapitel 2 direkt mit Kapitel 6 weitermachen.],
+  caption: [Lesepfad. Wer Raft schon kennt, kann nach @kap-grundlagen direkt mit @kap-clients weitermachen.],
 )
 
 Einige Konventionen gelten im ganzen Buch:

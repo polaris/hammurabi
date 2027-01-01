@@ -196,4 +196,8 @@ void file_storage::truncate(raft::log_index first_removed) {
     end_ = offset;
 }
 
+void file_storage::save_snapshot(const raft::snapshot& /*s*/) {
+    throw std::logic_error("file_storage: snapshots are not stored on disk yet (step 10.5)");
+}
+
 } // namespace hammurabi::storage

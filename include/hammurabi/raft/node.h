@@ -4,6 +4,7 @@
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <expected>
@@ -34,7 +35,8 @@ struct hard_state {
 
 struct persistent_state {
     hard_state hard{};
-    std::vector<log_entry> log{};
+    snapshot snap{};
+    std::vector<log_entry> log{}; // the entries after snap.last_index
 };
 
 class storage {
@@ -50,6 +52,9 @@ public:
     virtual void save_hard_state(const hard_state& state) = 0;   // term + vote
     virtual void append(std::span<const log_entry> entries) = 0; // after the current last entry
     virtual void truncate(log_index first_removed) = 0;          // remove this entry and all after it
+    // Stores s durably, replacing the previous snapshot, and only then removes the entries up to s.last_index. Later
+    // entries stay. s.last_index is higher than the previous snapshot's.
+    virtual void save_snapshot(const snapshot& s) = 0;
 };
 
 class memory_storage final : public storage {
@@ -61,6 +66,7 @@ public:
     void save_hard_state(const hard_state& state) override;   // term + vote
     void append(std::span<const log_entry> entries) override; // after the current last entry
     void truncate(log_index first_removed) override;          // remove this entry and all after it
+    void save_snapshot(const snapshot& s) override;           // then remove the entries it covers
 
 private:
     persistent_state state_;
@@ -78,6 +84,10 @@ using read_id = std::uint64_t; // chosen by the caller of request_read; names on
 
 struct output {
     std::vector<envelope> messages{};
+    // The snapshot the state machine must start over from: after a restart, or when the leader sent one. It comes
+    // before committed on purpose: rebuild the state machine from it, then apply those entries, which all follow
+    // it. This order is part of the contract.
+    std::optional<snapshot> restore{};
     std::vector<std::pair<log_index, log_entry>> committed{};
     // Reads that may now be answered from the state machine (ReadIndex, section 5.9). They come after committed on
     // purpose: apply those entries first, then answer these reads. This order is part of the contract.
@@ -98,11 +108,18 @@ public:
     // reads_ready once a majority has confirmed this node's leadership and the state machine has caught up.
     [[nodiscard]] std::expected<void, not_leader> request_read(read_id id);
     [[nodiscard]] output take_output();
+    // Replaces the entries up to up_to with a snapshot: state is the state machine's state after applying them
+    // (section 5.13). Only entries already handed out can be compacted: snapshot_index() < up_to <= the last index
+    // handed out in committed.
+    void compact(log_index up_to, std::vector<std::byte> state);
 
     [[nodiscard]] role current_role() const;
     [[nodiscard]] term_t current_term() const;
     [[nodiscard]] std::optional<node_id> leader_hint() const;
     [[nodiscard]] log_index commit_index() const;
+    [[nodiscard]] log_index snapshot_index() const { return snapshot_.last_index; } // 0: no snapshot
+    [[nodiscard]] log_index last_log_index() const { return snapshot_.last_index + log_.size(); }
+    // The entries after the snapshot: log()[k] has index snapshot_index() + 1 + k.
     [[nodiscard]] std::span<const log_entry> log() const;
     [[nodiscard]] node_id id() const { return cfg_.self; }
 
@@ -148,8 +165,8 @@ private:
     void send_append_entries(node_id peer);
     void broadcast_append_entries();
     [[nodiscard]] std::size_t majority() const { return cfg_.members.size() / 2 + 1; }
-    [[nodiscard]] log_index last_log_index() const { return log_.size(); }
-    [[nodiscard]] term_t term_at(log_index index) const; // 0 for index 0
+    // From the snapshot's index to the last index; 0 for index 0. Below the snapshot the terms are gone.
+    [[nodiscard]] term_t term_at(log_index index) const;
     void truncate_log_from(log_index index);
     void append_to_log(std::span<const log_entry> entries); // persisted, then added to log_
     void advance_commit_index(log_index index);
@@ -162,9 +179,10 @@ private:
     storage* storage_;
     std::mt19937_64 rng_;
     hard_state hard_;            // persistent
-    std::vector<log_entry> log_; // persistent; entry with index i lives at log_[i - 1]
-    log_index commit_index_ = 0; // volatile
-    log_index handed_out_ = 0;   // volatile; "lastApplied" from the paper (see step 4.3)
+    snapshot snapshot_;          // persistent; replaces the entries up to snapshot_.last_index
+    std::vector<log_entry> log_; // persistent; entry with index i lives at log_[i - snapshot_.last_index - 1]
+    log_index commit_index_ = 0; // volatile; never below snapshot_.last_index
+    log_index handed_out_ = 0;   // volatile; "lastApplied" from the paper (see step 4.3); never below the snapshot
     std::variant<follower_state, candidate_state, leader_state> role_;
     int election_elapsed_ = 0;
     int election_timeout_ = 0;

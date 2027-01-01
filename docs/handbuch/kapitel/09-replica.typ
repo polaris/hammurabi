@@ -72,7 +72,7 @@ Der Inhalt folgt den Feldern der Strukturen aus @kap-kern in ihrer Reihenfolge; 
 
 Eine Stelle verdient Aufmerksamkeit. Die Anzahl der Einträge in einem AppendEntries kommt vom Absender. Ein kaputtes oder bösartiges Datagramm könnte vier Milliarden ankündigen, und `entries.reserve(count)` würde versuchen, dafür Speicher zu holen. Der Decoder prüft deshalb zuerst, ob so viele Einträge überhaupt in die restlichen Bytes passen; jeder braucht mindestens 13:
 
-#auszug("src/raft/codec.cpp", "// The smallest encoded entry", zeilen: 21)
+#auszug("src/raft/codec.cpp", "// The smallest encoded entry", bis: ("std::vector<log_entry> read_entries(wire::reader& r) {", "}"))
 
 Der Decoder für den Umschlag nutzt den klebrigen Fehler auch für die Meldung: Ein leeres Datagramm heißt `truncated`, nicht „unbekannte Version“, und das einzelne Byte `02` heißt `truncated`, nicht „unbekannter Typ“, denn der erste Fehler bleibt stehen.
 
@@ -107,6 +107,8 @@ Ein Befehl kommt in zwei Formaten vor: als Anfrage eines Clients über TCP und a
 ) <abb-kv-formate>
 
 Das Client-Format hat eine eigene Version, weil Clients und Server unabhängig voneinander aktualisiert werden. Das Log-Format bleibt im Server; es ändert sich nur zusammen mit ihm. Getrennte Typen (`request` und `command`) machen die Grenze im Code sichtbar: Die Replica übersetzt ausdrücklich das eine in das andere.
+
+Ein drittes Format schreibt die Zustandsmaschine selbst: ihren ganzen Zustand, als Inhalt eines Snapshots (@kap-snapshots-zustand). Das Ergebnis einer Operation steht darin genauso wie in der Antwort an den Client; beide schreibt dieselbe Funktion, `write_result`.
 
 === Form und Regeln
 

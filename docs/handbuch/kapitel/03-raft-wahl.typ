@@ -60,7 +60,7 @@ Jeder Server hat zu jeder Zeit genau eine von drei Rollen:
 
 In hammurabi ist die Rolle ein `std::variant` aus drei Strukturen. Jede trägt nur die Daten, die zu ihrer Rolle gehören: Ein Follower kennt höchstens seinen Leader, ein Candidate sammelt Stimmen, ein Leader verwaltet den Stand jedes Followers und die wartenden Lesezugriffe.
 
-#auszug("include/hammurabi/raft/node.h", "struct follower_state {", zeilen: 19)
+#auszug("include/hammurabi/raft/node.h", "struct follower_state {", bis: ("struct leader_state {", "}"))
 
 #entscheidung(
   [Rollen als Werte in einem `std::variant`],
@@ -232,7 +232,7 @@ Beginnen mehrere Follower gleichzeitig eine Wahl, teilen sich die Stimmen: Jeder
 
 In hammurabi zählt der Knoten keine Millisekunden, sondern *Ticks*. Der Server ruft `tick()` alle 10 ms auf, die Simulation, wann immer sie will. Die Standardwerte stehen in der Konfiguration:
 
-#auszug("include/hammurabi/raft/node.h", "struct config {", zeilen: 8)
+#auszug("include/hammurabi/raft/node.h", "struct config {")
 
 Bei 10 ms pro Tick liegt die Election Timeout also zwischen 150 und 290 ms, dem Bereich, den das Papier vorschlägt, und ein Leader sendet alle 50 ms einen Heartbeat. Gezogen wird die Dauer bei jedem Zurückstellen des Timers:
 
