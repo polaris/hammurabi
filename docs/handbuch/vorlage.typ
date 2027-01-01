@@ -1,7 +1,7 @@
 // Layout and helpers of the handbook.
 //
-// Code excerpts are read from the repository itself (see auszug below), so the handbook must be compiled with the
-// repository as Typst's root:  typst compile --root . docs/handbuch/handbuch.typ
+// Code excerpts and line numbers are read from the repository itself (see bereich below), so the handbook must be
+// compiled with the repository as Typst's root:  typst compile --root . docs/handbuch/handbuch.typ
 
 #import "@preview/fletcher:0.5.8" as fletcher: diagram, node, edge
 #import "@preview/cetz:0.4.2"
@@ -163,16 +163,21 @@
 // A path in the repository.
 #let datei(pfad) = raw(pfad)
 
-// A verbatim excerpt from a file of the repository, with its real line numbers.
+// The lines of a file of the repository.
+#let lies(pfad) = read("/" + pfad).split("\n")
+
+// Finds lines in a file of the repository by their text, not by their number, so excerpts and line references
+// follow the code when it changes. Returns (lines, i, j): all lines of the file and the first and the last line
+// found, as indices counted from 0.
 //
-//   von:    text in the first line of the excerpt (its first occurrence, after `nach` if given)
-//   bis:    text in the last line; without it the excerpt ends at the closing brace on the indentation of the
-//           first line ("}" or "};"), so a function, struct or class comes out whole
+//   von:    text in the first line (its first occurrence, after `nach` if given)
+//   bis:    text in the last line, searched from the first line on; without it the range ends at the closing brace
+//           on the indentation of the first line ("}" or "};"), so a function, struct or class comes out whole
 //   zeilen: alternatively, the number of lines
 //
-// A marker that is not found stops the build: the handbook never shows code that no longer exists.
-#let auszug(pfad, von, bis: none, zeilen: none, nach: none, lang: "cpp") = {
-  let alle = read("/" + pfad).split("\n")
+// A marker that is not found stops the build: the handbook never points to code that no longer exists.
+#let bereich(pfad, von, bis: none, zeilen: none, nach: none) = {
+  let alle = lies(pfad)
   let ab = 0
   if nach != none {
     let n = alle.position(z => z.contains(nach))
@@ -197,6 +202,37 @@
     assert(k != none, message: pfad + ": closing brace not found after: " + von)
     j = i + 1 + k
   }
+  (alle, i, j)
+}
+
+// Line numbers for the prose, found by the same markers as in bereich and counted from 1, as in the excerpts.
+//
+//   zeile:  the first line that contains `von`, such as a statement the text talks about
+//   ende:   the last line of the range an excerpt would show, such as the closing brace of a function
+//   zeilen: that whole range, as "first–last"
+//
+// Several functions in a row: #zeile(pfad, "the first one")–#ende(pfad, "the last one").
+#let zeile(pfad, von, nach: none) = bereich(pfad, von, zeilen: 1, nach: nach).at(1) + 1
+
+#let ende(pfad, von, bis: none, zeilen: none, nach: none) = {
+  bereich(pfad, von, bis: bis, zeilen: zeilen, nach: nach).at(2) + 1
+}
+
+#let zeilen(pfad, von, bis: none, zeilen: none, nach: none) = {
+  let (_, i, j) = bereich(pfad, von, bis: bis, zeilen: zeilen, nach: nach)
+  if j > i { str(i + 1) + "–" + str(j + 1) } else { str(i + 1) }
+}
+
+// The number of lines in a file of the repository, as wc -l counts them: the newline at the end of the file does not
+// start another line.
+#let umfang(pfad) = {
+  let alle = lies(pfad)
+  if alle.last() == "" { alle.len() - 1 } else { alle.len() }
+}
+
+// A verbatim excerpt from a file of the repository, with its real line numbers. It shows the lines bereich finds.
+#let auszug(pfad, von, bis: none, zeilen: none, nach: none, lang: "cpp") = {
+  let (alle, i, j) = bereich(pfad, von, bis: bis, zeilen: zeilen, nach: nach)
   let erste = i + 1
   block(above: 0.9em, below: 0.25em, sticky: true, text(size: 8pt, fill: luma(90))[
     #raw(pfad), #if j > i [Zeilen #erste–#(j + 1)] else [Zeile #erste]
