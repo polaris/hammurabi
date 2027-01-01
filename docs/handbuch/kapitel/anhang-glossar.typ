@@ -26,6 +26,7 @@ Die meisten Fachbegriffe zu Raft sind englisch, und viele Gespräche darüber au
     [Fuzzing], [fuzzing], [Testen mit Millionen zufällig veränderter Eingaben, gesteuert von der erreichten Abdeckung.], [#knr(<kap-tests>)],
     [Hard State], [hard state], [Term und Stimme eines Servers; beides muss gespeichert sein, bevor er darauf hin handelt.], [#knr(<kap-sicherheit>)],
     [Heartbeat], [heartbeat], [Ein AppendEntries ohne neue Einträge, das die Follower vom Leben des Leaders überzeugt; hier alle 5 Ticks.], [#knr(<kap-wahl>)],
+    [InstallSnapshot], [], [Nachricht des Leaders mit einem Stück seines Snapshots, für einen Follower, der Einträge braucht, die der Leader kompaktiert hat.], [#knr(<kap-snapshots>)],
     [Invariante], [invariant], [Eine Eigenschaft, die in jedem Zustand gelten muss, etwa Election Safety.], [#knr(<kap-tests>)],
     [Kompaktieren], [log compaction], [Einträge durch einen Snapshot ersetzen, damit das Log nicht ohne Ende wächst.], [#knr(<kap-snapshots>)],
     [Konsens], [consensus], [Die Einigung mehrerer Server auf einen Wert oder eine Folge von Werten trotz Ausfällen.], [#knr(<kap-grundlagen>)],

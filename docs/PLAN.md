@@ -579,14 +579,18 @@ simulation would not see it. In the core, the simulation tests the transfer with
 chunks, like every other message, and the host stays plumbing.
 
 **Installing** (Figure 13, rules 6–8):
-1. Save the snapshot, durably.
-2. If the log holds the snapshot's last entry (same index and term), keep the entries after it. Otherwise drop
-   the whole log.
-3. Hand the snapshot to the replica, which rebuilds its state machine from it; then continue after its index.
+1. If the log holds the snapshot's last entry (same index and term), the follower needs nothing: by Log
+   Matching its log equals the leader's up to there. It answers `done` and keeps its log, including the entries
+   after that index; the next AppendEntries checks them as usual.
+2. Otherwise, drop the entries after the snapshot's index. They follow another history: they hang on a
+   predecessor that is not the snapshot's last entry.
+3. Save the snapshot, durably; it replaces the entries up to its index, here all that are left.
+4. Hand the snapshot to the replica, which rebuilds its state machine from it; then continue after its index.
 
-Saving comes first: the entries the snapshot replaces may have been acknowledged to a leader, so they must not
-disappear before the snapshot is safe. A crash between 1 and 2 leaves at worst stale entries behind the
-snapshot. They behave like the uncommitted entries of an old leader: the next leader overwrites them.
+The order of 2 and 3 matters. Saved first, a crash in between would leave the snapshot followed by entries that
+were appended after another predecessor, and Log Matching would no longer hold for this log. Dropped first, a
+crash leaves at worst a shorter log, and what is missing was never committed. (`compact` has the opposite order
+for the opposite reason: the entries it replaces are committed, so they must not go before the snapshot is safe.)
 
 **Every node writes the same bytes.** The state machine is deterministic and its encoding canonical (keys and
 sessions in ascending order). So the snapshot for index X and term T has the same bytes on every node, and a
@@ -3121,6 +3125,22 @@ lossy datagrams.
   - After the last chunk: check the CRC (a mismatch starts over at 0), then install as in section 5.13. Set
     `commit_index_` and `handed_out_` to at least the snapshot's index, put it into `restore`, answer `done`.
 - The chunks received so far are volatile, and they survive a change of term (section 5.13).
+
+**Changes while building it:**
+- Installing removes the entries after the snapshot's index *before* it saves the snapshot, not after as first
+  planned in section 5.13 (updated there). A crash in between would otherwise leave the snapshot followed by
+  entries of another history, which breaks Log Matching. A follower that has the snapshot's last entry installs
+  nothing at all.
+- The node computes the CRC of its snapshot once, whenever the snapshot changes (load, `compact`, install), and
+  keeps it in `snapshot_crc_`; every chunk carries it.
+- `compact` also affects transfers: on a leader it clears `snapshot_offset`, so transfers in progress start over
+  with the new snapshot; on a follower it drops collected chunks the new snapshot covers.
+- `reject_stale(install_snapshot)` answers with the current term, like `reject_stale(append_entries)`; a reply
+  from an old term is dropped.
+- The codec tests check that a full chunk fits into one datagram: 59 + 1300 = 1359 bytes.
+- The lossy-link test runs a three-node cluster in which the link to the lagging node drops, duplicates and
+  delays messages, over 20 seeds. The lagging node's election timeout is huge, so the test is about the
+  transfer. The simulation tests with snapshots follow in step 10.4.
 
 **Check:** `[snapshot]` tests:
 - A lagging follower receives the snapshot in chunks of at most `max_append_bytes`, then the entries after it.

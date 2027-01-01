@@ -152,7 +152,7 @@ Auch der Term allein muss erhalten bleiben. Fällt ein Server nach einem Neustar
     [Term und Stimme (Hard State)], [ein höherer Term auftaucht, eine Stimme vergeben wird, eine Wahl beginnt], [irgendeine Nachricht hinausgeht], [`adopt_term`, `handle(request_vote)`, `become_candidate`],
     [neue Log-Einträge], [der Leader einen Befehl annimmt; ein Follower AppendEntries annimmt], [der Leader sich zur Mehrheit zählt; der Follower „ok“ sagt], [`append_to_log`],
     [Kürzen des Logs], [ein Follower einen widersprüchlichen Eintrag findet], [der Follower antwortet], [`truncate_log_from`],
-    [Snapshot], [die Schicht darüber kompaktiert (@kap-snapshots)], [die Einträge, die er ersetzt, verworfen werden], [`compact`],
+    [Snapshot], [die Schicht darüber kompaktiert; ein Follower installiert den Snapshot des Leaders (@kap-snapshots)], [die Einträge, die er ersetzt, verworfen werden; der Follower „fertig“ sagt], [`compact`, `install`],
   ),
   caption: [„Erst speichern, dann reden.“ Was gespeichert werden muss, und bis wann.],
 ) <tab-persistenz>

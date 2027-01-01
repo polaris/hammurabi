@@ -18,6 +18,8 @@ Raft kommt mit zwei Arten von Anfragen aus, jede mit ihrer Antwort:
   caption: [Die Nachrichten von Raft, wie sie in `include/hammurabi/raft/messages.h` stehen. `round`, `match_index` und `last_log_index` der Antwort gibt es im Papier nicht; @kap-log und @kap-clients erklären sie.],
 ) <tab-nachrichten>
 
+Ein drittes Paar, InstallSnapshot, braucht Raft erst, wenn es sein Log kürzt (@kap-snapshots-senden).
+
 Das Papier spricht von RPCs, also von Aufrufen mit Antwort. hammurabi schickt stattdessen Datagramme ohne jede Garantie. Eine Antwort ist einfach eine weitere Nachricht, die verloren gehen, doppelt ankommen oder sich mit anderen überholen kann. Daraus folgt eine Regel für das ganze Protokoll: Jede Nachricht muss für sich verständlich sein. Eine Antwort sagt deshalb nicht nur „ja“, sondern auch, *worauf* sie sich bezieht.
 
 Jede Nachricht reist in einem Umschlag mit Absender und Empfänger. Das Papier trägt die Kennung des Absenders in einigen Nachrichten als eigenes Feld (`candidateId`, `leaderId`); in hammurabi steht sie für alle Nachrichten im Umschlag:
@@ -111,7 +113,7 @@ Ein Leader, der eine Weile abgeschnitten war, erfährt so beim ersten Kontakt, d
 
 #auszug("src/raft/node.cpp", "void node::receive(const envelope& env) {")
 
-`std::visit` ruft die Lambda mit dem Typ auf, der gerade im `std::variant` steckt. Weil alle vier Nachrichten ein Feld `term` haben, funktioniert dieselbe generische Lambda für alle. Nach den beiden Prüfungen gilt `m.term == hard_.term`, und `handle` kann sich auf die eigentliche Arbeit konzentrieren. Für Nachrichten aus alten Terms gibt es vier Überladungen von `reject_stale`. Die beiden für Anfragen antworten mit „nein“, die beiden für Antworten tun nichts:
+`std::visit` ruft die Lambda mit dem Typ auf, der gerade im `std::variant` steckt. Weil jede Nachricht ein Feld `term` hat, funktioniert dieselbe generische Lambda für alle. Nach den beiden Prüfungen gilt `m.term == hard_.term`, und `handle` kann sich auf die eigentliche Arbeit konzentrieren. Für Nachrichten aus alten Terms gibt es je eine Überladung von `reject_stale`. Die für Anfragen antworten mit „nein“, die für Antworten tun nichts; hier die beiden für RequestVote und seine Antwort:
 
 #auszug("src/raft/node.cpp", "void node::reject_stale(node_id from, const request_vote& /*m*/) {", zeilen: 5)
 

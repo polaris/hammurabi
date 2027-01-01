@@ -4,6 +4,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <hammurabi/raft/codec.h>
 #include <hammurabi/raft/messages.h>
+#include <hammurabi/raft/node.h>
 #include <hammurabi/wire/codec.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <expected>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -35,6 +37,19 @@ std::vector<hammurabi::raft::envelope> sample_envelopes() {
         envelope{.from = 1,
                  .to = 2,
                  .msg = append_entries_reply{.term = 3, .success = true, .match_index = 4, .last_log_index = 5}},
+        envelope{.from = 1,
+                 .to = 2,
+                 .msg = install_snapshot{.term = 3,
+                                         .last_index = 4,
+                                         .last_term = 2,
+                                         .offset = 1300,
+                                         .data = {std::byte{0xff}, std::byte{0x01}},
+                                         .done = true,
+                                         .crc = 0xdeadbeef,
+                                         .round = 6}},
+        envelope{.from = 2,
+                 .to = 1,
+                 .msg = install_snapshot_reply{.term = 3, .last_index = 4, .offset = 1302, .done = true, .round = 6}},
     };
 }
 
@@ -98,6 +113,31 @@ TEST_CASE("round trip for request vote reply", "[raft][codec]") {
     CHECK(a == decode_envelope(encode(a)));
 }
 
+TEST_CASE("round trip for install snapshot and its reply", "[raft][codec]") {
+    using namespace hammurabi::raft;
+
+    for (const auto& env : sample_envelopes()) {
+        if (std::holds_alternative<install_snapshot>(env.msg) ||
+            std::holds_alternative<install_snapshot_reply>(env.msg)) {
+            CHECK(env == decode_envelope(encode(env)));
+        }
+    }
+    const auto empty = envelope{.from = 1, .to = 2, .msg = install_snapshot{.term = 3, .last_index = 4}};
+    CHECK(empty == decode_envelope(encode(empty)));
+}
+
+TEST_CASE("an install_snapshot with a full piece fits in one datagram", "[raft][codec]") {
+    using namespace hammurabi::raft;
+
+    // max_append_bytes bounds the data; the header and the other fields must fit in what is left of 1400 bytes
+    // (step 4.4).
+    const auto full = envelope{
+        .from = 1,
+        .to = 2,
+        .msg = install_snapshot{.term = 3, .last_index = 4, .data = std::vector<std::byte>(config{}.max_append_bytes)}};
+    CHECK(encode(full).size() <= 1400);
+}
+
 TEST_CASE("decode datagram with invalid version", "[raft][codec]") {
     using namespace hammurabi::raft;
 
@@ -130,7 +170,7 @@ TEST_CASE("every truncation of a valid datagram is a truncated error", "[raft][c
 TEST_CASE("decode datagram with unknown message type", "[raft][codec]") {
     using namespace hammurabi::raft;
 
-    const auto type = GENERATE(as<std::uint8_t>{}, 0, 5, 255);
+    const auto type = GENERATE(as<std::uint8_t>{}, 0, 7, 255);
     CAPTURE(static_cast<int>(type));
 
     auto datagram = encode(envelope{.from = 1, .to = 2, .msg = request_vote{.term = 3}});

@@ -30,8 +30,8 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
 
 #figure(
   feldtabelle(
-    [0], [1], [Version], [`u8`, immer 2. Version 2 brachte die Runde in AppendEntries und der Antwort (Schritt 8.1).],
-    [1], [1], [Typ], [`u8`: 1 RequestVote, 2 RequestVote-Antwort, 3 AppendEntries, 4 AppendEntries-Antwort],
+    [0], [1], [Version], [`u8`, immer 3. Version 2 brachte die Runde in AppendEntries und der Antwort (Schritt 8.1), Version 3 InstallSnapshot und seine Antwort (Schritt 10.3).],
+    [1], [1], [Typ], [`u8`: 1 RequestVote, 2 RequestVote-Antwort, 3 AppendEntries, 4 AppendEntries-Antwort, 5 InstallSnapshot, 6 InstallSnapshot-Antwort],
     [2], [4], [`from`], [`u32`, die ID des Absenders],
     [6], [4], [`to`], [`u32`, die ID des Empfängers],
   ),
@@ -61,14 +61,29 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
     [19], [8], [`match_index`], [`u64`, bei Erfolg: bis hierhin stimmt das Log überein],
     [27], [8], [`last_log_index`], [`u64`, letzter Index des Followers, für das schnelle Zurückgehen],
     [35], [8], [`round`], [`u64`, Echo der Runde aus der Anfrage],
+    table.cell(colspan: 4, fill: hell(farbe.disk))[*InstallSnapshot* (Typ 5), 59 Byte plus ein Stück],
+    [10], [8], [`term`], [`u64`, der Term des Leaders],
+    [18], [8], [`last_index`], [`u64`, der Index des Snapshots],
+    [26], [8], [`last_term`], [`u64`, der Term des Eintrags dort],
+    [34], [8], [`offset`], [`u64`, wo das Stück im Snapshot beginnt],
+    [42], [4 + n], [`data`], [`bytes`, das Stück, höchstens 1300 Byte],
+    [–], [1], [`done`], [`bool`, das letzte Stück],
+    [–], [4], [`crc`], [`u32`, CRC-32 des ganzen Snapshots],
+    [–], [8], [`round`], [`u64`, die Heartbeat-Runde für ReadIndex],
+    table.cell(colspan: 4, fill: hell(farbe.follower))[*InstallSnapshot-Antwort* (Typ 6), 43 Byte],
+    [10], [8], [`term`], [`u64`],
+    [18], [8], [`last_index`], [`u64`, der Snapshot, den sie beantwortet],
+    [26], [8], [`offset`], [`u64`, so viele Bytes hat der Follower; dort beginnt das nächste Stück],
+    [34], [1], [`done`], [`bool`, installiert, oder nicht nötig],
+    [35], [8], [`round`], [`u64`, Echo der Runde aus der Anfrage],
   ),
-  caption: [Die vier Raft-Nachrichten. Die Abstände zählen ab dem Anfang des Datagramms. Das größte Datagramm hat 54 + 1300 = 1354 Byte.],
+  caption: [Die sechs Raft-Nachrichten. Die Abstände zählen ab dem Anfang des Datagramms. Das größte Datagramm hat 59 + 1300 = 1359 Byte.],
 ) <tab-fmt-raft>
 
 *Beispiel.* Knoten 1 bittet Knoten 2 in Term 3 um seine Stimme; sein letzter Eintrag hat Index 7 und Term 2. Das sind 34 Byte:
 
 ```
-02 01 00 00 00 01 00 00 00 02    Version 2, Typ 1, from 1, to 2
+03 01 00 00 00 01 00 00 00 02    Version 3, Typ 1, from 1, to 2
 00 00 00 00 00 00 00 03          term 3
 00 00 00 00 00 00 00 07          last_log_index 7
 00 00 00 00 00 00 00 02          last_log_term 2
@@ -185,7 +200,7 @@ Die Prüfsumme ist das verbreitete CRC-32 mit dem Polynom `0x04C11DB7` in gespie
     columns: (2.4fr, 1fr, 3fr),
     table.header[Grenze][Wert][Grund],
     [Einträge pro AppendEntries], [1300 Byte], [ein Datagramm ohne Fragmentierung],
-    [größtes Raft-Datagramm], [1354 Byte], [54 Byte Kopf plus Einträge],
+    [größtes Raft-Datagramm], [1359 Byte], [59 Byte Kopf plus ein Stück eines Snapshots],
     [Daten eines Eintrags], [1287 Byte], [ein Eintrag allein muss passen],
     [Schlüssel und Werte einer Anfrage], [1024 Byte], [ein Befehl passt sicher in einen Eintrag],
     [Frame auf TCP], [65 536 Byte], [Schutz vor riesigen Längenangaben],

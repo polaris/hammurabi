@@ -1,6 +1,6 @@
 # Geführte Tour durch den Code von hammurabi
 
-Diese Tour führt in 17 Stationen durch den ganzen Code, von den Bytes auf der Leitung bis zu den Programmen und
+Diese Tour führt in 18 Stationen durch den ganzen Code, von den Bytes auf der Leitung bis zu den Programmen und
 Tests. Sie ist der praktische Begleiter zum Systemhandbuch in [`docs/handbuch/`](handbuch/): Das Handbuch erklärt
 Raft, das Design und die Entscheidungen; die Tour zeigt, wo das alles im Code steht und in welcher Reihenfolge man
 es am besten liest.
@@ -125,10 +125,11 @@ Nullwerte; geprüft wird einmal am Ende in `finish`.
 **Lesen**
 
 - [`log_entry`](../include/hammurabi/raft/types.h#L16-L21) und die Typ-Aliase darüber.
-- [Die vier Nachrichten und der Umschlag](../include/hammurabi/raft/messages.h#L13-L52).
-- Kodierung: [`encode(envelope)`](../src/raft/codec.cpp#L117-L125),
-  [`read_entries`](../src/raft/codec.cpp#L70-L83),
-  [`decode_envelope`](../src/raft/codec.cpp#L146-L183).
+- [Die sechs Nachrichten und der Umschlag](../include/hammurabi/raft/messages.h#L14-L77). Die beiden für Snapshots
+  kommen in Station 16 dran.
+- Kodierung: [`encode(envelope)`](../src/raft/codec.cpp#L160-L168),
+  [`read_entries`](../src/raft/codec.cpp#L89-L102),
+  [`decode_envelope`](../src/raft/codec.cpp#L189-L232).
 
 **Achte auf:** `operator== = default` in jeder Nachricht (Tests vergleichen ganze Nachrichten) und die geschweiften
 Initialisierungen in den `read_…`-Funktionen, die die Lesereihenfolge festlegen.
@@ -136,7 +137,7 @@ Initialisierungen in den `read_…`-Funktionen, die die Lesereihenfolge festlege
 **Fragen**
 
 1. Ein leeres Datagramm kommt an. Welchen Fehler meldet `decode_envelope`, und warum nicht `invalid_value`, obwohl
-   die gelesene Version 0 statt 2 ist?
+   die gelesene Version 0 statt 3 ist?
 2. Warum prüft `read_entries` die Anzahl gegen `r.remaining() / min_encoded_entry_size`?
 
 <details><summary>Antworten</summary>
@@ -160,11 +161,11 @@ und 8.*
 - [`config`](../include/hammurabi/raft/node.h#L21-L28): Mitglieder, Timeouts in Ticks, Seed.
 - [`storage`](../include/hammurabi/raft/node.h#L42-L58) und
   [`memory_storage`](../include/hammurabi/raft/node.h#L60-L73).
-- [`output`](../include/hammurabi/raft/node.h#L85-L97): Nachrichten, committete Einträge, fertige und gescheiterte
-  Leseanfragen.
-- [`class node`](../include/hammurabi/raft/node.h#L99-L191): öffentliche Funktionen, die drei Rollen
-  ([Zeilen 127–145](../include/hammurabi/raft/node.h#L127-L145)) und die Member
-  ([Zeilen 178–190](../include/hammurabi/raft/node.h#L178-L190)).
+- [`output`](../include/hammurabi/raft/node.h#L85-L97): Nachrichten, ein Snapshot zum Neuaufsetzen, committete
+  Einträge, fertige und gescheiterte Leseanfragen.
+- [`class node`](../include/hammurabi/raft/node.h#L99-L206): öffentliche Funktionen, die drei Rollen
+  ([Zeilen 127–150](../include/hammurabi/raft/node.h#L127-L150)) und die Member
+  ([Zeilen 191–205](../include/hammurabi/raft/node.h#L191-L205)).
 
 **Achte auf:** Der Knoten hat keine Sockets, keine Uhr, keine Threads. Die einzige Wirkung nach außen sind Aufrufe
 von `storage`.
@@ -179,8 +180,8 @@ von `storage`.
 1. Der Knoten hat sie als ausgegeben verbucht (`handed_out_`) und gibt sie nie wieder aus. Die Zustandsmaschine
    übersprünge Befehle und liefe auseinander mit denen der anderen Server. Verlorene `messages` dagegen verkraftet
    Raft wie verlorene Datagramme.
-2. `hard_` und `log_`; die Kommentare sagen „persistent“. Beide werden über `storage` geschrieben, bevor der
-   Knoten sich auf sie beruft.
+2. `hard_`, `snapshot_` und `log_`; die Kommentare sagen „persistent“. Alle drei werden über `storage`
+   geschrieben, bevor der Knoten sich auf sie beruft.
 
 </details>
 
@@ -192,22 +193,22 @@ von `storage`.
 
 **Lesen, in dieser Reihenfolge**
 
-1. [Konstruktor](../src/raft/node.cpp#L46-L63): lädt Term, Stimme und Log.
-2. [`tick`](../src/raft/node.cpp#L65-L74): Heartbeat für den Leader, Timeout für alle anderen.
-3. [`become_candidate`](../src/raft/node.cpp#L408-L423): Term erhöhen, für sich stimmen, speichern, fragen.
-4. [`receive`](../src/raft/node.cpp#L76-L89): die Regel für höhere und niedrigere Terms, bevor irgendein Handler läuft.
-5. [`handle(request_vote)`](../src/raft/node.cpp#L109-L122): die Wahlregel.
-6. [`handle(request_vote_reply)`](../src/raft/node.cpp#L124-L129) und
-   [`become_leader_if_won`](../src/raft/node.cpp#L425-L429).
-7. [`become_leader`](../src/raft/node.cpp#L431-L446): `next_index`, `match_index`, No-op.
-8. [`adopt_term`](../src/raft/node.cpp#L394-L400), [`become_follower`](../src/raft/node.cpp#L402-L406),
-   [`reset_election_timer`](../src/raft/node.cpp#L448-L452).
+1. [Konstruktor](../src/raft/node.cpp#L47-L65): lädt Term, Stimme und Log.
+2. [`tick`](../src/raft/node.cpp#L67-L76): Heartbeat für den Leader, Timeout für alle anderen.
+3. [`become_candidate`](../src/raft/node.cpp#L538-L553): Term erhöhen, für sich stimmen, speichern, fragen.
+4. [`receive`](../src/raft/node.cpp#L78-L91): die Regel für höhere und niedrigere Terms, bevor irgendein Handler läuft.
+5. [`handle(request_vote)`](../src/raft/node.cpp#L117-L130): die Wahlregel.
+6. [`handle(request_vote_reply)`](../src/raft/node.cpp#L132-L137) und
+   [`become_leader_if_won`](../src/raft/node.cpp#L555-L559).
+7. [`become_leader`](../src/raft/node.cpp#L561-L576): `next_index`, `match_index`, No-op.
+8. [`adopt_term`](../src/raft/node.cpp#L524-L530), [`become_follower`](../src/raft/node.cpp#L532-L536),
+   [`reset_election_timer`](../src/raft/node.cpp#L578-L582).
 
 **Tests dazu:** [die Wahlregel als Tabelle](../tests/unit/raft_node_tests.cpp#L261-L297),
 [eine doppelte Antwort ist eine Stimme](../tests/unit/raft_node_tests.cpp#L391-L403).
 
-**Achte auf:** [Zeile 113](../src/raft/node.cpp#L113) vergleicht Paare: erst der letzte Term, dann der letzte
-Index. [Zeile 118](../src/raft/node.cpp#L118) speichert die Stimme, bevor die Antwort hinausgeht.
+**Achte auf:** [Zeile 121](../src/raft/node.cpp#L121) vergleicht Paare: erst der letzte Term, dann der letzte
+Index. [Zeile 126](../src/raft/node.cpp#L126) speichert die Stimme, bevor die Antwort hinausgeht.
 
 **Fragen**
 
@@ -217,7 +218,7 @@ Index. [Zeile 118](../src/raft/node.cpp#L118) speichert die Stimme, bevor die An
 
 <details><summary>Antworten</summary>
 
-1. Er wird Follower: [`handle(append_entries)`](../src/raft/node.cpp#L131-L133) ruft `become_follower(from)`.
+1. Er wird Follower: [`handle(append_entries)`](../src/raft/node.cpp#L139-L141) ruft `become_follower(from)`.
    Ein Leader desselben Terms hat die Wahl schon gewonnen.
 2. Das ist dieselbe Stimme, nur eine verdoppelte oder wiederholte Anfrage. Eine zweite Zusage an denselben
    Candidate kann keinen zweiten Leader erzeugen.
@@ -235,16 +236,16 @@ Index. [Zeile 118](../src/raft/node.cpp#L118) speichert die Stimme, bevor die An
 
 **Lesen, in dieser Reihenfolge**
 
-1. [`propose`](../src/raft/node.cpp#L286-L298): anhängen, Commit prüfen, sofort senden.
-2. [`send_append_entries`](../src/raft/node.cpp#L300-L327) und
-   [`broadcast_append_entries`](../src/raft/node.cpp#L329-L336): Stapel bis 1300 Byte.
-3. [`handle(append_entries)`](../src/raft/node.cpp#L131-L177): Konsistenzprüfung, vorhandene Einträge
+1. [`propose`](../src/raft/node.cpp#L389-L401): anhängen, Commit prüfen, sofort senden.
+2. [`send_append_entries`](../src/raft/node.cpp#L403-L431) und
+   [`broadcast_append_entries`](../src/raft/node.cpp#L452-L459): Stapel bis 1300 Byte.
+3. [`handle(append_entries)`](../src/raft/node.cpp#L139-L185): Konsistenzprüfung, vorhandene Einträge
    überspringen, nur bei Konflikt abschneiden, Commit bis `last_verified`.
-4. [`truncate_log_from` und `append_to_log`](../src/raft/node.cpp#L179-L188): erst speichern, dann im Speicher ändern.
-5. [`handle(append_entries_reply)`](../src/raft/node.cpp#L196-L226): Fortschritt oder schnell zurück.
-6. [`maybe_advance_commit`](../src/raft/node.cpp#L228-L242): die Mehrheit über sortierte `match_index`-Werte, nur
+4. [`truncate_log_from` und `append_to_log`](../src/raft/node.cpp#L252-L261): erst speichern, dann im Speicher ändern.
+5. [`handle(append_entries_reply)`](../src/raft/node.cpp#L269-L299): Fortschritt oder schnell zurück.
+6. [`maybe_advance_commit`](../src/raft/node.cpp#L331-L345): die Mehrheit über sortierte `match_index`-Werte, nur
    Einträge des eigenen Terms.
-7. [`take_output`](../src/raft/node.cpp#L338-L356) und [`term_at`](../src/raft/node.cpp#L458-L464).
+7. [`take_output`](../src/raft/node.cpp#L461-L479) und [`term_at`](../src/raft/node.cpp#L588-L594).
 
 **Tests dazu:** [ein verspätetes älteres AppendEntries schneidet nichts ab](../tests/unit/raft_node_tests.cpp#L526-L541),
 [Abbildung 8 des Papers](../tests/unit/raft_node_tests.cpp#L759-L796).
@@ -276,12 +277,12 @@ Index. [Zeile 118](../src/raft/node.cpp#L118) speichert die Stimme, bevor die An
 
 **Lesen**
 
-- [`request_read`](../src/raft/node.cpp#L244-L257): warten, bis ein Eintrag des eigenen Terms committed ist.
-- [`start_reads`](../src/raft/node.cpp#L259-L266): `read_index` merken, neue Runde, sofort senden.
-- [`confirmed`](../src/raft/node.cpp#L268-L272): der Leader und alle, die die Runde bestätigt haben.
-- [Die Leseanfragen in `maybe_advance_commit`](../src/raft/node.cpp#L236-L240) und in
-  [`take_output`](../src/raft/node.cpp#L338-L356).
-- [`fail_reads`](../src/raft/node.cpp#L274-L284), aufgerufen aus `become_follower`.
+- [`request_read`](../src/raft/node.cpp#L347-L360): warten, bis ein Eintrag des eigenen Terms committed ist.
+- [`start_reads`](../src/raft/node.cpp#L362-L369): `read_index` merken, neue Runde, sofort senden.
+- [`confirmed`](../src/raft/node.cpp#L371-L375): der Leader und alle, die die Runde bestätigt haben.
+- [Die Leseanfragen in `maybe_advance_commit`](../src/raft/node.cpp#L339-L343) und in
+  [`take_output`](../src/raft/node.cpp#L461-L479).
+- [`fail_reads`](../src/raft/node.cpp#L377-L387), aufgerufen aus `become_follower`.
 
 **Test dazu:** [eine Leseanfrage zählt nur Bestätigungen ihrer Runde](../tests/unit/raft_node_tests.cpp#L1057-L1090).
 
@@ -399,7 +400,7 @@ werden. *Handbuch, Kapitel 12.*
 HAMMURABI_SEED=7 ./build/Debug/tests/sim/sim_tests "cluster: under chaos, the clients' history stays linearizable"
 ```
 
-Baue absichtlich einen Fehler ein, etwa in [`handle(request_vote)`](../src/raft/node.cpp#L112-L113) `>=` durch `>`
+Baue absichtlich einen Fehler ein, etwa in [`handle(request_vote)`](../src/raft/node.cpp#L120-L121) `>=` durch `>`
 ersetzen oder `log_ok` ganz weglassen, und sieh zu, welcher Test ihn findet. Danach `git checkout src/`.
 
 **Fragen**
@@ -575,7 +576,8 @@ Byte lesen.
 
 - [`check_round_trip`](../fuzz/decode_fuzzer.cpp#L24-L32) und
   [`LLVMFuzzerTestOneInput`](../fuzz/decode_fuzzer.cpp#L36-L47).
-- [`make_corpus`](../fuzz/make_corpus.cpp): eine gültige Kodierung jeder Nachrichtenart.
+- [`make_corpus`](../fuzz/make_corpus.cpp): eine gültige Kodierung jeder Nachrichtenart und zwei Snapshots der
+  Zustandsmaschine.
 - [Die CI](../.github/workflows/ci.yml): die Matrix [`build`](../.github/workflows/ci.yml#L9),
   [`fuzz`](../.github/workflows/ci.yml#L97) und [`format`](../.github/workflows/ci.yml#L151).
 - [`scripts/check.sh`](../scripts/check.sh): Format, Bauen, Testen in einem Befehl.
@@ -597,7 +599,64 @@ Byte lesen.
 
 ---
 
-## Station 16: Einmal durch alles
+## Station 16: Snapshots
+
+**Ziel:** Verstehen, wie hammurabi das Log begrenzt: der Zustand als Bytes, ein Snapshot vor dem Log und
+InstallSnapshot in Stücken für Follower, die zu weit zurückliegen. *Handbuch, Kapitel 13.*
+
+**Lesen**
+
+- [`state_machine::snapshot`](../src/kv/state_machine.cpp#L141-L159) mit dem Format im Kommentar darüber, und
+  [`state_machine::restore`](../src/kv/state_machine.cpp#L161-L217): Was lehnt es ab, und warum?
+- [`struct snapshot`](../include/hammurabi/raft/types.h#L25-L30) und der Vertrag von
+  [`storage::save_snapshot`](../include/hammurabi/raft/node.h#L55-L57).
+- [`term_at`](../src/raft/node.cpp#L588-L594) rechnet mit dem Versatz, [`compact`](../src/raft/node.cpp#L481-L494)
+  ersetzt den Anfang des Logs.
+- In [`handle(append_entries)`](../src/raft/node.cpp#L139-L185) die drei Stellen, an denen der Snapshot zählt:
+  [Zeilen 145–146](../src/raft/node.cpp#L145-L146), [Zeilen 161–162](../src/raft/node.cpp#L161-L162) und
+  [Zeile 175](../src/raft/node.cpp#L175).
+- [Die beiden Nachrichten für Snapshots](../include/hammurabi/raft/messages.h#L46-L67).
+- Der Leader: [`send_snapshot_piece`](../src/raft/node.cpp#L433-L450) und
+  [`handle(install_snapshot_reply)`](../src/raft/node.cpp#L301-L329).
+- Der Follower: [`handle(install_snapshot)`](../src/raft/node.cpp#L187-L230),
+  [`has_entry`](../src/raft/node.cpp#L232-L234) und [`install`](../src/raft/node.cpp#L236-L250).
+- Die Tests in [`raft_snapshot_tests.cpp`](../tests/unit/raft_snapshot_tests.cpp), zuletzt
+  [`lagging_cluster`](../tests/unit/raft_snapshot_tests.cpp#L165-L267) und
+  [der Test mit der verlustbehafteten Verbindung](../tests/unit/raft_snapshot_tests.cpp#L770-L808).
+
+**Achte auf:** die Reihenfolge der Speicheraufrufe in `compact` und in `install`; sie ist verschieden, und beide
+Reihenfolgen haben ihren Grund. Und darauf, dass `restore` in `output` vor `committed` steht.
+
+**Ausprobieren**
+
+```sh
+./build/Debug/tests/unit/unit_tests "[install]"
+```
+
+**Fragen**
+
+1. Warum darf `compact` nur Einträge bis `handed_out_` ersetzen und nicht bis `commit_index_`?
+2. Ein Stück kommt an, dessen Versatz nicht zu dem passt, was der Follower hat. Was antwortet er, und was macht
+   der Leader damit?
+3. Warum zählt eine `install_snapshot_reply` für ReadIndex?
+
+<details><summary>Antworten</summary>
+
+1. Die Bytes sind der Zustand der Zustandsmaschine, und die hat nur herausgegebene Einträge angewendet. Ein
+   committeter, aber noch nicht herausgegebener Eintrag stünde weder im Snapshot noch, nach dem Kompaktieren, im
+   Log; er ginge verloren.
+2. Er hängt nichts an und antwortet mit dem Versatz, den er hat. Ist der für den Leader neu, schickt er sofort das
+   Stück, das dort beginnt; eine Antwort mit demselben Versatz wie zuvor übergeht er, und der Heartbeat schickt das
+   Stück noch einmal.
+3. Jede Antwort im aktuellen Term beweist, dass der Follower diesen Leader anerkannte, als er sie schickte; die
+   Runde darin sagt, wann. Ohne sie fehlte während einer Übertragung die Bestätigung dieses Followers, und
+   Lesezugriffe warteten länger oder scheiterten.
+
+</details>
+
+---
+
+## Station 17: Einmal durch alles
 
 **Ziel:** Einen Schreibzugriff von der Kommandozeile bis zur Platte und zurück verfolgen. Danach kannst du das
 System erklären.
@@ -611,16 +670,16 @@ Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
 3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L195-L223) den Frame, dekodiert die Anfrage und wartet
    in [`async_submit`](../src/net/host.cpp#L181-L193).
 4. [`replica::submit`](../src/replica/replica.cpp#L84-L115) kodiert den Befehl und ruft
-   [`node::propose`](../src/raft/node.cpp#L286-L298).
-5. `propose` hängt den Eintrag über [`append_to_log`](../src/raft/node.cpp#L185-L188) an; das landet in
+   [`node::propose`](../src/raft/node.cpp#L389-L401).
+5. `propose` hängt den Eintrag über [`append_to_log`](../src/raft/node.cpp#L258-L261) an; das landet in
    [`file_storage::append`](../src/storage/file_storage.cpp#L177-L188) mit einem `fsync`.
-6. [`send_append_entries`](../src/raft/node.cpp#L300-L327) erzeugt die Nachrichten; nach
+6. [`send_append_entries`](../src/raft/node.cpp#L403-L431) erzeugt die Nachrichten; nach
    [`flush`](../src/net/host.cpp#L230-L250) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
    sie ab.
 7. Auf Knoten 2 nimmt [`receive_loop`](../src/net/host.cpp#L150-L162) das Datagramm an;
-   [`handle(append_entries)`](../src/raft/node.cpp#L131-L177) speichert den Eintrag und antwortet.
-8. Zurück auf Knoten 1: [`handle(append_entries_reply)`](../src/raft/node.cpp#L196-L226) erhöht `match_index`,
-   [`maybe_advance_commit`](../src/raft/node.cpp#L228-L242) erkennt die Mehrheit.
+   [`handle(append_entries)`](../src/raft/node.cpp#L139-L185) speichert den Eintrag und antwortet.
+8. Zurück auf Knoten 1: [`handle(append_entries_reply)`](../src/raft/node.cpp#L269-L299) erhöht `match_index`,
+   [`maybe_advance_commit`](../src/raft/node.cpp#L331-L345) erkennt die Mehrheit.
 9. [`replica::take_output`](../src/replica/replica.cpp#L117-L185) wendet den Eintrag mit
    [`state_machine::apply`](../src/kv/state_machine.cpp#L90-L135) an und findet den wartenden Client in `pending_`.
 10. [`flush`](../src/net/host.cpp#L230-L250) postet den Handler, `serve_client` schreibt die Antwort, und

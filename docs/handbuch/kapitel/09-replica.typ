@@ -60,7 +60,7 @@ Jedes Datagramm zwischen Servern beginnt mit demselben Umschlag:
 
 #figure(
   feldbild((([Version], 1), ([Typ], 1), ([von], 4), ([an], 4), ([Inhalt], "n"))),
-  caption: [Der Umschlag jeder Raft-Nachricht: 10 Byte, Version 2. Die Typen sind 1 RequestVote, 2 dessen Antwort, 3 AppendEntries, 4 dessen Antwort.],
+  caption: [Der Umschlag jeder Raft-Nachricht: 10 Byte, Version 3. Die Typen sind 1 RequestVote, 2 dessen Antwort, 3 AppendEntries, 4 dessen Antwort, 5 InstallSnapshot, 6 dessen Antwort.],
 ) <abb-umschlag>
 
 Der Inhalt folgt den Feldern der Strukturen aus @kap-kern in ihrer Reihenfolge; Anhang A zeigt jedes Byte. Ein Log-Eintrag sieht in AppendEntries und in der Log-Datei gleich aus:

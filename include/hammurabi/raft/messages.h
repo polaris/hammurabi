@@ -4,6 +4,7 @@
 #include <hammurabi/raft/types.h>
 
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <variant>
 #include <vector>
@@ -42,7 +43,31 @@ struct append_entries_reply {
     bool operator==(const append_entries_reply&) const = default;
 };
 
-using message = std::variant<request_vote, request_vote_reply, append_entries, append_entries_reply>;
+// A piece of the leader's snapshot, for a follower that needs entries the leader has compacted (step 10.3). The
+// follower collects the pieces in order and installs the snapshot after the last one.
+struct install_snapshot {
+    term_t term = 0;
+    log_index last_index = 0;      // the snapshot's
+    term_t last_term = 0;          // the term of the entry at last_index
+    std::uint64_t offset = 0;      // where data starts within the snapshot
+    std::vector<std::byte> data{}; // at most max_append_bytes, so the message fits in one datagram
+    bool done = false;             // the last piece
+    std::uint32_t crc = 0;         // CRC-32 of the whole snapshot: tells snapshots apart and checks the reassembly
+    std::uint64_t round = 0;       // the leader's heartbeat round, echoed in the reply (ReadIndex, step 8.1)
+    bool operator==(const install_snapshot&) const = default;
+};
+
+struct install_snapshot_reply {
+    term_t term = 0;
+    log_index last_index = 0; // the snapshot this answers
+    std::uint64_t offset = 0; // how many of its bytes the follower has collected: the next piece starts there
+    bool done = false;        // installed, or not needed because the follower has the snapshot's last entry
+    std::uint64_t round = 0;  // the round of the install_snapshot this answers
+    bool operator==(const install_snapshot_reply&) const = default;
+};
+
+using message = std::variant<request_vote, request_vote_reply, append_entries, append_entries_reply, install_snapshot,
+                             install_snapshot_reply>;
 
 struct envelope {
     node_id from = 0;
