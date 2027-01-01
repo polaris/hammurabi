@@ -3215,6 +3215,31 @@ takes snapshots, and the handbook explains all of phase 10.
 - Handbook: the Raft chapter on snapshots, the formats, the tests, the limits; the tour's links; README,
   ARCHITECTURE.md, Appendix A.
 
+**Changes while building it:**
+- `load` finishes an interrupted `save_snapshot`: whenever the log starts at or before the snapshot's index, it
+  calls `replace_log(covered + 1)` after reading. Skipping the covered records is not enough. After an install,
+  the old log can end before the snapshot (records 1 and 2, snapshot up to 5); appended to that file, entry 6
+  would follow record 2 and be read back as index 3, which the snapshot covers, and be lost. The crash test puts
+  the old log back in both cases; without the call, the second case loses the entry appended after the restart.
+- `load` also stops on a log that starts after the snapshot ends: that gap can only come from outside, such as a
+  deleted snapshot file.
+- `file::read_from(offset)` reads the records to keep, so `replace_log` copies them byte for byte and shifts their
+  offsets. `replace_file` (temp file, sync, rename, sync the directory) writes the hard state, the snapshot and
+  every new log; `open_log` creates a missing log through it, with a header for index 1, so a log without a header
+  never exists.
+- `replica_output` gets `restored` and `compacted`. The host logs them ("installed the leader's snapshot up to
+  index N", "compacted the log up to index N"), and the simulation writes them into its history. The snapshot from
+  disk also comes out as `restored` at the first flush; the startup line already names it, so the host logs an
+  install only for a snapshot beyond the one it logged last.
+- `cluster.sh` passes `HAMMURABI_SNAPSHOT_EVERY` to every server as `--snapshot-every`. The smoke test sets it to
+  5 for the whole run, so every part runs with snapshots, and it checks the restarted follower's log for the
+  install. Five runs in a row passed, in about 4 seconds each.
+- ASan and UBSan with `halt_on_error=1`: all 283 tests and the smoke test pass; clang-tidy is clean. The codecs
+  did not change, so no new fuzzing; the file framing is covered by the corruption tests.
+- Handbook: sections 13.7 (on disk, with a decision box on the log header) and 13.8 (the server); chapter 10 shows
+  all four files and `replace_file`; Appendix A has both formats; the decisions, the limits (a new group for
+  snapshots), chapters 1, 5, 9, 11 and 12 and the glossary follow. ARCHITECTURE.md gets a section on snapshots.
+
 **Check:** `[storage]` tests:
 - A snapshot survives a restart; after compaction the log holds only later entries, and appending continues.
 - The crash between the two steps: a test puts the old log file back after `save_snapshot`, and `load` skips

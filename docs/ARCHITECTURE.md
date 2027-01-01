@@ -17,7 +17,7 @@ core cannot include an Asio header, because Asio is not on its include path.
           ▲      ▲                  ▲
           │      └──── hammurabi_replica          raft::node + kv::state_machine + waiting client requests
           │                     ▲
-   hammurabi_storage            │                 file_storage: term, vote and log in POSIX files
+   hammurabi_storage            │                 file_storage: term, vote, snapshot and log in POSIX files
           ▲                     │
           └──── hammurabi_net ──┘                 Asio: udp_transport, frame_stream, host, client
                     ▲
@@ -33,16 +33,18 @@ core cannot include an Asio header, because Asio is not on its include path.
 
 ## 2. Sans-I/O: the core only reacts
 
-`raft::node` has four inputs and one output:
+`raft::node` has five inputs and one output:
 
 ```cpp
 node.tick();                    // one unit of logical time has passed (10 ms in the server)
 node.receive(envelope);         // a message from another node
 node.propose(command_bytes);    // append a client command (leader only)
 node.request_read(read_id);     // confirm a linearizable read (leader only)
+node.compact(index, state);     // replace the log up to index with a snapshot of the state machine
 
 raft::output out = node.take_output();
 // out.messages      messages to send
+// out.restore       a snapshot to rebuild the state machine from (after a restart or an install), first
 // out.committed     newly committed entries, in log order, to apply
 // out.reads_ready   reads that may now be answered (after applying out.committed)
 // out.reads_failed  reads this node can no longer confirm: it stopped leading
@@ -111,23 +113,56 @@ linearizability check for some seeds, ReadIndex passes all of them.
 
 ## 5. Persistence and file format
 
-Each node has a data directory with three files:
+Each node has a data directory with four files:
 
 | File | Content | How it is written |
 |---|---|---|
 | `hard_state` | `[magic "HMHS"][version][term u64][has_vote][vote u32][crc32]` | write `hard_state.tmp`, `fsync`, `rename`, `fsync` the directory: the old or the new state, never a mix |
-| `log` | records `[length u32][crc32 u32][entry]`, entry = `[term u64][kind u8][data]` | append; `fsync` once per batch; truncate to a record boundary on conflict |
+| `snapshot` | `[magic "HMSN"][version][last index u64][last term u64][state][crc32]`; missing before the first snapshot | replaced like `hard_state` |
+| `log` | header `[magic "HMLG"][version][first index u64][crc32]`, then records `[length u32][crc32 u32][entry]`, entry = `[term u64][kind u8][data]` | append; `fsync` once per batch; truncate to a record boundary on conflict; after a snapshot, rewritten as `log.tmp` and renamed |
 | `lock` | empty | `flock` so that two servers cannot share a directory |
 
 At startup, a record that is incomplete or fails its CRC ends the log: everything from there on is cut off and the
-file truncated (a **torn write** from a crash in the middle of an append). A hard state with a wrong magic,
-version or CRC is an error that stops the server. Any failed write or `fsync` stops it too: afterwards nobody
-knows what is on disk.
+file truncated (a **torn write** from a crash in the middle of an append). A hard state or snapshot with a wrong
+magic, version or CRC is an error that stops the server, and so is a log without a valid header (logs written
+before snapshots existed have none). Any failed write or `fsync` stops it too: afterwards nobody knows what is on
+disk.
 
-Only term, vote and log are persistent. The commit index, the key-value map and the sessions are rebuilt by
-replaying the log: applying the same entries in the same order gives the same state.
+`save_snapshot` replaces the snapshot file first, then the log with one that starts right after the snapshot,
+its records copied byte for byte. A crash in between leaves the new snapshot and the old log, which starts too
+early: the header says where it starts, so `load` skips the records the snapshot covers and then replaces the log
+itself. The reverse order could leave a gap that no file covers.
 
-## 6. Client sessions
+Term, vote, snapshot and log are persistent. The commit index starts at the snapshot's index; the key-value map and
+the sessions are rebuilt from the snapshot and by replaying the log after it: applying the same entries in the
+same order gives the same state.
+
+## 6. Snapshots
+
+Every `snapshot_every` applied entries (server option `--snapshot-every`, default 10 000; 0: never), the replica
+hands the node the state machine's bytes, `node.compact(index, state)`. The node saves the snapshot, drops the
+entries it covers, and keeps the index and term of the last one: the consistency check of the next entry and the
+election rule need them.
+
+```
+before   [1|t1][2|t1][3|t2][4|t3][5|t3][6|t3][7|t4][8|t4]
+after    [snapshot: state after 6, index 6, term 3][7|t4][8|t4]
+```
+
+- **Each server compacts on its own.** A snapshot holds only entries that are committed and applied, and those
+  never change.
+- **Sessions are part of the state.** Without them, a node started from a snapshot would treat retries
+  differently from the nodes that applied every entry.
+- **InstallSnapshot.** A follower that needs entries the leader has compacted gets the snapshot instead, in pieces
+  of at most 1300 bytes, one piece in flight per follower. The pieces are ordinary Raft messages over UDP, so the
+  simulation loses, duplicates and reorders them like any other message. A CRC-32 of the whole snapshot guards the
+  reassembly. The follower drops its entries after the snapshot's index, saves the snapshot, and hands it to the
+  state machine through `out.restore`.
+
+Limits: the node keeps the snapshot's bytes to send them, so the state is in memory twice; taking a snapshot
+pauses the node's one thread; a follower behind the snapshot gets all of it, even if it lacks a few entries.
+
+## 7. Client sessions
 
 | Rule | Why |
 |---|---|
@@ -138,7 +173,7 @@ replaying the log: applying the same entries in the same order gives the same st
 | At most 10,000 sessions; the least recently used (by log index) is evicted | memory is bounded, and every node evicts the same one |
 | `get` needs no session | it changes nothing, so running it twice is harmless |
 
-## 7. Threads and coroutines
+## 8. Threads and coroutines
 
 Each server runs everything in one `asio::io_context` on one thread: no mutexes, no data races. Raft does little
 work per message; the disk is the limit. The coroutines are:
@@ -155,20 +190,20 @@ All of them are spawned with a completion handler that rethrows exceptions, so a
 client hanging up can never be mistaken for a disk error. While a coroutine is suspended, other code runs and may
 change state; the code re-checks what it needs after every `co_await`.
 
-## 8. How the tests are organized
+## 9. How the tests are organized
 
 | Suite | Drives | Checks |
 |---|---|---|
-| `unit_tests` | single objects | each rule, codec round trips, file formats, torn writes |
-| `sim_tests` | whole clusters in one process, seeded | the four safety invariants after every step; linearizability of client histories under loss, duplication, delay, partitions and crashes |
+| `unit_tests` | single objects | each rule, codec round trips, file formats, torn writes, crashes while compacting |
+| `sim_tests` | whole clusters in one process, seeded | the four safety invariants after every step; linearizability of client histories under loss, duplication, delay, partitions, crashes and snapshots |
 | `integration_tests` | real hosts on localhost sockets | elections, the TCP protocol, the client's failover |
-| `scripts/smoke_test.sh` | real processes and signals | writes across a killed leader, a restart and a full cluster restart |
+| `scripts/smoke_test.sh` | real processes and signals | writes across a killed leader, a restart, a follower catching up through the leader's snapshot, and a full cluster restart |
 | `fuzz/decode_fuzzer` | libFuzzer | no crash, and decode-then-encode gives back the input |
 
 The simulation follows determinism rules: no `std::uniform_int_distribution` (its output differs between standard
 libraries), no iteration over unordered containers, no real time.
 
-## 9. Key decisions
+## 10. Key decisions
 
 | Decision | Reason |
 |---|---|
@@ -181,6 +216,9 @@ libraries), no iteration over unordered containers, no real time.
 | Persist before you speak | Without it, a restarted node can vote twice in a term or lose committed entries |
 | Stop on any disk error | After a failed `fsync` the state on disk is unknown (PostgreSQL's "fsyncgate") |
 | Sessions registered through the log | Ids agree on every node; evicted sessions are detected, not re-executed |
+| The replica decides when to snapshot; the core gets bytes | Only the replica knows the state; the core stays free of `kv` and of callbacks |
+| InstallSnapshot in chunks inside the core, over UDP | The simulation tests lost, duplicated and reordered chunks like any other message |
+| Snapshot file first, then a new log whose header names its first index | A crash in between leaves an overlap that `load` cleans up, never a gap |
 | ReadIndex instead of leases | Correct without assumptions about clock drift |
 | One thread per server | No locks; Raft is not CPU-bound |
 | Socket errors as values, disk errors as exceptions | The two must never be confused |

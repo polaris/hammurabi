@@ -14,7 +14,8 @@
 # votes and its log, and Raft's safety relies on both (PLAN.md, section 5.7).
 #
 # Environment: HAMMURABI_SERVER (server binary), HAMMURABI_RUN_DIR (default: run/ in the repository),
-# HAMMURABI_RAFT_BASE and HAMMURABI_CLIENT_BASE (node i uses BASE + i; defaults 7000 and 8000).
+# HAMMURABI_RAFT_BASE and HAMMURABI_CLIENT_BASE (node i uses BASE + i; defaults 7000 and 8000),
+# HAMMURABI_SNAPSHOT_EVERY (passed to every server as --snapshot-every, if set).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -63,13 +64,16 @@ start_node() {
     local id="$1" size i
     size="$(cluster_size)"
     is_running "$id" && die "node $id runs already"
-    local members=()
+    local args=()
     for ((i = 1; i <= size; i++)); do
-        members+=(--node "$i=127.0.0.1:$((raft_base + i)):$((client_base + i))")
+        args+=(--node "$i=127.0.0.1:$((raft_base + i)):$((client_base + i))")
     done
+    if [ -n "${HAMMURABI_SNAPSHOT_EVERY:-}" ]; then
+        args+=(--snapshot-every "$HAMMURABI_SNAPSHOT_EVERY")
+    fi
     mkdir -p "$run_dir/data"
     # nohup: the node keeps running when the terminal that started it closes.
-    nohup "$server" --id "$id" --data-dir "$run_dir/data/$id" "${members[@]}" >>"$run_dir/$id.log" 2>&1 &
+    nohup "$server" --id "$id" --data-dir "$run_dir/data/$id" "${args[@]}" >>"$run_dir/$id.log" 2>&1 &
     echo $! >"$run_dir/$id.pid"
 }
 

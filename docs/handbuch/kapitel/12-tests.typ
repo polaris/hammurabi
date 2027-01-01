@@ -12,13 +12,13 @@ Fehler in einem verteilten System brauchen meist eine seltene Reihenfolge von Er
   table(
     columns: (1.1fr, 0.6fr, 3.2fr, 1.4fr),
     table.header[Ebene][Tests][Was sie prüft][Wo],
-    [Unit], [197], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Snapshots, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
+    [Unit], [204], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Snapshots, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
     [Simulation], [63], [Ein ganzer Cluster in einem Prozess, mit Netzfehlern, Abstürzen und Snapshots: Invarianten, Clients, Linearisierbarkeit.], [`tests/sim/`],
     [Integration], [16], [Echte Sockets auf `localhost`: UDP-Transport, Frames, Host und Client.], [`tests/integration/`],
-    [Smoke-Test], [Skript], [Echte Prozesse, echte Signale, die echte Kommandozeile (@kap-netz).], [`scripts/`],
+    [Smoke-Test], [Skript], [Echte Prozesse, echte Signale, die echte Kommandozeile, Snapshots auf echten Platten (@kap-netz).], [`scripts/`],
     [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten, Log-Einträge und Snapshots mit Millionen zufälliger Eingaben.], [`fuzz/`],
   ),
-  caption: [Die Testebenen. Die 276 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
+  caption: [Die Testebenen. Die 283 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
 ) <tab-testebenen>
 
 Die Unit-Tests des Raft-Knotens bedienen ihn von Hand: Nachrichten hinein, `take_output()`, Ergebnis prüfen. @kap-kern zeigt als Beispiel den Test zu Abbildung 8 des Papers. Dieses Kapitel konzentriert sich auf die Simulation, weil sie das meiste Vertrauen stiftet, und auf die Werkzeuge drumherum.
@@ -285,12 +285,13 @@ Der Zufallsgenerator für das Chaos wird mit `seed ^ 0x9E3779B97F4A7C15` gestart
 
 === Finden die Tests wirklich Fehler?
 
-Ein Test, der nie fehlschlägt, beweist nichts; vielleicht prüft er nichts. Deshalb wurden fünf Fehler absichtlich eingebaut, und jeder fiel auf:
+Ein Test, der nie fehlschlägt, beweist nichts; vielleicht prüft er nichts. Deshalb wurden sechs Fehler absichtlich eingebaut, und jeder fiel auf:
 
 - *Vergessene Stimme* (@kap-sicherheit): Ein Knoten startet mit leerer Platte und stimmt im selben Term ein zweites Mal ab. Der Invariantenprüfer meldet zwei Leader in Term 5. Dieser Fall ist als Test dauerhaft im Repository.
 - *Lesen ohne ReadIndex* (@kap-clients-readindex): Der Leader beantwortet `get` sofort aus seinem Zustand. Bei 2 von 40 Seeds liefert ein abgeschnittener alter Leader einen veralteten Wert, und der Linearisierbarkeitsprüfer schlägt an.
 - *Ein Snapshot, den niemand einspielt* (@kap-snapshots-sim): Ignoriert die Replica `restore`, schlagen die beiden gezielten Snapshot-Tests bei jedem Seed fehl. Der Linearisierbarkeits-Test schlägt bei 5 von 20 Seeds an: Meist bekommt ein Client `malformed`, weil die Sessions der Server auseinanderlaufen, einmal ist die Historie nicht linearisierbar.
 - *Ein Snapshot mit dem falschen Zustand*: Bekommt `compact` den Zustand von vor den eben angewendeten Einträgen, fallen dieselben beiden Tests bei jedem Seed durch und der Linearisierbarkeits-Test bei 6 von 20.
+- *Ein Kompaktieren, das nach einem Absturz niemand beendet* (@kap-snapshots-platte): Ersetzt `load` das Log nicht selbst, wenn es nach einem Absturz zwischen den beiden Schritten von `save_snapshot` zu früh beginnt, verliert der Storage-Test für diesen Absturz den ersten Eintrag nach dem Neustart.
 - *Ein Fehler im Decoder*: Der Fuzzer findet ihn in etwa einer Sekunde (siehe unten).
 
 == Integration

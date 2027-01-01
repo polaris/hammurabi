@@ -85,16 +85,22 @@ host::host(asio::any_io_executor executor, host_config cfg, udp_transport transp
 , cfg_{std::move(cfg)}
 , raft_endpoints_{raft_endpoints(cfg_)}
 , storage_{cfg_.data_dir}
-, replica_{raft_config(cfg_), &storage_, client_addresses(cfg_)} // loads term, vote and log from storage_
+, replica_{raft_config(cfg_), &storage_, client_addresses(cfg_), cfg_.snapshot_every} // loads from storage_
 , transport_{std::move(transport)}
 , acceptor_{std::move(acceptor)}
 , timer_{executor_}
-, last_term_{replica_.node().current_term()} {
+, last_term_{replica_.node().current_term()}
+, last_snapshot_{replica_.node().snapshot_index()} {
     if (storage_.discarded_bytes() > 0) {
         log::warning("cut {} bytes of an incomplete record off the end of the log (a crash during a write)",
                      storage_.discarded_bytes());
     }
-    log::info("starting in term {} with {} log entries", last_term_, replica_.node().log().size());
+    if (last_snapshot_ == 0) {
+        log::info("starting in term {} with {} log entries", last_term_, replica_.node().log().size());
+    } else {
+        log::info("starting in term {} with a snapshot up to index {} and {} log entries after it", last_term_,
+                  last_snapshot_, replica_.node().log().size());
+    }
 }
 
 void host::start() {
@@ -246,17 +252,24 @@ void host::flush() {
         });
         waiting_.erase(it);
     }
-    log_changes();
+    log_changes(out);
 }
 
-void host::log_changes() {
+void host::log_changes(const replica_output& out) {
     const auto& n = replica_.node();
-    if (n.current_role() == last_role_ && n.current_term() == last_term_) {
-        return;
+    if (n.current_role() != last_role_ || n.current_term() != last_term_) {
+        last_role_ = n.current_role();
+        last_term_ = n.current_term();
+        log::info("{} in term {}", role_name(last_role_), last_term_);
     }
-    last_role_ = n.current_role();
-    last_term_ = n.current_term();
-    log::info("{} in term {}", role_name(last_role_), last_term_);
+    // The snapshot from disk comes out as restored too, at the first flush; the startup line has logged it.
+    if (out.restored && *out.restored > last_snapshot_) {
+        log::info("installed the leader's snapshot up to index {}", *out.restored);
+    }
+    if (out.compacted) {
+        log::info("compacted the log up to index {}", *out.compacted);
+    }
+    last_snapshot_ = n.snapshot_index();
 }
 
 } // namespace hammurabi::net

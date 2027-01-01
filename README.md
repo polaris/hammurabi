@@ -26,8 +26,11 @@ Ur
 
 - **Leader election and log replication** (Raft paper §5), with randomized election timeouts, the no-op entry
   of a new leader, batching under a datagram size limit, and fast log backtracking.
-- **Persistence:** term, vote and log on disk with `fsync` (`F_FULLFSYNC` on macOS), atomic replacement of the
-  hard state, CRC-32 per log record, torn-write detection, and a lock against two servers on one directory.
+- **Persistence:** term, vote, snapshot and log on disk with `fsync` (`F_FULLFSYNC` on macOS), atomic replacement
+  of the hard state and the snapshot, CRC-32 per log record, torn-write detection, and a lock against two servers
+  on one directory.
+- **Snapshots** (Raft paper §7): each server compacts its log on its own; a follower that is too far behind gets
+  the leader's snapshot in chunks over UDP (InstallSnapshot).
 - **Client sessions** (dissertation §6.3): every write runs at most once, even when the client retries after a
   lost answer.
 - **Linearizable reads with ReadIndex** (dissertation §6.4): a read costs a heartbeat round, not a log entry.
@@ -41,11 +44,12 @@ Ur
 
 | Included | Not included |
 |---|---|
-| Leader election, log replication, commit rules | Snapshots / log compaction: the log grows forever |
-| Persistence of term, vote and log | Changing cluster membership at runtime |
-| `get`, `put`, `delete`, `cas` | Pre-vote, check-quorum, leader leases |
-| Client sessions: each write at most once | Authentication, encryption |
-| ReadIndex reads | Windows |
+| Leader election, log replication, commit rules | Changing cluster membership at runtime |
+| Persistence of term, vote, snapshot and log | Pre-vote, check-quorum, leader leases |
+| Snapshots, InstallSnapshot in chunks | Authentication, encryption |
+| `get`, `put`, `delete`, `cas` | Windows |
+| Client sessions: each write at most once | |
+| ReadIndex reads | |
 
 ## Quick start
 
@@ -106,18 +110,20 @@ hammurabi-server --id 2 --data-dir run/data/2 \
     --node 1=127.0.0.1:7001:8001 --node 2=127.0.0.1:7002:8002 --node 3=127.0.0.1:7003:8003
 ```
 
-Each `--node` is `ID=HOST:RAFT_PORT:CLIENT_PORT`; every server gets the full list, itself included. The server stops
-on SIGINT or SIGTERM, and on any disk error (after a failed `fsync`, nobody knows what is on disk).
+Each `--node` is `ID=HOST:RAFT_PORT:CLIENT_PORT`; every server gets the full list, itself included.
+`--snapshot-every N` takes a snapshot after every N applied entries (default 10 000; 0: never), and `--tick-ms`
+sets the length of a Raft tick (default 10). The server stops on SIGINT or SIGTERM, and on any disk error (after a
+failed `fsync`, nobody knows what is on disk).
 
 ## Tests
 
 ```sh
-ctest --preset conan-debug              # everything: about 240 tests, a few seconds
+ctest --preset conan-debug              # everything: about 280 tests, a few seconds
 ctest --preset conan-debug -L chaos     # only the randomized fault-injection tests
 ctest --preset conan-debug -L integration
 HAMMURABI_SEED=7 ./build/Debug/tests/sim/sim_tests "[chaos]"   # replay one seed of the chaos tests
-HAMMURABI_SEEDS=1000 ./build/Debug/tests/sim/sim_tests "[chaos]" # a long run: seeds 1 to 1000 (about 10 minutes)
-scripts/smoke_test.sh                   # real processes, signals and the CLI
+HAMMURABI_SEEDS=1000 ./build/Debug/tests/sim/sim_tests "[chaos]" # a long run: seeds 1 to 1000 (about 7 minutes)
+scripts/smoke_test.sh                   # real processes, signals, the CLI and snapshots
 scripts/check.sh                        # formatting, build and all tests: run before pushing
 ```
 
@@ -174,7 +180,11 @@ hammurabi-cli ──TCP──▶ hammurabi-server
 
 ## Known limitations
 
-- **No snapshots.** The log grows forever, and a restarting node replays all of it.
+- **Snapshots pause the server.** A snapshot serializes the whole state and writes it with `fsync` on the
+  server's one thread. The node keeps the last snapshot's bytes to send it, so the state is in memory twice, and a
+  follower behind the snapshot gets all of it.
+- **Data directories from before snapshots cannot be read.** Their log has no header; the server says so and
+  stops. Start the whole cluster again with empty data directories (`scripts/cluster.sh wipe`).
 - **No membership changes.** The cluster's members are fixed at startup.
 - **Never delete the data directory of a single node.** It would come back as a new member that has forgotten its
   votes and its log; Raft's safety depends on both. `scripts/cluster.sh wipe` deletes the whole cluster at once.

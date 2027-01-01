@@ -72,10 +72,15 @@ void file::write_all(std::span<const std::byte> data) {
 }
 
 std::vector<std::byte> file::read_all() const {
-    std::vector<std::byte> result(size());
+    return read_from(0);
+}
+
+std::vector<std::byte> file::read_from(std::uint64_t offset) const {
+    const auto end = size();
+    std::vector<std::byte> result(end > offset ? end - offset : 0);
     std::size_t done = 0;
     while (done < result.size()) {
-        const auto n = ::pread(fd_, result.data() + done, result.size() - done, static_cast<off_t>(done));
+        const auto n = ::pread(fd_, result.data() + done, result.size() - done, static_cast<off_t>(offset + done));
         if (n < 0) {
             if (errno == EINTR) {
                 continue;

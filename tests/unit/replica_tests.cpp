@@ -656,17 +656,17 @@ TEST_CASE("a replica takes a snapshot every snapshot_every applied entries", "[r
 
     const auto put = [&r, &client](const std::string& key) {
         r.submit(0, client.next(kv::put{.key = key, .value = "v"}));
-        (void)r.take_output();
+        return r.take_output();
     };
-    put("a"); // index 3: three entries applied
+    CHECK(put("a").compacted == 3); // index 3: three entries applied
     CHECK(r.node().snapshot_index() == 3);
     CHECK(r.node().log().empty());
     CHECK(store.load().snap.data == r.machine().snapshot()); // the state after index 3
 
-    put("b");
-    put("c");
+    CHECK_FALSE(put("b").compacted.has_value());
+    CHECK_FALSE(put("c").compacted.has_value());
     CHECK(r.node().snapshot_index() == 3);
-    put("d"); // index 6: three more since the snapshot
+    CHECK(put("d").compacted == 6); // index 6: three more since the snapshot
     CHECK(r.node().snapshot_index() == 6);
 }
 
@@ -704,7 +704,7 @@ TEST_CASE("a restarted replica starts from its snapshot and replays the entries 
     } // the replica is gone, its storage stays
 
     replica restarted(cfg, &store, {{1, "a"}}, 3);
-    (void)restarted.take_output(); // hands over the snapshot
+    CHECK(restarted.take_output().restored == 3); // the first output hands over the snapshot
     CHECK(restarted.machine().read(kv::get{.key = "x"}) == kv::result{.code = kv::status::ok, .value = "1"});
     // Index 4 is in the log, but the restarted node does not know yet that it is committed.
     CHECK(restarted.machine().read(kv::get{.key = "y"}) == kv::result{.code = kv::status::not_found});

@@ -133,6 +133,7 @@ replica_output replica::take_output() {
             throw std::runtime_error(std::format("the snapshot at index {} is not a valid state", snap.last_index));
         }
         machine_ = std::move(*restored);
+        out_.restored = snap.last_index;
         // The entries it replaces are never handed out one by one, so this node cannot tell their clients what became
         // of their requests. Send them to the leader (a retry is safe with sessions, step 5.2).
         while (!pending_.empty() && pending_.begin()->first <= snap.last_index) {
@@ -176,6 +177,7 @@ replica_output replica::take_output() {
         const auto applied = raft_out.committed.back().first;
         if (applied - node_.snapshot_index() >= snapshot_every_) {
             node_.compact(applied, machine_.snapshot());
+            out_.compacted = applied;
         }
     }
 

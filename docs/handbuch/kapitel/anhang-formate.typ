@@ -184,14 +184,36 @@ Im Log steht derselbe Befehl ohne das Versionsbyte, also mit 27 Byte, als Daten 
 
 #figure(
   feldtabelle(
+    [0], [4], [Kennung], [`u32` `0x484D534E`, die Buchstaben „HMSN“],
+    [4], [1], [Version], [`u8`, immer 1],
+    [5], [8], [`last_index`], [`u64`, der Index des letzten Eintrags, den der Snapshot ersetzt; nie 0],
+    [13], [8], [`last_term`], [`u64`, der Term dieses Eintrags],
+    [21], [$n$], [Daten], [der Zustand (@tab-fmt-zustand): alle Bytes bis zur Prüfsumme],
+    [21 + $n$], [4], [CRC], [`u32`, CRC-32 aller Bytes davor],
+  ),
+  caption: [Die Datei `snapshot`, 25 Byte plus der Zustand. Sie wird über `snapshot.tmp` atomar ersetzt und fehlt, solange der Server keinen Snapshot hat (@kap-snapshots-platte).],
+) <tab-fmt-snapshot>
+
+#figure(
+  feldtabelle(
+    [0], [4], [Kennung], [`u32` `0x484D4C47`, die Buchstaben „HMLG“],
+    [4], [1], [Version], [`u8`, immer 1],
+    [5], [8], [erster Index], [`u64`, der Index des ersten Datensatzes: 1 ohne Snapshot, sonst der Index hinter dem Snapshot],
+    [13], [4], [CRC], [`u32`, CRC-32 der Bytes 0 bis 12],
+  ),
+  caption: [Der Kopf der Datei `log`, 17 Byte. Ein neuer Kopf entsteht nur mit einer neuen Datei, über `log.tmp`.],
+) <tab-fmt-logkopf>
+
+#figure(
+  feldtabelle(
     [0], [4], [Länge], [`u32`, Länge des Eintrags],
     [4], [4], [CRC], [`u32`, CRC-32 des Eintrags],
     [8], [Länge], [Eintrag], [ein Log-Eintrag (@tab-fmt-eintrag)],
   ),
-  caption: [Ein Datensatz der Datei `log`. Die Datei ist eine Folge solcher Datensätze; ein unvollständiger oder falscher am Ende wird beim Laden abgeschnitten.],
+  caption: [Ein Datensatz der Datei `log`. Auf den Kopf folgt eine Folge solcher Datensätze; ein unvollständiger oder falscher am Ende wird beim Laden abgeschnitten.],
 ) <tab-fmt-log>
 
-Die Prüfsumme ist das verbreitete CRC-32 mit dem Polynom `0x04C11DB7` in gespiegelter Form (`0xEDB88320`), Startwert und Abschluss `0xFFFFFFFF`, wie bei Ethernet und zlib. Die Datei `lock` hat keinen Inhalt; sie dient nur der Sperre mit `flock`.
+Die Prüfsumme ist das verbreitete CRC-32 mit dem Polynom `0x04C11DB7` in gespiegelter Form (`0xEDB88320`), Startwert und Abschluss `0xFFFFFFFF`, wie bei Ethernet und zlib. Die Datei `lock` hat keinen Inhalt; sie dient nur der Sperre mit `flock`. Eine übrig gebliebene `.tmp`-Datei stammt von einem Absturz vor ihrem `rename`. `load` beachtet sie nicht, und das nächste Ersetzen überschreibt sie.
 
 == Grenzen
 
@@ -205,7 +227,7 @@ Die Prüfsumme ist das verbreitete CRC-32 mit dem Polynom `0x04C11DB7` in gespie
     [Schlüssel und Werte einer Anfrage], [1024 Byte], [ein Befehl passt sicher in einen Eintrag],
     [Frame auf TCP], [65 536 Byte], [Schutz vor riesigen Längenangaben],
     [Empfangspuffer für UDP], [65 507 Byte], [die größte mögliche UDP-Nutzlast: nichts wird abgeschnitten],
-    [Sessions], [10 000], [danach wird die am längsten unbenutzte verdrängt],
+    [Sessions], [10~000], [danach wird die am längsten unbenutzte verdrängt],
   ),
   caption: [Die festen Grenzen.],
 ) <tab-fmt-grenzen>

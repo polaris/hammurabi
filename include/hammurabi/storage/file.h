@@ -28,6 +28,7 @@ public:
 
     void write_all(std::span<const std::byte> data);       // at the current position (the end, with O_APPEND)
     [[nodiscard]] std::vector<std::byte> read_all() const; // the whole file, from the start
+    [[nodiscard]] std::vector<std::byte> read_from(std::uint64_t offset) const; // from offset to the end
     void sync(); // data and metadata on the disk: fsync, or fcntl(F_FULLFSYNC) on macOS
     void truncate(std::uint64_t size);
     [[nodiscard]] std::uint64_t size() const;

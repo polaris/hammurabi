@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end test with real processes, real signals and the real CLI (PLAN.md, step 7.5):
-# three nodes, writes, a crashed leader, its restart, and a restart of the whole cluster.
+# End-to-end test with real processes, real signals and the real CLI (PLAN.md, steps 7.5 and 10.5):
+# three nodes, writes, a crashed leader, its restart, a follower that catches up through the leader's snapshot,
+# and a restart of the whole cluster. The servers take a snapshot every 5 entries, so all of it runs with snapshots.
 # Uses its own run directory and ports, so it does not disturb a cluster started by hand.
 set -euo pipefail
 
@@ -10,6 +11,7 @@ tmp="${TMPDIR:-/tmp}"
 export HAMMURABI_RUN_DIR="${HAMMURABI_RUN_DIR:-$(mktemp -d "${tmp%/}/hammurabi-smoke.XXXXXX")}"
 export HAMMURABI_RAFT_BASE="${HAMMURABI_RAFT_BASE:-17000}"
 export HAMMURABI_CLIENT_BASE="${HAMMURABI_CLIENT_BASE:-18000}"
+export HAMMURABI_SNAPSHOT_EVERY="${HAMMURABI_SNAPSHOT_EVERY:-5}"
 cluster="$root/scripts/cluster.sh"
 
 [ -x "$cli" ] || { echo "no CLI binary at $cli (build first, or set HAMMURABI_CLI)" >&2; exit 1; }
@@ -99,12 +101,36 @@ expect_value era old-babylonian
 expect_value law 282
 "$cluster" restart "$other"
 
-echo "== stop the whole cluster and start it again: the data was on disk"
+echo "== kill a follower and write until the leader has compacted past it; then it needs the leader's snapshot"
+current="$(leader)"
+[ -n "$current" ] || fail "no leader found in the logs"
+follower=$((current % 3 + 1))
+third=$((follower % 3 + 1))
+"$cluster" kill "$follower"
+# Each put is two log entries, the CLI's session and the put: 12 entries, more than two snapshots' worth.
+for i in 1 2 3 4 5 6; do
+    kv put "tablet$i" "line $i" >/dev/null || fail "put tablet$i"
+done
+grep -q "compacted the log" "$HAMMURABI_RUN_DIR/$current.log" || fail "node $current never compacted its log"
+lines_before="$(wc -l <"$HAMMURABI_RUN_DIR/$follower.log")"
+"$cluster" restart "$follower"
+"$cluster" kill "$third" # now every majority needs the restarted follower
+kv put seal cylinder >/dev/null || fail "put with the restarted follower in the majority"
+expect_value seal cylinder
+expect_value tablet6 "line 6"
+tail -n +"$((lines_before + 1))" "$HAMMURABI_RUN_DIR/$follower.log" | grep -q "installed the leader's snapshot" ||
+    fail "node $follower did not install the leader's snapshot"
+echo "ok: node $follower caught up through the leader's snapshot"
+"$cluster" restart "$third"
+
+echo "== stop the whole cluster and start it again: snapshots and logs were on disk"
 "$cluster" stop
 "$cluster" start 3 >/dev/null
 expect_value city Ur
 expect_value king Hammurabi
 expect_value law 282
 expect_value era old-babylonian
+expect_value tablet1 "line 1"
+expect_value seal cylinder
 
 echo "smoke test passed"

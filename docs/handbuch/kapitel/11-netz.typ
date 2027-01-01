@@ -172,7 +172,7 @@ hammurabi-server --id 1 --data-dir run/data/1 \
   --node 1=127.0.0.1:7001:8001 --node 2=127.0.0.1:7002:8002 --node 3=127.0.0.1:7003:8003
 ```
 
-Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. `--tick-ms` ändert die Länge eines Ticks (Standard 10), `--verbose` schaltet Debug-Meldungen ein. `SIGINT` und `SIGTERM` halten den Server geordnet an. Jede Exception aus dem Host, etwa ein Plattenfehler oder ein belegter Port, landet in `main`, wird ausgegeben und beendet den Prozess mit Code 1.
+Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. `--tick-ms` ändert die Länge eines Ticks (Standard 10). `--snapshot-every` sagt, nach wie vielen angewendeten Einträgen der Server den nächsten Snapshot nimmt (Standard 10~000, 0 heißt nie; @kap-snapshots-server). `--verbose` schaltet Debug-Meldungen ein. `SIGINT` und `SIGTERM` halten den Server geordnet an. Jede Exception aus dem Host, etwa ein Plattenfehler oder ein belegter Port, landet in `main`, wird ausgegeben und beendet den Prozess mit Code 1.
 
 *`hammurabi-cli`* führt eine Operation aus: `get KEY`, `put KEY VALUE`, `delete KEY` oder `cas KEY NEW` mit `--expect VALUE` oder `--expect-absent`. `--servers` nennt die Client-Adressen (Standard: der Cluster von `cluster.sh`), `--timeout-ms` die Gesamtfrist. Der Exit-Code sagt Skripten, was geschah:
 
@@ -207,7 +207,9 @@ Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. `--tick-ms` �
   caption: [Die Befehle von `cluster.sh`. Das Verzeichnis eines einzelnen Knotens zu löschen, ist nicht vorgesehen: Er käme als neues Mitglied zurück, das seine Stimmen und sein Log vergessen hat.],
 ) <tab-cluster>
 
-`scripts/smoke_test.sh` prüft das Zusammenspiel mit echten Prozessen und Signalen: drei Knoten starten; schreiben, lesen, `cas`; ein fehlender Schlüssel ergibt Code 1; den Leader töten und weiterschreiben; den alten Leader neu starten und einen anderen Knoten töten, sodass jede Mehrheit den neu gestarteten braucht; zuletzt den ganzen Cluster anhalten und neu starten, und alle Werte müssen noch da sein.
+Umgebungsvariablen ändern Verzeichnis und Ports; `HAMMURABI_SNAPSHOT_EVERY` gibt allen Knoten `--snapshot-every` mit.
+
+`scripts/smoke_test.sh` prüft das Zusammenspiel mit echten Prozessen und Signalen: drei Knoten starten; schreiben, lesen, `cas`; ein fehlender Schlüssel ergibt Code 1; den Leader töten und weiterschreiben; den alten Leader neu starten und einen anderen Knoten töten, sodass jede Mehrheit den neu gestarteten braucht; einen Follower töten und so lange schreiben, bis der Leader über dessen Log hinaus kompaktiert hat, sodass der Follower nach dem Neustart den Snapshot des Leaders braucht; zuletzt den ganzen Cluster anhalten und neu starten, und alle Werte müssen noch da sein. Die Server nehmen dabei alle 5 Einträge einen Snapshot, also läuft der ganze Test mit Snapshots (@kap-snapshots-server).
 
 #fragen(
   [Warum hält `udp_transport::send` die Bytes in einem `shared_ptr`, den der Handler kopiert?],

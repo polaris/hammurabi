@@ -343,14 +343,14 @@ Index. [Zeile 126](../src/raft/node.cpp#L126) speichert die Stimme, bevor die An
 
 **Lesen**
 
-- [`class replica`](../include/hammurabi/replica/replica.h#L36-L69).
+- [`class replica`](../include/hammurabi/replica/replica.h#L41-L74).
 - [`follows_session_rules`](../src/replica/replica.cpp#L42-L51): offensichtlich falsche Anfragen kommen gar nicht
   erst ins Log.
 - [`submit`](../src/replica/replica.cpp#L87-L118): Leseanfragen über ReadIndex, Schreibzugriffe über `propose`.
-- [`take_output`](../src/replica/replica.cpp#L120-L214): erst einen Snapshot einspielen, falls einer kommt, dann
+- [`take_output`](../src/replica/replica.cpp#L120-L216): erst einen Snapshot einspielen, falls einer kommt, dann
   anwenden, vielleicht kompaktieren, Leseanfragen beantworten und aufräumen. Die Snapshots kommen in Station 16
   dran.
-- [`to_response`](../src/replica/replica.cpp#L224-L235): aus dem Leader-Hinweis wird mit `std::optional::transform`
+- [`to_response`](../src/replica/replica.cpp#L226-L237): aus dem Leader-Hinweis wird mit `std::optional::transform`
   eine Client-Adresse.
 
 **Test dazu:** [eine wartende Leseanfrage nach Verlust der Mehrheit](../tests/unit/replica_tests.cpp#L570-L590).
@@ -380,8 +380,8 @@ werden. *Handbuch, Kapitel 12.*
 **Lesen**
 
 - Das Netz: [`send`](../tests/sim/network.h#L121-L137) und [`deliver`](../tests/sim/network.h#L140-L150).
-- Der Cluster: [`step`](../tests/sim/cluster.cpp#L70-L110), [`distribute`](../tests/sim/cluster.cpp#L132-L156),
-  [`crash` und `restart`](../tests/sim/cluster.cpp#L228-L240).
+- Der Cluster: [`step`](../tests/sim/cluster.cpp#L70-L110), [`distribute`](../tests/sim/cluster.cpp#L132-L162),
+  [`crash` und `restart`](../tests/sim/cluster.cpp#L234-L246).
 - Der Invariantenprüfer: [`observe_leader`](../tests/sim/invariant_checker.cpp#L17-L27),
   [`check_log_matching`](../tests/sim/invariant_checker.cpp#L41-L59),
   [`check_leader_completeness`](../tests/sim/invariant_checker.cpp#L66-L91).
@@ -434,19 +434,22 @@ ersetzen oder `log_ok` ganz weglassen, und sieh zu, welcher Test ihn findet. Dan
 
 **Lesen**
 
-- [`class file`](../include/hammurabi/storage/file.h#L18-L43): der einzige Besitzer eines Dateideskriptors.
-- [`write_all`](../src/storage/file.cpp#L61-L72) und [`sync`](../src/storage/file.cpp#L94-L109)
+- [`class file`](../include/hammurabi/storage/file.h#L18-L44): der einzige Besitzer eines Dateideskriptors.
+- [`write_all`](../src/storage/file.cpp#L61-L72) und [`sync`](../src/storage/file.cpp#L99-L114)
   (`F_FULLFSYNC` auf macOS).
-- [`encode_hard_state`](../src/storage/file_storage.cpp#L31-L44) und
-  [`decode_hard_state`](../src/storage/file_storage.cpp#L46-L65).
-- [`open_locked`](../src/storage/file_storage.cpp#L67-L74): ein Verzeichnis, ein Prozess.
-- [`load`](../src/storage/file_storage.cpp#L130-L162), [`save_hard_state`](../src/storage/file_storage.cpp#L164-L175),
-  [`append`](../src/storage/file_storage.cpp#L177-L188), [`truncate`](../src/storage/file_storage.cpp#L190-L197).
+- [`encode_hard_state`](../src/storage/file_storage.cpp#L65-L73) und
+  [`decode_hard_state`](../src/storage/file_storage.cpp#L75-L90).
+- [`open_locked`](../src/storage/file_storage.cpp#L171-L178): ein Verzeichnis, ein Prozess.
+- [`replace_file`](../src/storage/file_storage.cpp#L158-L169): atomar ersetzen, für `hard_state`, `snapshot` und
+  jede neue Log-Datei.
+- [`load`](../src/storage/file_storage.cpp#L236-L293), [`save_hard_state`](../src/storage/file_storage.cpp#L295-L297),
+  [`append`](../src/storage/file_storage.cpp#L299-L310), [`truncate`](../src/storage/file_storage.cpp#L312-L320).
+  Was `load` mit dem Snapshot und dem Kopf des Logs macht, kommt in Station 16.
 
-**Test dazu:** [ein abgerissenes Ende](../tests/unit/file_storage_tests.cpp#L195-L240).
+**Test dazu:** [ein abgerissenes Ende](../tests/unit/file_storage_tests.cpp#L196-L241).
 
-**Ausprobieren:** `xxd run/data/1/hard_state` nach einem Cluster-Start, und mit Anhang A des Handbuchs Byte für
-Byte lesen.
+**Ausprobieren:** `xxd run/data/1/hard_state` und `xxd run/data/1/log | head` nach einem Cluster-Start, und mit
+Anhang A des Handbuchs Byte für Byte lesen. Die ersten 17 Byte des Logs sind sein Kopf.
 
 **Fragen**
 
@@ -475,12 +478,12 @@ Byte lesen.
 - [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55) und
   [`receive`](../src/net/udp_transport.cpp#L57-L75).
 - [`frame_stream::read`](../src/net/frame_stream.cpp#L25-L55) und [`write`](../src/net/frame_stream.cpp#L57-L65).
-- [`class host`](../include/hammurabi/net/host.h#L38-L87), besonders die Reihenfolge der Member.
-- [Konstruktor](../src/net/host.cpp#L83-L98), [`stop`](../src/net/host.cpp#L106-L119),
-  [`spawn`](../src/net/host.cpp#L125-L133).
-- Die Koroutinen: [`tick_loop`](../src/net/host.cpp#L135-L148), [`receive_loop`](../src/net/host.cpp#L150-L162),
-  [`accept_loop`](../src/net/host.cpp#L164-L179), [`serve_client`](../src/net/host.cpp#L195-L223).
-- [`async_submit`](../src/net/host.cpp#L181-L193) und [`flush`](../src/net/host.cpp#L230-L250).
+- [`class host`](../include/hammurabi/net/host.h#L39-L89), besonders die Reihenfolge der Member.
+- [Konstruktor](../src/net/host.cpp#L83-L104), [`stop`](../src/net/host.cpp#L112-L125),
+  [`spawn`](../src/net/host.cpp#L131-L139).
+- Die Koroutinen: [`tick_loop`](../src/net/host.cpp#L141-L154), [`receive_loop`](../src/net/host.cpp#L156-L168),
+  [`accept_loop`](../src/net/host.cpp#L170-L185), [`serve_client`](../src/net/host.cpp#L201-L229).
+- [`async_submit`](../src/net/host.cpp#L187-L199) und [`flush`](../src/net/host.cpp#L236-L256).
 
 **Fragen**
 
@@ -547,10 +550,10 @@ Byte lesen.
 
 **Lesen**
 
-- [`hammurabi-server`](../apps/server/main.cpp#L90-L126): Optionen, Signale, eine Exception beendet mit Code 1.
+- [`hammurabi-server`](../apps/server/main.cpp#L93-L133): Optionen, Signale, eine Exception beendet mit Code 1.
 - [`hammurabi-cli`](../apps/cli/main.cpp#L96-L167) und [`report`](../apps/cli/main.cpp#L56-L81): Unterbefehle,
   Größenprüfung vor dem Senden, Exit-Codes.
-- [`scripts/cluster.sh`](../scripts/cluster.sh#L91-L113) (`cmd_start`) und die übrigen Befehle darunter.
+- [`scripts/cluster.sh`](../scripts/cluster.sh#L95-L117) (`cmd_start`) und die übrigen Befehle darunter.
 - [`scripts/smoke_test.sh`](../scripts/smoke_test.sh).
 
 **Fragen**
@@ -603,8 +606,8 @@ Byte lesen.
 ## Station 16: Snapshots
 
 **Ziel:** Verstehen, wie hammurabi das Log begrenzt: der Zustand als Bytes, ein Snapshot vor dem Log,
-InstallSnapshot in Stücken für Follower, die zu weit zurückliegen, und die Replica, die entscheidet, wann ein
-Snapshot entsteht. *Handbuch, Kapitel 13.*
+InstallSnapshot in Stücken für Follower, die zu weit zurückliegen, die Replica, die entscheidet, wann ein
+Snapshot entsteht, und die beiden Dateien, die auch nach einem Absturz zusammenpassen. *Handbuch, Kapitel 13.*
 
 **Lesen**
 
@@ -625,23 +628,43 @@ Snapshot entsteht. *Handbuch, Kapitel 13.*
 - Die Tests in [`raft_snapshot_tests.cpp`](../tests/unit/raft_snapshot_tests.cpp), zuletzt
   [`lagging_cluster`](../tests/unit/raft_snapshot_tests.cpp#L165-L267) und
   [der Test mit der verlustbehafteten Verbindung](../tests/unit/raft_snapshot_tests.cpp#L770-L808).
-- Die Replica: [wann sie kompaktiert](../src/replica/replica.cpp#L175-L180) und
-  [wie sie einen Snapshot einspielt](../src/replica/replica.cpp#L128-L142).
+- Die Replica: [wann sie kompaktiert](../src/replica/replica.cpp#L176-L182) und
+  [wie sie einen Snapshot einspielt](../src/replica/replica.cpp#L128-L143).
 - Die Simulation: [`log_view`](../tests/sim/invariant_checker.h#L24-L32), wie der Invariantenprüfer ein
   kompaktiertes Log sieht; [`chaos_options`](../tests/sim/sim_tests.cpp#L82-L92), wie oft die Chaos-Läufe
   Snapshots nehmen; und die gezielten Tests [InstallSnapshot nach einem
   Absturz](../tests/sim/sim_tests.cpp#L862-L883) und [Neustart aller Knoten aus ihren
   Snapshots](../tests/sim/sim_tests.cpp#L885-L905).
+- Die Platte: [`save_snapshot`](../src/storage/file_storage.cpp#L322-L327) und
+  [`replace_log`](../src/storage/file_storage.cpp#L329-L349); in [`load`](../src/storage/file_storage.cpp#L236-L293)
+  das Überspringen in [Zeile 273](../src/storage/file_storage.cpp#L273) und das Aufräumen in
+  [Zeilen 286–291](../src/storage/file_storage.cpp#L286-L291); dazu
+  [`read_log_header`](../src/storage/file_storage.cpp#L132-L153) und der Test für den
+  [Absturz zwischen den beiden Schritten](../tests/unit/file_storage_tests.cpp#L326-L362).
+- Der Server: [`log_changes`](../src/net/host.cpp#L258-L273) und der Abschnitt des Smoke-Tests, in dem
+  [ein Follower über den Snapshot des Leaders aufholt](../scripts/smoke_test.sh#L104-L124).
 
 **Achte auf:** die Reihenfolge der Speicheraufrufe in `compact` und in `install`; sie ist verschieden, und beide
-Reihenfolgen haben ihren Grund. Und darauf, dass `restore` in `output` vor `committed` steht und die Replica ihn
-deshalb vor der Schleife über die Einträge einspielt.
+Reihenfolgen haben ihren Grund. Darauf, dass `restore` in `output` vor `committed` steht und die Replica ihn
+deshalb vor der Schleife über die Einträge einspielt. Und auf die Reihenfolge in `save_snapshot`: erst die
+Snapshot-Datei, dann das Log, eine Ebene tiefer dieselbe Regel wie in `compact`.
 
 **Ausprobieren**
 
 ```sh
 ./build/Debug/tests/unit/unit_tests "[install]"
+./build/Debug/tests/unit/unit_tests "[storage][snapshot]"
 ./build/Debug/tests/sim/sim_tests "[snapshot]"
+```
+
+Und im echten Cluster, mit einem Snapshot alle 5 Einträge (vorher `scripts/cluster.sh wipe`, falls `run/` noch
+Daten einer Fassung ohne Snapshots enthält; deren Log hat keinen Kopf, und die Server halten an):
+
+```sh
+HAMMURABI_SNAPSHOT_EVERY=5 scripts/cluster.sh start 3
+for i in 1 2 3 4 5; do ./build/Debug/apps/cli/hammurabi-cli put k$i v$i; done
+grep -hE "compacted|installed" run/*.log
+ls -l run/data/1 && xxd run/data/1/snapshot | head
 ```
 
 **Fragen**
@@ -652,6 +675,10 @@ deshalb vor der Schleife über die Einträge einspielt.
 3. Warum zählt eine `install_snapshot_reply` für ReadIndex?
 4. Warum ruft die Replica `compact` direkt nach der Schleife über die committeten Einträge und mit dem Index des
    letzten davon?
+5. Der Server stürzt in `save_snapshot` ab, nachdem die Snapshot-Datei ersetzt ist, aber bevor das neue Log
+   umbenannt ist. Was findet `load`, und was tut es?
+6. Warum muss `load` das Log danach selbst ersetzen? Würde es nicht reichen, die Datensätze zu überspringen, die
+   der Snapshot abdeckt?
 
 <details><summary>Antworten</summary>
 
@@ -667,6 +694,14 @@ deshalb vor der Schleife über die Einträge einspielt.
 4. Die Bytes müssen zu genau einem Index passen. Nach der Schleife hat die Zustandsmaschine alles bis zum letzten
    herausgegebenen Eintrag angewendet und nichts darüber hinaus; genau das ist dieser Index. An einer anderen
    Stelle gehörte der Zustand zu einem anderen Index, und Einträge gingen verloren oder wirkten doppelt.
+5. Den neuen Snapshot und das alte Log, dessen Kopf einen kleineren ersten Index nennt. Die Einträge bis zum
+   Snapshot stehen doppelt auf der Platte. `load` überspringt die Datensätze, die der Snapshot abdeckt, und
+   ersetzt am Ende das Log durch eines, das direkt hinter dem Snapshot beginnt. Ohne den Kopf wüsste es nicht,
+   dass das alte Log zu früh beginnt, und nummerierte seine Datensätze falsch.
+6. Nach einer Installation kann das alte Log vor dem Snapshot enden, etwa mit den Einträgen 1 und 2 bei einem
+   Snapshot bis 5. Das nächste `append` hinge Eintrag 6 hinter Datensatz 2, und beim nächsten Laden hieße er
+   Index 3, den der Snapshot abdeckt: Er würde übersprungen und wäre verloren, obwohl der Knoten ihn bestätigt
+   hat. Der Test für diesen Absturz findet genau das, wenn der Aufruf fehlt.
 
 </details>
 
@@ -683,22 +718,22 @@ Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
    [`client::execute`](../src/net/client.cpp#L76-L104).
 2. `execute` meldet eine Session an und schickt dann die Anfrage mit Nummer 1 über
    [`send`](../src/net/client.cpp#L106-L152) und [`try_server`](../src/net/client.cpp#L154-L183).
-3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L195-L223) den Frame, dekodiert die Anfrage und wartet
-   in [`async_submit`](../src/net/host.cpp#L181-L193).
+3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L201-L229) den Frame, dekodiert die Anfrage und wartet
+   in [`async_submit`](../src/net/host.cpp#L187-L199).
 4. [`replica::submit`](../src/replica/replica.cpp#L87-L118) kodiert den Befehl und ruft
    [`node::propose`](../src/raft/node.cpp#L389-L401).
 5. `propose` hängt den Eintrag über [`append_to_log`](../src/raft/node.cpp#L258-L261) an; das landet in
-   [`file_storage::append`](../src/storage/file_storage.cpp#L177-L188) mit einem `fsync`.
+   [`file_storage::append`](../src/storage/file_storage.cpp#L299-L310) mit einem `fsync`.
 6. [`send_append_entries`](../src/raft/node.cpp#L403-L431) erzeugt die Nachrichten; nach
-   [`flush`](../src/net/host.cpp#L230-L250) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
+   [`flush`](../src/net/host.cpp#L236-L256) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
    sie ab.
-7. Auf Knoten 2 nimmt [`receive_loop`](../src/net/host.cpp#L150-L162) das Datagramm an;
+7. Auf Knoten 2 nimmt [`receive_loop`](../src/net/host.cpp#L156-L168) das Datagramm an;
    [`handle(append_entries)`](../src/raft/node.cpp#L139-L185) speichert den Eintrag und antwortet.
 8. Zurück auf Knoten 1: [`handle(append_entries_reply)`](../src/raft/node.cpp#L269-L299) erhöht `match_index`,
    [`maybe_advance_commit`](../src/raft/node.cpp#L331-L345) erkennt die Mehrheit.
-9. [`replica::take_output`](../src/replica/replica.cpp#L120-L214) wendet den Eintrag mit
+9. [`replica::take_output`](../src/replica/replica.cpp#L120-L216) wendet den Eintrag mit
    [`state_machine::apply`](../src/kv/state_machine.cpp#L90-L135) an und findet den wartenden Client in `pending_`.
-10. [`flush`](../src/net/host.cpp#L230-L250) postet den Handler, `serve_client` schreibt die Antwort, und
+10. [`flush`](../src/net/host.cpp#L236-L256) postet den Handler, `serve_client` schreibt die Antwort, und
     [`report`](../apps/cli/main.cpp#L56-L81) druckt „ok“.
 
 **Zum Schluss:** Erkläre jemandem in fünf Minuten, ohne Notizen,
