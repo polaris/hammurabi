@@ -182,7 +182,7 @@ may be gone.
   stops otherwise: the others would go on sending to the stored ones.
 
 The leader changes the members itself, one server at a time (dissertation §4.1); PLAN.md, section 5.14, has the
-seven rules.
+eight rules.
 
 - **One voter at a time.** `propose_configuration` appends a configuration that differs from the current one in at
   most one voter, so every old majority overlaps every new one. It refuses while the previous change is not
@@ -191,7 +191,12 @@ seven rules.
 - **New servers start as learners.** The leader promotes a learner itself once its match index reaches the commit
   index, with an ordinary one-voter change, so an empty server never holds up commits.
 - **A leader may remove itself.** It leads until the change is committed, without counting itself, then steps
-  down; as a non-member it never starts an election.
+  down; once it knows that its removal is committed, it never starts an election again.
+- **A former voter may still be needed.** If a leader that removed itself loses its leadership before the change
+  is committed, the others may still count with the old configuration and need its vote, which it refuses because
+  their logs lack the entry (dissertation §4.2.2, Figure 4.6). So a node that was a voter in the configuration
+  before its latest one asks for votes until that configuration is committed; its own vote does not count
+  (`may_campaign`, rule 8).
 - **Removed servers do not disrupt.** A node ignores RequestVote while it leads, or while it has heard from a
   leader within the minimum election timeout (dissertation §4.2.3). A removed server gets no more messages, so as
   long as the leader's heartbeats arrive, its higher term reaches nobody.
@@ -279,6 +284,7 @@ libraries), no iteration over unordered containers, no real time.
 | One voter per change, no joint consensus | Old and new majorities overlap by themselves; every change is an ordinary entry, counted with one configuration |
 | New servers start as learners, promoted by the leader | An empty voter would hold up commits until it caught up; the leader knows every match index anyway |
 | Ignore RequestVote while a leader is heard | One condition in one place keeps removed servers from deposing a working leader |
+| A former voter asks for votes until its removal is committed | It may be the only server that can be elected (dissertation Figure 4.6); a former learner was never needed, so it never asks |
 | Admin requests in the client protocol, without sessions | A retry finds the requested state and changes nothing; the client's leader search and retries come for free |
 | A change is done when its entry is committed | Like a command; waiting for a promotion would tie the answer to how fast a new server catches up |
 | The host hears strangers and answers where they sent from | A new server must hear a leader it does not know; the same rule as in the core |
