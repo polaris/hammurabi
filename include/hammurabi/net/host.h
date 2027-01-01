@@ -30,6 +30,7 @@ struct host_config {
     std::filesystem::path data_dir;
     std::vector<node_address> nodes;             // every member, this node included
     std::chrono::milliseconds tick_duration{10}; // one Raft tick (section 5.2)
+    std::uint64_t snapshot_every = 10'000;       // applied entries between two snapshots; 0: never (section 5.13)
 };
 
 // The I/O shell around one replica (section 5.1): a timer turns into tick(), datagrams into receive(), client
@@ -64,7 +65,7 @@ private:
     void spawn(asio::awaitable<void> loop);
     void flush(); // sends what the replica produced and completes the waiting submits
     [[nodiscard]] bool from_member(raft::node_id id, const asio::ip::udp::endpoint& sender) const;
-    void log_changes();
+    void log_changes(const replica_output& out); // role, term and snapshots
 
     asio::any_io_executor executor_;
     host_config cfg_;
@@ -84,6 +85,7 @@ private:
     bool stopped_ = false;
     raft::role last_role_ = raft::role::follower;
     raft::term_t last_term_ = 0;
+    raft::log_index last_snapshot_ = 0; // the snapshot index logged last: at startup, then on every change
 };
 
 } // namespace hammurabi::net

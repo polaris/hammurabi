@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -31,6 +32,10 @@ struct replica_output {
     // The entries applied in this round, passed on from the node. The simulation checks them (State Machine
     // Safety); the host ignores them.
     std::vector<std::pair<raft::log_index, raft::log_entry>> committed;
+    // Snapshots in this round, for logs and the simulation's history: the index of the snapshot the state machine
+    // started over from (after a restart, or the leader's), and the index up to which the replica compacted.
+    std::optional<raft::log_index> restored;
+    std::optional<raft::log_index> compacted;
 };
 
 class replica {

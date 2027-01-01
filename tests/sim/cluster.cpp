@@ -134,8 +134,14 @@ void cluster::distribute(raft::node_id id, replica_output output) {
         record(std::format("t={} send    {}", now_, packet));
         net_.send(std::move(packet), now_);
     }
+    if (output.restored) {
+        record(std::format("t={} restore node {} index {}", now_, id, *output.restored));
+    }
     for (const auto& [index, entry] : output.committed) {
         record(std::format("t={} commit  node {} index {} {}", now_, id, index, entry));
+    }
+    if (output.compacted) {
+        record(std::format("t={} compact node {} index {}", now_, id, *output.compacted));
     }
     invariant_checker_.observe_committed(id, output.committed);
     for (auto& [request, response] : output.responses) {

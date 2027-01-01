@@ -1,6 +1,7 @@
 #include "raft_string_makers.h" // IWYU pragma: keep
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <fcntl.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
@@ -262,4 +263,192 @@ TEST_CASE("file_storage: a node votes, appends, and comes back with the same sta
     CHECK(n.current_term() == 1);
     CHECK(std::vector(n.log().begin(), n.log().end()) == log_before);
     CHECK(log_before.size() == 2); // the no-op and the command
+}
+
+namespace {
+
+using hammurabi::raft::snapshot;
+
+// A crash, as the disk would see it: the files as they were at some earlier moment.
+struct saved_files {
+    std::vector<std::byte> log;
+    explicit saved_files(const std::filesystem::path& directory) : log{read(directory / "log")} {}
+};
+
+} // namespace
+
+TEST_CASE("file_storage: a snapshot survives a restart, and the log keeps only the entries after it",
+          "[storage][snapshot]") {
+    const temp_dir dir;
+    const snapshot first{.last_index = 2, .last_term = 1, .data = bytes_of("state after 2")};
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().log.empty());
+        storage.append(std::vector{command(1, "a"), command(1, "b"), command(2, "c")});
+        storage.save_snapshot(first);
+        storage.append(std::vector{command(2, "d")}); // index 4: appending goes on behind the snapshot
+    }
+    {
+        file_storage storage{dir.path()};
+        const auto state = storage.load();
+        CHECK(state.snap == first);
+        CHECK(state.log == std::vector{command(2, "c"), command(2, "d")});
+        CHECK_FALSE(std::filesystem::exists(dir.path() / "snapshot.tmp")); // both renamed into place
+        CHECK_FALSE(std::filesystem::exists(dir.path() / "log.tmp"));
+
+        storage.truncate(4); // indexes stay absolute: 4 is "d"
+        storage.save_snapshot({.last_index = 3, .last_term = 2, .data = bytes_of("state after 3")});
+        storage.append(std::vector{command(3, "e")});
+    }
+    file_storage storage{dir.path()};
+    const auto state = storage.load();
+    CHECK(state.snap == snapshot{.last_index = 3, .last_term = 2, .data = bytes_of("state after 3")});
+    CHECK(state.log == std::vector{command(3, "e")});
+}
+
+TEST_CASE("file_storage: a snapshot beyond the end of the log leaves a log that continues after it",
+          "[storage][snapshot]") {
+    // What installing a leader's snapshot does to a follower whose log is short.
+    const temp_dir dir;
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().log.empty());
+        storage.append(std::vector{command(1, "a"), command(1, "b")});
+        storage.save_snapshot({.last_index = 5, .last_term = 3, .data = bytes_of("state after 5")});
+        storage.append(std::vector{command(3, "f")}); // index 6
+    }
+    file_storage storage{dir.path()};
+    const auto state = storage.load();
+    CHECK(state.snap.last_index == 5);
+    CHECK(state.log == std::vector{command(3, "f")});
+}
+
+TEST_CASE("file_storage: a crash between saving the snapshot and replacing the log", "[storage][snapshot]") {
+    // save_snapshot writes the snapshot file, then replaces the log. The test puts the old log back, as if the
+    // crash came before the rename. load skips the records the snapshot covers and replaces the log itself.
+    const temp_dir dir;
+    snapshot snap;
+    std::vector<log_entry> after;
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().log.empty());
+        SECTION("the old log goes on after the snapshot") {
+            storage.append(std::vector{command(1, "a"), command(1, "b"), command(2, "c")});
+            snap = {.last_index = 2, .last_term = 1, .data = bytes_of("state after 2")};
+            after = {command(2, "c")};
+        }
+        SECTION("the old log ends before the snapshot does, as after an install") {
+            // Here only replacing the log in load helps: appended to the old file, the next entry would follow "b"
+            // and be read back as index 3.
+            storage.append(std::vector{command(1, "a"), command(1, "b")});
+            snap = {.last_index = 5, .last_term = 3, .data = bytes_of("state after 5")};
+        }
+        const saved_files before_rename{dir.path()};
+        storage.save_snapshot(snap);
+        overwrite(dir.path() / "log", before_rename.log);
+    }
+    {
+        file_storage storage{dir.path()};
+        const auto state = storage.load();
+        CHECK(state.snap == snap);
+        CHECK(state.log == after);
+        storage.append(std::vector{command(4, "next")}); // index snap.last_index + after.size() + 1
+    }
+    after.push_back(command(4, "next"));
+    file_storage storage{dir.path()};
+    const auto state = storage.load();
+    CHECK(state.snap == snap);
+    CHECK(state.log == after);
+}
+
+TEST_CASE("file_storage: a corrupt snapshot is detected", "[storage][snapshot]") {
+    const temp_dir dir;
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().log.empty());
+        storage.append(std::vector{command(1, "a")});
+        storage.save_snapshot({.last_index = 1, .last_term = 1, .data = bytes_of("state")});
+    }
+    auto content = read(dir.path() / "snapshot");
+
+    SECTION("a flipped byte: the CRC no longer matches") {
+        content[10] ^= std::byte{0x01};
+    }
+    SECTION("cut short") {
+        content.resize(content.size() - 1);
+    }
+    SECTION("empty") {
+        content.clear();
+    }
+    overwrite(dir.path() / "snapshot", content);
+    file_storage storage{dir.path()};
+    CHECK_THROWS_AS(storage.load(), std::runtime_error);
+}
+
+TEST_CASE("file_storage: a log without a valid header is rejected", "[storage][snapshot]") {
+    const temp_dir dir;
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().log.empty());
+        storage.append(std::vector{command(1, "a"), command(1, "b")});
+    }
+    auto content = read(dir.path() / "log");
+
+    SECTION("records only, as older versions wrote them") {
+        content.erase(content.begin(), content.begin() + 17); // the header
+        overwrite(dir.path() / "log", content);
+        file_storage storage{dir.path()};
+        CHECK_THROWS_WITH(storage.load(), Catch::Matchers::ContainsSubstring("no header"));
+    }
+    SECTION("an empty file") {
+        overwrite(dir.path() / "log", {});
+        file_storage storage{dir.path()};
+        CHECK_THROWS_WITH(storage.load(), Catch::Matchers::ContainsSubstring("no header"));
+    }
+    SECTION("a damaged header: the CRC no longer matches") {
+        content[8] ^= std::byte{0x01}; // inside the first index
+        overwrite(dir.path() / "log", content);
+        file_storage storage{dir.path()};
+        CHECK_THROWS_WITH(storage.load(), Catch::Matchers::ContainsSubstring("corrupt header"));
+    }
+}
+
+TEST_CASE("file_storage: a log that starts after the snapshot ends is rejected", "[storage][snapshot]") {
+    const temp_dir dir;
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().log.empty());
+        storage.append(std::vector{command(1, "a"), command(1, "b")});
+        storage.save_snapshot({.last_index = 1, .last_term = 1, .data = bytes_of("state")});
+    }
+    std::filesystem::remove(dir.path() / "snapshot"); // the log starts at 2, and entry 1 is nowhere
+    file_storage storage{dir.path()};
+    CHECK_THROWS_AS(storage.load(), std::runtime_error);
+}
+
+TEST_CASE("file_storage: a node compacts, and comes back from its snapshot", "[storage][snapshot]") {
+    using namespace hammurabi::raft;
+
+    const temp_dir dir;
+    const config cfg{.self = 1, .members = {1}, .random_seed = 1};
+    std::vector<log_entry> log_before;
+    {
+        file_storage storage{dir.path()};
+        node n{cfg, &storage};
+        for (int i = 0; i < 100 && n.current_role() != role::leader; ++i) {
+            n.tick();
+        }
+        REQUIRE(n.current_role() == role::leader);
+        REQUIRE(n.propose(bytes_of("put a 1")).has_value()); // a one-node cluster commits at once
+        REQUIRE(n.propose(bytes_of("put b 2")).has_value());
+        REQUIRE(n.take_output().committed.size() == 3); // the no-op and both commands
+        n.compact(2, bytes_of("state after 2"));
+        log_before = std::vector(n.log().begin(), n.log().end());
+    }
+
+    file_storage storage{dir.path()};
+    node n{cfg, &storage};
+    CHECK(n.snapshot_index() == 2);
+    CHECK(std::vector(n.log().begin(), n.log().end()) == log_before);
+    CHECK(n.take_output().restore == snapshot{.last_index = 2, .last_term = 1, .data = bytes_of("state after 2")});
 }

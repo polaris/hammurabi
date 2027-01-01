@@ -12,6 +12,7 @@ Die meisten Fachbegriffe zu Raft sind englisch, und viele Gespräche darüber au
     table.header[Begriff][Englisch][Bedeutung][Kap.],
     [Abgerissenes Ende], [torn write], [Ein Datensatz, den ein Absturz während des Schreibens unvollständig hinterlassen hat; er kann nur am Ende einer Datei stehen.], [#knr(<kap-persistenz>)],
     [Anker], [anchor], [In der Prüfung von Log Matching: der höchste Index, an dem zwei Logs einen Eintrag desselben Terms haben.], [#knr(<kap-tests>)],
+    [Atomares Ersetzen], [atomic replace], [Eine Datei über eine temporäre Datei, `fsync` und `rename` ersetzen. Ein Absturz hinterlässt die alte oder die neue Fassung, nie eine Mischung. So schreibt hammurabi `hard_state`, `snapshot` und jede neue Log-Datei.], [#knr(<kap-persistenz>)],
     [AppendEntries], [], [Nachricht des Leaders, die Einträge überträgt und als Heartbeat dient.], [#knr(<kap-log>)],
     [Candidate], [candidate], [Ein Server, der eine Wahl begonnen hat und Stimmen sammelt.], [#knr(<kap-wahl>)],
     [Client-ID], [client id], [Die Kennung einer Session: der Log-Index ihres `register`-Eintrags.], [#knr(<kap-clients>)],

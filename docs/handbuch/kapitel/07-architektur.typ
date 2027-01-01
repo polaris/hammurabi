@@ -20,7 +20,7 @@ Der Code besteht aus sechs kleinen Bibliotheken und zwei Programmen. Jede Biblio
     node-corner-radius: 3pt,
     node((1, 0), schicht[`hammurabi-server`, `hammurabi-cli`][Programme, CLI11], fill: hell(farbe.client), stroke: farbe.client, width: 62mm, name: <apps>),
     node((1, 1), schicht[`hammurabi_net`][Asio: UDP, TCP-Frames, Host, Client], fill: hell(farbe.netz), stroke: farbe.netz, width: 62mm, name: <net>),
-    node((0, 2), schicht[`hammurabi_storage`][`file_storage`: Term, Stimme, Log in Dateien], fill: hell(farbe.disk), stroke: farbe.disk, width: 50mm, name: <storage>),
+    node((0, 2), schicht[`hammurabi_storage`][`file_storage`: Term, Stimme, Snapshot, Log in Dateien], fill: hell(farbe.disk), stroke: farbe.disk, width: 50mm, name: <storage>),
     node((2, 2), schicht[`hammurabi_replica`][Knoten + Zustandsmaschine + wartende Anfragen], fill: hell(farbe.leader), stroke: farbe.leader, width: 50mm, name: <replica>),
     node((0, 3), schicht[`hammurabi_raft`][`raft::node`, Nachrichten, Codec], fill: hell(farbe.candidate), stroke: farbe.candidate, width: 50mm, name: <raft>),
     node((2, 3), schicht[`hammurabi_kv`][Zustandsmaschine, Befehle, Client-Protokoll], fill: hell(farbe.follower), stroke: farbe.follower, width: 50mm, name: <kv>),

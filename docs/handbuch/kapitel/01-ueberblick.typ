@@ -26,7 +26,8 @@ Das Versprechen heißt *Linearisierbarkeit*: Jede Operation wirkt so, als gesch�
 === Funktionen
 
 - *Leader-Wahl und Log-Replikation* nach Raft @ongaro2014[§5]: zufällige Election Timeouts, ein leerer Eintrag (No-op) zu Beginn jeder Amtszeit, Bündelung von Einträgen unter einer Datagrammgrenze und schnelles Zurückgehen im Log.
-- *Persistenz:* Term, Stimme und Log liegen mit `fsync` auf der Platte (unter macOS mit `F_FULLFSYNC`). Der Zustand wird atomar ersetzt, jeder Log-Eintrag trägt eine CRC-32, halb geschriebene Einträge werden erkannt, und eine Sperrdatei verhindert zwei Server auf einem Verzeichnis.
+- *Persistenz:* Term, Stimme, Snapshot und Log liegen mit `fsync` auf der Platte (unter macOS mit `F_FULLFSYNC`). Term, Stimme und Snapshot werden atomar ersetzt, jeder Log-Eintrag trägt eine CRC-32, halb geschriebene Einträge werden erkannt, und eine Sperrdatei verhindert zwei Server auf einem Verzeichnis.
+- *Snapshots* nach dem Raft-Paper @ongaro2014[§7]: Jeder Server kompaktiert sein Log von Zeit zu Zeit. Einem Follower, der zu weit zurückliegt, schickt der Leader seinen Snapshot, in Stücken über UDP.
 - *Client-Sessions* nach Ongaros Dissertation @ongaro2014diss[§6.3]: Jeder Schreibzugriff wird höchstens einmal ausgeführt, auch wenn der Client nach einer verlorenen Antwort wiederholt.
 - *Linearisierbares Lesen mit ReadIndex* @ongaro2014diss[§6.4]: Ein Lesezugriff kostet eine Heartbeat-Runde, keinen Log-Eintrag.
 - *Echtes Netz:* UDP zwischen den Servern, TCP mit Längenpräfix für Clients, Asio-Coroutinen auf einem Thread.
@@ -39,11 +40,12 @@ Das Versprechen heißt *Linearisierbarkeit*: Jede Operation wirkt so, als gesch�
   table(
     columns: (1fr, 1fr),
     table.header[Enthalten][Nicht enthalten],
-    [Leader-Wahl, Log-Replikation, Commit-Regeln], [Snapshots: Das Log wächst ohne Ende],
-    [Persistenz von Term, Stimme und Log], [Änderung der Mitglieder zur Laufzeit],
-    [`get`, `put`, `delete`, `cas`], [Pre-Vote, Check-Quorum, Leader-Leases],
-    [Sessions: jeder Schreibzugriff höchstens einmal], [Authentifizierung, Verschlüsselung],
-    [Lesen mit ReadIndex], [Windows],
+    [Leader-Wahl, Log-Replikation, Commit-Regeln], [Änderung der Mitglieder zur Laufzeit],
+    [Persistenz von Term, Stimme, Snapshot und Log], [Pre-Vote, Check-Quorum, Leader-Leases],
+    [Snapshots und InstallSnapshot in Stücken], [Authentifizierung, Verschlüsselung],
+    [`get`, `put`, `delete`, `cas`], [Windows],
+    [Sessions: jeder Schreibzugriff höchstens einmal], [],
+    [Lesen mit ReadIndex], [],
   ),
   caption: [Was hammurabi umsetzt und was nicht. Die Grenzen und ihre Folgen beschreibt @kap-grenzen.],
 ) <tab-umfang>
@@ -67,7 +69,7 @@ Das Versprechen heißt *Linearisierbarkeit*: Jede Operation wirkt so, als gesch�
       #klein[#h(0.8em)└ `replica`: Raft-Knoten, Zustandsmaschine, wartende Anfragen] \
       #klein[#h(2.2em)├ `raft::node`: reine Logik, kein I/O] \
       #klein[#h(2.2em)└ `kv::state_machine`: die Daten] \
-      #klein[`file_storage`: Term, Stimme und Log auf der Platte]
+      #klein[`file_storage`: Term, Stimme, Snapshot und Log auf der Platte]
     ], name: <s1>, width: 96mm, fill: hell(farbe.leader), stroke: 0.7pt + farbe.leader),
     node((0, 3.1), align(center)[*Knoten 2* \ #klein[Follower]], name: <s2>, width: 30mm,
       fill: hell(farbe.follower), stroke: 0.7pt + farbe.follower),
@@ -103,10 +105,10 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
   table(
     columns: (auto, 1fr, auto),
     table.header[Verzeichnis][Inhalt][Zeilen],
-    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [4212],
-    [`apps/`], [Die Programme `hammurabi-server` und `hammurabi-cli`], [293],
-    [`tests/unit/`], [Unit-Tests: 197 Testfälle], [4788],
-    [`tests/sim/`], [Deterministische Simulation, Invarianten, Linearisierbarkeit: 63 Testfälle], [2912],
+    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [4396],
+    [`apps/`], [Die Programme `hammurabi-server` und `hammurabi-cli`], [300],
+    [`tests/unit/`], [Unit-Tests: 204 Testfälle], [4977],
+    [`tests/sim/`], [Deterministische Simulation, Invarianten, Linearisierbarkeit: 63 Testfälle], [2918],
     [`tests/integration/`], [Echte Sockets auf localhost: 16 Testfälle], [684],
     [`fuzz/`], [libFuzzer für die Decoder der Nachrichten, Log-Einträge und Snapshots], [182],
     [`scripts/`], [`check.sh` (Standardprüfung), `cluster.sh` (Cluster starten), `smoke_test.sh`], [],
@@ -115,9 +117,9 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
   caption: [Aufbau des Repositorys. Die Zeilen zählen Header und Quelltext, Stand Januar 2027.],
 ) <tab-repo>
 
-Der Produktionscode umfasst damit gut 4500 Zeilen, die Tests sind mit über 8000 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
+Der Produktionscode umfasst damit knapp 4700 Zeilen, die Tests sind mit über 8500 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
 
-Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 276 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
+Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 283 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
 
 == Wie dieses Handbuch aufgebaut ist
 

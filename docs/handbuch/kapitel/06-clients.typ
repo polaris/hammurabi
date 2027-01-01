@@ -107,7 +107,7 @@ Mit Sessions geht das Beispiel aus @abb-cas-doppelt gut aus:
 
 === Sessions begrenzen
 
-Die Kommandozeile meldet sich für jeden Schreibzugriff neu an; Sessions sammeln sich also an und müssen irgendwann verschwinden. Sind es mehr als 10 000, verdrängt die Zustandsmaschine die Session, deren letzte Nutzung am weitesten zurückliegt:
+Die Kommandozeile meldet sich für jeden Schreibzugriff neu an; Sessions sammeln sich also an und müssen irgendwann verschwinden. Sind es mehr als 10~000, verdrängt die Zustandsmaschine die Session, deren letzte Nutzung am weitesten zurückliegt:
 
 #auszug("src/kv/state_machine.cpp", "void state_machine::evict_if_full() {")
 

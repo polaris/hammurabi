@@ -1,4 +1,5 @@
 #import "../vorlage.typ": *
+#let fs-cpp = "src/storage/file_storage.cpp"
 
 = Persistenz auf der Platte <kap-persistenz>
 
@@ -37,14 +38,15 @@ Drei weitere Eigenheiten muss ein Speicher kennen:
 
 == Das Datenverzeichnis
 
-Jeder Server hat ein eigenes Verzeichnis mit drei Dateien:
+Jeder Server hat ein eigenes Verzeichnis mit vier Dateien:
 
 #figure(
   table(
     columns: (1.1fr, 2.2fr, 2.2fr),
     table.header[Datei][Inhalt][Geschrieben wie],
     [`hard_state`], [Term und Stimme, mit Prüfsumme], [atomar ersetzt: `hard_state.tmp` schreiben, `fsync`, `rename`, `fsync` des Verzeichnisses],
-    [`log`], [Datensätze `[Länge][CRC-32][Eintrag]`], [nur angehängt; ein `fsync` pro Stapel; bei Konflikt an einer Datensatzgrenze abgeschnitten],
+    [`snapshot`], [Index und Term des letzten Eintrags, den er ersetzt, und der Zustand, mit Prüfsumme; fehlt ohne Snapshot], [atomar ersetzt wie `hard_state` (@kap-snapshots-platte)],
+    [`log`], [ein Kopf mit dem ersten Index, dann Datensätze `[Länge][CRC-32][Eintrag]`], [angehängt, ein `fsync` pro Stapel; bei Konflikt an einer Datensatzgrenze abgeschnitten; nach einem Snapshot neu geschrieben und atomar ersetzt],
     [`lock`], [leer], [`flock`, damit zwei Server nie dasselbe Verzeichnis benutzen],
   ),
   caption: [Das Datenverzeichnis eines Servers.],
@@ -77,9 +79,9 @@ Der Hard State ist klein, 22 Byte, und hat ein festes Format:
   caption: [Die Datei `hard_state`. Die Prüfsumme deckt alle Bytes davor ab.],
 ) <abb-hardstate>
 
-Überschriebe man die Datei an Ort und Stelle, könnte ein Absturz eine Mischung aus altem und neuem Inhalt hinterlassen. Deshalb schreibt `save_hard_state` eine neue Datei und benennt sie um:
+Überschriebe man die Datei an Ort und Stelle, könnte ein Absturz eine Mischung aus altem und neuem Inhalt hinterlassen. Deshalb schreibt `save_hard_state` eine neue Datei und benennt sie um. Das erledigt `replace_file`, das auch die Snapshot-Datei und jede neue Log-Datei schreibt (@kap-snapshots-platte):
 
-#auszug("src/storage/file_storage.cpp", "void file_storage::save_hard_state(const raft::hard_state& state) {")
+#auszug(fs-cpp, "// Writes a file so that after a crash there is the old version or the new one", bis: ("void replace_file(", "}"))
 
 #figure(
   table(
@@ -97,7 +99,14 @@ Beim Laden ist eine kaputte `hard_state` deshalb kein Torn Write, sondern eine b
 
 == Das Log: anhängen, prüfen, abschneiden
 
-Jeder Eintrag steht in einem Datensatz mit Länge und Prüfsumme:
+Die Log-Datei beginnt mit einem Kopf von 17 Byte:
+
+#figure(
+  feldbild((([Magic „HMLG“], 4), ([Version], 1), ([erster Index], 8), ([CRC-32], 4))),
+  caption: [Der Kopf der Log-Datei. Die Prüfsumme deckt die 13 Bytes davor ab.],
+) <abb-logkopf>
+
+Der erste Index sagt, zu welchem Index der erste Datensatz gehört. Ohne Snapshot ist er 1; wozu er sonst dient, zeigt @kap-snapshots-platte. Dahinter steht jeder Eintrag in einem Datensatz mit Länge und Prüfsumme:
 
 #figure(
   feldbild((([Länge], 4), ([CRC-32], 4), ([Term], 8), ([Art], 1), ([Länge], 4), ([Daten], "n"))),
@@ -114,7 +123,7 @@ Mit diesen Positionen ist das Abschneiden ein einziges `ftruncate` plus `sync`:
 
 === Ein abgerissenes Ende
 
-Beim Start liest `load` Datensatz für Datensatz, bis einer unvollständig ist oder seine Prüfsumme nicht stimmt, und schneidet die Datei dort ab:
+Beim Start liest `load` die Datensätze der Reihe nach, bis einer unvollständig ist oder seine Prüfsumme nicht stimmt, und schneidet die Datei dort ab:
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -137,11 +146,18 @@ Beim Start liest `load` Datensatz für Datensatz, bis einer unvollständig ist o
   caption: [Ein Torn Write am Ende der Log-Datei. Der Absturz kam, während Datensatz 4 geschrieben wurde. `load` behält die Datensätze 1 bis 3 und kürzt die Datei auf ihr Ende.],
 ) <abb-torn>
 
-#auszug("src/storage/file_storage.cpp", "raft::persistent_state file_storage::load() {")
+#auszug(fs-cpp, "raft::persistent_state file_storage::load() {", bis: "end_ = offset;")
+
+- *Zeilen #zeilen(fs-cpp, "if (std::filesystem::exists(hard_path)) {"):* der Hard State. Fehlt die Datei, beginnt der Server mit Term 0 und ohne Stimme; ist sie beschädigt, wirft `load` (oben).
+- *Zeilen #zeilen(fs-cpp, "if (std::filesystem::exists(snapshot_path)) {"):* der Snapshot, ebenso. `covered` ist sein Index, 0 ohne Snapshot (@kap-snapshots-platte).
+- *Zeilen #zeile(fs-cpp, "first_index_ = read_log_header(bytes,")–#ende(fs-cpp, "if (first_index_ > covered + 1) {"):* der Kopf des Logs. Ein Log ohne Kopf oder mit beschädigtem Kopf wirft, ebenso eines, das erst hinter dem Snapshot beginnt.
+- *Zeilen #zeile(fs-cpp, "while (const auto r = read_record(")–#zeile(fs-cpp, "end_ = offset;"):* die Datensätze, bis zum ersten unvollständigen oder beschädigten, und dort abschneiden. Was der Snapshot abdeckt, wird übersprungen.
+
+Was danach in `load` noch folgt, räumt nach einem Absturz beim Kompaktieren auf (@kap-snapshots-platte).
 
 Warum darf `load` den Rest einfach wegwerfen? Ein Datensatz kann nur halb geschrieben sein, wenn der Absturz während `append` kam, bevor dessen `sync` zurückkehrte. Bis dahin hat niemand von dem Eintrag erfahren: Es ging keine Antwort hinaus, keine Stimme wurde gezählt, denn der Knoten spricht erst nach `append`. Ihn zu verwerfen ist dasselbe, als wäre der Absturz einen Moment früher gekommen. Der Host meldet beim Start, wie viele Bytes abgeschnitten wurden.
 
-Ein Detail beim Anlegen: `open_log` ruft `sync_directory`, sobald die Datei offen ist. Sonst könnte eine neue Log-Datei nach einem Stromausfall samt den Einträgen verschwinden, die schon mit `fsync` in sie geschrieben waren.
+Ein Detail beim Anlegen: `open_log` schreibt eine neue Log-Datei mit `replace_file`, mit dem Kopf für Index 1 und dem `fsync` des Verzeichnisses. So gibt es nie ein Log ohne Kopf, und eine neue Log-Datei kann nach einem Stromausfall nicht samt den Einträgen verschwinden, die schon mit `fsync` in sie geschrieben waren.
 
 == Die Sperre
 
@@ -169,7 +185,7 @@ Schlägt ein `write` oder `fsync` fehl, wirft `file` eine Exception, die den Ser
 - *Bitfäule.* Ein beschädigter Datensatz mitten im Log ist von einem abgerissenen Ende nicht zu unterscheiden. `load` schneidet deshalb auch dort ab und verwirft alles dahinter, auch Einträge, die der Knoten schon bestätigt hatte. Das kann die Garantien aus @kap-sicherheit verletzen. Ein Torn Write kann nur am Ende stehen; Produktionssysteme wie etcd weigern sich deshalb zu starten, wenn mitten im Log etwas kaputt ist. hammurabi vertraut der Platte bis auf Torn Writes, und das README sagt das.
 - *Laufwerke, die bei `fsync` lügen.* Manche Laufwerke bestätigen das Schreiben, bevor die Daten sicher sind. Dagegen hilft keine Software.
 - *Ein gelöschtes Verzeichnis.* Ein Server ohne seine Daten ist ein neuer Server, der sich als alter ausgibt (@kap-sicherheit).
-- *Ein wachsendes Log.* Ohne Snapshots wird die Datei nie kleiner, und jeder Start liest sie ganz (@kap-grenzen).
+- *Ein beschädigter Snapshot.* Die Prüfsumme erkennt ihn, und `load` hält an. Reparieren kann der Server ihn nicht: Die Einträge, die er ersetzt hat, gibt es nur noch auf den anderen Servern.
 
 #fragen(
   [Was übersteht ein Datum nach `write`, aber vor `fsync`: einen Absturz des Prozesses, einen Stromausfall, beides oder nichts?],

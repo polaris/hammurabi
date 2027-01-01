@@ -180,10 +180,10 @@ Im Kern von hammurabi ergibt sich diese Reihenfolge von selbst. Der Knoten ruft 
 === Was nicht gespeichert wird
 
 - *Der Commit-Index.* Nach einem Neustart beginnt er bei 0. Ein Follower erfährt ihn mit dem nächsten AppendEntries vom Leader. Wird der Server selbst Leader, findet er ihn, sobald sein No-op committed ist (@kap-log-commit). Ein zu kleiner Commit-Index ist nie falsch, nur langsam.
-- *`handed_out_` und die Zustandsmaschine.* Auch die Key-Value-Daten und die Client-Sessions beginnen leer. Sobald der Commit-Index wieder wächst, gibt der Knoten alle committeten Einträge ab Index 1 noch einmal heraus, und die Replica wendet sie erneut an. Das Anwenden ist deterministisch, dieselben Einträge in derselben Reihenfolge ergeben denselben Zustand. Man nennt das *Replay*.
+- *`handed_out_` und die Zustandsmaschine.* Die Key-Value-Daten und die Client-Sessions speichert hammurabi nicht laufend, nur von Zeit zu Zeit als Snapshot (@kap-snapshots). Nach einem Neustart setzt die Zustandsmaschine aus dem Snapshot neu auf; ohne Snapshot beginnt sie leer. Sobald der Commit-Index wieder wächst, gibt der Knoten die committeten Einträge dahinter noch einmal heraus, und die Replica wendet sie erneut an. Das Anwenden ist deterministisch, dieselben Einträge in derselben Reihenfolge ergeben denselben Zustand. Man nennt das *Replay*.
 - *Rolle, Timer und Leader-Zustand.* Jeder Server startet als Follower. `next_index`, `match_index` und die Lese-Runden baut ein neuer Leader ohnehin frisch auf.
 
-Der Preis des Replays: Ohne Snapshots wächst das Log und mit ihm die Zeit für den Neustart, ohne Grenze (@kap-grenzen).
+Der Preis des Replays: Ohne Snapshots wüchse das Log und mit ihm die Zeit für den Neustart, ohne Grenze. Mit Snapshots wendet ein Neustart nur die Einträge seit dem letzten Snapshot an (@kap-snapshots).
 
 == Was Raft nicht verspricht: Lebendigkeit
 
@@ -224,7 +224,6 @@ Raft ist mehr als das, was hammurabi umsetzt. Die Teile, die fehlen, sind bewuss
   table(
     columns: (1.2fr, 2.6fr, 1.6fr),
     table.header[Teil][Was er bringt][Quelle],
-    [Snapshots], [Das Log wird gekürzt; der Neustart muss nicht mehr alles wiederholen. Braucht ein Snapshot-Format und die Nachricht InstallSnapshot.], [@ongaro2014[§7]],
     [Änderung der Mitgliedschaft], [Server hinzufügen und entfernen, während der Cluster läuft.], [@ongaro2014[§6], @ongaro2014diss[§4]],
     [PreVote], [Ein zurückkehrender Server stört den Leader nicht mehr (@abb-stoerer).], [@ongaro2014diss[§9.6]],
     [CheckQuorum], [Ein Leader, der keine Mehrheit mehr erreicht, tritt von selbst zurück.], [@ongaro2014diss[§6.2]],

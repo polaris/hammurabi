@@ -2,12 +2,11 @@
 #let node-cpp = "src/raft/node.cpp"
 #let sm-cpp = "src/kv/state_machine.cpp"
 #let replica-cpp = "src/replica/replica.cpp"
+#let fs-cpp = "src/storage/file_storage.cpp"
 
 = Snapshots: Das Log begrenzen <kap-snapshots>
 
-Bis hierher wächst das Log ohne Ende. Jeder Befehl bleibt gespeichert, jeder Neustart spielt alle Einträge seit Index 1 noch einmal ab, und ein Follower, der lange weg war, bekommt sie alle. Raft begrenzt das Log mit Snapshots @ongaro2014[§7]. Dieses Kapitel erklärt die Idee und verfolgt sie durch die Schichten von hammurabi: vom Zustand der Zustandsmaschine als Bytes bis zum Kern, der einen Snapshot vor seinem Log hält.
-
-In diesem Stand nehmen die Replicas Snapshots, und die Simulation prüft sie unter Chaos. Nur `file_storage` kann noch keinen Snapshot speichern; bis dahin wirft es eine Exception, und der Server nimmt keine Snapshots.
+Bis hierher wächst das Log ohne Ende. Jeder Befehl bleibt gespeichert, jeder Neustart spielt alle Einträge seit Index 1 noch einmal ab, und ein Follower, der lange weg war, bekommt sie alle. Raft begrenzt das Log mit Snapshots @ongaro2014[§7]. Dieses Kapitel erklärt die Idee und verfolgt sie durch die Schichten von hammurabi: vom Zustand der Zustandsmaschine als Bytes über den Kern, der einen Snapshot vor seinem Log hält, bis zu den Dateien auf der Platte und zur Option des Servers.
 
 == Die Idee
 
@@ -156,7 +155,7 @@ Ein Snapshot ist meist größer als ein Datagramm. hammurabi schickt ihn deshalb
   optionen: [(a) Der Host überträgt den Snapshot über eine eigene TCP-Verbindung, und der Kern bekommt ihn am Ende als Ganzes. (b) Der Kern zerlegt ihn selbst und schickt die Stücke als gewöhnliche Nachrichten, wie es das Paper beschreibt.],
   wahl: [(b): `install_snapshot` trägt ein Stück, `install_snapshot_reply` sagt, wie viel der Follower hat.],
   grund: [Über eine zweite Verbindung trüge der Host einen Teil des Protokolls, und die Simulation sähe ihn nicht. Im Kern prüft die Simulation verlorene, doppelte und vertauschte Stücke wie jede andere Nachricht, und der Host bleibt Leitung (@kap-architektur).],
-  preis: [Ein Stück pro Rundreise. Ein Snapshot von 1 MB braucht rund 800 Rundreisen, im lokalen Netz ein Bruchteil einer Sekunde; für die Größen von hammurabi reicht das.],
+  preis: [Ein Stück pro Rundreise. Ein Snapshot von 1~MB braucht rund 800 Rundreisen, im lokalen Netz ein Bruchteil einer Sekunde; für die Größen von hammurabi reicht das.],
 )
 
 === Der Leader: ein Stück nach dem anderen
@@ -212,7 +211,7 @@ In die andere Richtung bringt die Ausgabe des Knotens manchmal einen Snapshot mi
 
 In der Praxis ist ein Knoten, der einen Snapshot installiert, schon Follower, und die Prüfung am Ende von `take_output` schickte den Client ohnehin weiter (@kap-replica). Die Schleife macht die Replica davon unabhängig, in welchen Abständen der Host `take_output` ruft.
 
-Der Host baut die Replica noch ohne `snapshot_every` und nimmt damit nie einen Snapshot, denn `file_storage` kann ihn noch nicht speichern.
+Im Server kommt der Wert von der Kommandozeile (@kap-snapshots-server).
 
 == Snapshots in der Simulation <kap-snapshots-sim>
 
@@ -235,6 +234,87 @@ Dazu kommen zwei gezielte Tests mit einem Snapshot alle 5 Einträge:
 
 Ob diese Tests Fehler in der Replica finden, ist ausprobiert (@kap-tests): Ignoriert die Replica `restore`, oder bekommt ein Snapshot den Zustand von vor den eben angewendeten Einträgen, schlagen beide gezielten Tests bei jedem Seed fehl und der Linearisierbarkeits-Test bei 5 beziehungsweise 6 von 20 Seeds.
 
+== Snapshots auf der Platte <kap-snapshots-platte>
+
+`file_storage` hält den Snapshot in einer eigenen Datei, `snapshot`, neben `hard_state` und `log` (@tab-datenverzeichnis). Sie enthält Index und Term des letzten Eintrags, den Zustand als Bytes und eine Prüfsumme (@tab-fmt-snapshot). Ersetzt wird sie wie der Hard State, mit `replace_file` (@tab-ersetzen): Ein Absturz hinterlässt den alten oder den neuen Snapshot, nie eine Mischung. Stimmt beim Laden die Prüfsumme nicht, ist die Platte beschädigt, und `load` hält an. Die Einträge, die der Snapshot ersetzt hat, gibt es auf diesem Server nicht mehr. Ohne ihn weiterzumachen hieße, mit einem Zustand weiterzumachen, dem committete Einträge fehlen.
+
+Das Log ist schwieriger. Nach dem Kompaktieren soll die Log-Datei nur noch die Einträge hinter dem Snapshot enthalten, aber vorne aus einer Datei schneiden kann POSIX nicht. `file_storage` schreibt deshalb eine neue Log-Datei und ersetzt die alte, wieder mit `replace_file`. Damit gibt es zwei Dateien, die zusammenpassen müssen, und zwischen den beiden `rename` kann der Server abstürzen.
+
+#entscheidung(
+  [Zwei Dateien, und das Log sagt, wo es beginnt],
+  lage: [Nach dem Kompaktieren hält die Platte den Snapshot und dahinter nur die Einträge, die er nicht abdeckt. Dafür muss eine Datei neu geschrieben werden. Beim Laden muss `file_storage` wissen, welcher Index zum ersten Datensatz gehört.],
+  optionen: [(a) Snapshot und Log in einer Datei, die jedes Kompaktieren neu schreibt und mit einem einzigen `rename` ersetzt. (b) Zwei Dateien, nacheinander ersetzt; das Log beginnt hinter dem Snapshot, den `load` vorfindet. (c) Zwei Dateien, und das Log sagt in einem Kopf selbst, bei welchem Index es beginnt.],
+  wahl: [(c): ein Kopf von 17 Byte mit Kennung, Version, erstem Index und Prüfsumme (@tab-fmt-logkopf).],
+  grund: [Getrennt bleibt jede Datei einfach: Der Snapshot ist ein Ganzes, das nur ersetzt wird; das Log wird angehängt und gekürzt. So trennen es auch Produktionssysteme wie etcd. Dort besteht das Log aus Segmenten, und nach einem Snapshot verschwinden alte Segmente, ohne dass etwas kopiert wird. (b) wäre falsch: Nach einem Absturz zwischen den beiden Schritten läse `load` das alte Log, als begänne es hinter dem neuen Snapshot. Aus den Einträgen 1, 2, 3 würden 101, 102, 103, und der Server hätte still ein falsches Log.],
+  preis: [Zwischen den beiden `rename` liegt ein Fenster, das (a) nicht hätte. Ein Absturz dort hinterlässt den neuen Snapshot und das alte Log, und `load` muss aufräumen. Logs ohne Kopf, von einer älteren Fassung geschrieben, kann hammurabi nicht mehr lesen.],
+)
+
+=== Kompaktieren in zwei Schritten
+
+#auszug(fs-cpp, "void file_storage::save_snapshot(const raft::snapshot& s) {")
+
+Erst der Snapshot, dann das Log: Das ist die Regel aus dem Kern („erst die Platte, dann der Speicher“, @kap-snapshots-kern), eine Ebene tiefer. Sobald die Snapshot-Datei ersetzt ist, findet `load` sie, was auch geschieht. Dann schreibt `replace_log` ein neues Log:
+
+#auszug(fs-cpp, "void file_storage::replace_log(raft::log_index first) {")
+
+- *Kopieren statt neu kodieren.* Die Datensätze hinter dem Snapshot werden Byte für Byte aus der alten Datei gelesen (`file::read_from`) und hinter den neuen Kopf geschrieben. Ihre Größen bleiben; nur ihre Positionen verschieben sich um die Bytes davor, und `offsets_` rechnet sie um.
+- *Meist wenig zu kopieren.* Die Replica kompaktiert bis zum letzten angewendeten Eintrag (@kap-snapshots-replica). Dahinter stehen nur Einträge, die noch nicht committed oder noch nicht angewendet sind, meist eine Handvoll. Liegt der Snapshot hinter dem Ende des Logs, wie nach einer Installation, ist das neue Log leer.
+- *Die alte Datei.* Nach dem `rename` zeigt `log_` noch auf die alte Datei, die keinen Namen mehr hat. Der neue Deskriptor ersetzt den alten, und mit dem alten verschwindet auch die Datei.
+
+#figure(
+  table(
+    columns: (0.4fr, 2.4fr, 2.4fr),
+    table.header[][Schritt][Absturz danach: was findet `load`?],
+    [1], [`snapshot.tmp` schreiben, `fsync`], [den alten Snapshot und das alte Log, als wäre nichts geschehen],
+    [2], [`rename` auf `snapshot`, `fsync` des Verzeichnisses], [den neuen Snapshot und das alte Log, das zu früh beginnt],
+    [3], [`log.tmp` schreiben: der Kopf mit dem Index hinter dem Snapshot, dann die Datensätze danach; `fsync`], [wie nach Schritt 2],
+    [4], [`rename` auf `log`, `fsync` des Verzeichnisses], [den neuen Snapshot und das neue Log],
+  ),
+  caption: [`save_snapshot` Schritt für Schritt. Nach jedem Absturz decken Snapshot und Log zusammen alle Einträge ab; nach Schritt 2 und 3 überlappen sie.],
+) <tab-snapshot-absturz>
+
+=== Nach einem Absturz: überspringen und aufräumen
+
+Nach einem Absturz in Schritt 2 oder 3 findet `load` einen Snapshot bis Index $s$ und ein Log, dessen Kopf einen kleineren ersten Index nennt. Die Einträge bis $s$ stehen doppelt auf der Platte, im Snapshot und im Log. Beim Lesen überspringt `load` die Datensätze, die der Snapshot abdeckt (Zeile #zeile(fs-cpp, "if (first_index_ + offsets_.size() > covered) {")). Am Ende ersetzt es das Log selbst:
+
+#auszug(fs-cpp, "// A crash in save_snapshot between its two steps", bis: ("if (first_index_ <= covered) {", "}"))
+
+Nur zu überspringen reichte nicht. Nach einer Installation kann das alte Log vor dem Snapshot enden: Ein Follower mit den Einträgen 1 und 2 installiert einen Snapshot bis 5 (@kap-snapshots-senden). Bliebe die alte Datei nach dem Absturz, wie sie ist, hinge das nächste `append` den Eintrag 6 hinter Datensatz 2, und beim nächsten Laden wäre er Datensatz 3. Den deckt der Snapshot ab; `load` überspränge ihn, und ein Eintrag, den der Knoten bestätigt hat, wäre weg. Der Test für diesen Absturz prüft beide Fälle: ein altes Log, das hinter dem Snapshot weitergeht, und eines, das vor ihm endet. Ohne den Aufruf von `replace_log` in `load` schlägt der zweite fehl, genau mit diesem verlorenen Eintrag.
+
+Umgekehrt darf das Log nie _hinter_ dem Snapshot beginnen. Dann fehlten Einträge, die weder der Snapshot noch das Log hat. Die Reihenfolge in `save_snapshot` schließt das aus; findet `load` es trotzdem, etwa weil jemand die Snapshot-Datei gelöscht hat, hält es an (Zeile #zeile(fs-cpp, "if (first_index_ > covered + 1) {")).
+
+=== Alte Log-Dateien
+
+Logs aus der Zeit vor den Snapshots haben keinen Kopf; sie beginnen gleich mit dem ersten Datensatz. `load` erkennt das an der fehlenden Kennung und hält an, mit einer Meldung, die sagt, was zu tun ist:
+
+#auszug(fs-cpp, "raft::log_index read_log_header(")
+
+Ein solches Log umzudeuten, als begänne es bei Index 1, wäre möglich. Aber hammurabi hat keine Nutzer mit alten Daten, und eine Umwandlung bräuchte eigenen Code und eigene Tests; der Cluster startet mit leeren Verzeichnissen neu. Damit es nie ein Log ohne Kopf gibt, legt `open_log` auch eine neue, leere Log-Datei mit `replace_file` an, mit einem Kopf für Index 1.
+
+Die Tests mit den Tags `[storage][snapshot]` prüfen all das mit echten Dateien in einem temporären Verzeichnis:
+
+- Ein Snapshot übersteht einen Neustart, danach hält das Log nur die Einträge hinter ihm, und `append` und `truncate` arbeiten weiter.
+- Ein Snapshot hinter dem Ende des Logs hinterlässt ein leeres Log, das bei seinem Index weitergeht.
+- Der Absturz zwischen den beiden Schritten: Der Test legt nach `save_snapshot` die alte Log-Datei zurück, in beiden Fällen von oben.
+- Eine beschädigte Snapshot-Datei, ein Log ohne Kopf oder mit beschädigtem Kopf und ein Log, das hinter dem Snapshot beginnt, halten `load` an.
+- Ein Knoten kompaktiert, startet neu und gibt beim ersten `take_output` seinen Snapshot als `restore` heraus.
+
+== Snapshots im Server <kap-snapshots-server>
+
+`--snapshot-every N` sagt dem Server, nach wie vielen angewendeten Einträgen die Replica den nächsten Snapshot nimmt; 0 heißt nie (@kap-netz). Der Wert geht über `host_config` an die Replica:
+
+#auszug("include/hammurabi/net/host.h", "struct host_config {")
+
+Die Voreinstellung 10~000 ist ein Kompromiss. Ein kleiner Wert hält das Log kurz und den Neustart schnell. Dafür schreibt jeder Snapshot den ganzen Zustand auf die Platte und hält dabei den einzigen Thread des Servers an (@kap-grenzen), und ein Follower, der nur kurz weg war, bekommt eher den ganzen Snapshot als die paar Einträge, die ihm fehlen. Ein großer Wert macht Snapshots selten, lässt aber das Log wachsen: 10~000 Einträge mit je höchstens etwa 1,3~KB sind bis zu 13~MB, auf der Platte und im Speicher. Der Zustand selbst ist meist viel kleiner.
+
+Damit man sieht, was geschieht, meldet die Replica Snapshots in ihrer Ausgabe, in `restored` und `compacted`, und der Host schreibt sie in sein Log:
+
+#auszug("src/net/host.cpp", "void host::log_changes(const replica_output& out) {")
+
+Beim Start meldet der Host außerdem, bis zu welchem Index der Snapshot reicht und wie viele Einträge dahinter folgen. Den Snapshot von der Platte gibt der Knoten beim ersten `take_output` ebenfalls als `restore` heraus. Weil die Startmeldung ihn schon nennt, zählt als Installation nur ein Snapshot hinter dem zuletzt gemeldeten. Die Simulation schreibt dieselben Ereignisse in ihre Geschichte, als `restore` und `compact`.
+
+Der Smoke-Test (@kap-netz) läuft mit einem Snapshot alle 5 Einträge und prüft einen Fall eigens. Ein Follower wird getötet, und die anderen schreiben sechs Werte; mit der Session, die jeder Aufruf der Kommandozeile anmeldet, sind das zwölf Einträge. Der Leader kompaktiert dabei über das Log des Followers hinaus. Dann startet der Follower neu, und ein anderer Knoten wird getötet. Jede Mehrheit braucht jetzt den neu gestarteten, und Schreiben und Lesen gelingen nur, wenn er den Snapshot des Leaders installiert hat; in seinem Log muss „installed the leader's snapshot“ stehen. Zum Schluss starten alle neu, aus Snapshot und Log, und alle Werte sind noch da.
+
 #fragen(
   [Warum darf jeder Server selbst entscheiden, wann er kompaktiert, ohne sich mit den anderen abzusprechen?],
   [Was ändert ein Snapshot an der Index-Rechnung des Logs? Warum muss er sich den Term seines letzten Eintrags merken?],
@@ -249,4 +329,8 @@ Ob diese Tests Fehler in der Replica finden, ist ausprobiert (@kap-tests): Ignor
   [Warum entscheidet die Replica, wann ein Snapshot entsteht, und nicht der Raft-Knoten? Warum steht der Aufruf direkt nach der Schleife über die committeten Einträge?],
   [Ein Client wartet auf Index 7. Die nächste Ausgabe des Knotens bringt einen Snapshot bis Index 9. Was bekommt der Client, und warum ist das sicher?],
   [Warum setzen die Chaos-Tests `max_append_bytes` für die Hälfte der Seeds auf 100?],
+  [Warum schreibt `save_snapshot` erst die Snapshot-Datei und dann das neue Log? Was fände `load` bei der umgekehrten Reihenfolge nach einem Absturz dazwischen?],
+  [Wozu beginnt die Log-Datei mit einem Kopf, der ihren ersten Index nennt? Was ginge ohne ihn schief?],
+  [Nach einem Absturz zwischen den beiden Schritten überspringt `load` die Datensätze, die der Snapshot abdeckt. Warum ersetzt es das Log danach trotzdem noch selbst?],
+  [Was spricht für ein kleines `--snapshot-every`, was für ein großes?],
 )

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <format>
@@ -31,6 +32,7 @@ struct server_options {
     std::filesystem::path data_dir;
     std::vector<std::string> node_texts;
     int tick_ms = 10;
+    std::uint64_t snapshot_every = net::host_config{}.snapshot_every;
     bool verbose = false;
 };
 
@@ -66,7 +68,8 @@ int run_server(const server_options& options, const std::vector<net::node_addres
                    net::host_config{.self = options.self,
                                     .data_dir = options.data_dir,
                                     .nodes = nodes,
-                                    .tick_duration = std::chrono::milliseconds{options.tick_ms}},
+                                    .tick_duration = std::chrono::milliseconds{options.tick_ms},
+                                    .snapshot_every = options.snapshot_every},
                    std::move(transport), std::move(acceptor)};
 
     asio::signal_set signals{io, SIGINT, SIGTERM};
@@ -101,13 +104,17 @@ int main(int argc, char** argv) {
 
         server_options options;
         app.add_option("--id", options.self, "This node's id")->required();
-        app.add_option("--data-dir", options.data_dir, "Directory for term, vote and log; never share or delete it")
+        app.add_option("--data-dir", options.data_dir,
+                       "Directory for term, vote, snapshot and log; never share or delete it")
             ->required();
         app.add_option("--node", options.node_texts,
                        "A member as ID=HOST:RAFT_PORT:CLIENT_PORT; repeat for every node, this one included")
             ->required();
         app.add_option("--tick-ms", options.tick_ms, "Length of one Raft tick in milliseconds")
             ->check(CLI::Range(1, 1000));
+        app.add_option("--snapshot-every", options.snapshot_every,
+                       "Applied entries between two snapshots of the state machine; 0: never")
+            ->capture_default_str();
         app.add_flag("--verbose", options.verbose, "Also log debug messages");
 
         std::vector<net::node_address> nodes;
