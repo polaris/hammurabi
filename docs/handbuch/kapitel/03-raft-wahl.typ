@@ -184,7 +184,7 @@ Die zweite Regel ist der Schlüssel zur Sicherheit von Raft: Sie verhindert, das
 
 #auszug("src/raft/node.cpp", "void node::handle(node_id from, const request_vote& m) {")
 
-Wer eine Stimme gibt, stellt seinen Election Timer zurück (Zeile 103). Sonst könnte er kurz nach der Stimmabgabe selbst eine Wahl beginnen und dem Candidate, den er gerade gewählt hat, in die Quere kommen.
+Wer eine Stimme gibt, stellt seinen Election Timer zurück (Zeile #zeile("src/raft/node.cpp", "reset_election_timer();", nach: "void node::handle(node_id from, const request_vote& m) {")). Sonst könnte er kurz nach der Stimmabgabe selbst eine Wahl beginnen und dem Candidate, den er gerade gewählt hat, in die Quere kommen.
 
 Der Candidate zählt die Stimmen in einem `std::set`. Eine doppelt zugestellte Antwort fügt denselben Absender noch einmal ein und zählt deshalb nicht doppelt; der Code von 2019 hatte hier einen Zähler und zählte Duplikate mit. Antworten aus alten Terms kommen gar nicht erst an, das hat `receive` erledigt:
 

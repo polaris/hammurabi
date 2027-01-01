@@ -1,4 +1,5 @@
 #import "../vorlage.typ": *
+#let replica-cpp = "src/replica/replica.cpp"
 
 = Replica, Zustandsmaschine und Formate <kap-replica>
 
@@ -125,9 +126,9 @@ Die Replica besitzt einen Knoten und eine Zustandsmaschine und merkt sich, wer w
 
 #auszug("src/replica/replica.cpp", "void replica::submit(request_id id, const kv::request& req) {")
 
-+ *Zeilen 85–92:* Regeln und Größe prüfen. Schlüssel und Werte einer Anfrage dürfen zusammen höchstens 1 KiB groß sein, damit jeder Befehl in ein Datagramm passt.
-+ *Zeilen 96–104:* Ein `get` ohne Session geht als Lesezugriff an den Knoten (@kap-clients-readindex). Die Replica vergibt eine eigene `read_id` und merkt sich, wem die Antwort gehört.
-+ *Zeilen 106–114:* Alles andere wird im Log-Format kodiert und vorgeschlagen. Die Replica merkt sich unter dem Log-Index den Term des Vorschlags und die `request_id`.
++ *Zeilen #zeile(replica-cpp, "if (!follows_session_rules(req)) {")–#ende(replica-cpp, "if (payload_bytes(req.op) > max_payload_bytes) {"):* Regeln und Größe prüfen. Schlüssel und Werte einer Anfrage dürfen zusammen höchstens 1 KiB groß sein, damit jeder Befehl in ein Datagramm passt.
++ *Zeilen #zeilen(replica-cpp, "if (const auto* get = std::get_if<kv::get>(&req.op);"):* Ein `get` ohne Session geht als Lesezugriff an den Knoten (@kap-clients-readindex). Die Replica vergibt eine eigene `read_id` und merkt sich, wem die Antwort gehört.
++ *Zeilen #zeilen(replica-cpp, "const auto index =", bis: "assert(inserted);", nach: "void replica::submit("):* Alles andere wird im Log-Format kodiert und vorgeschlagen. Die Replica merkt sich unter dem Log-Index den Term des Vorschlags und die `request_id`.
 
 === Die Ausgabe verarbeiten
 
@@ -135,10 +136,10 @@ Die Replica besitzt einen Knoten und eine Zustandsmaschine und merkt sich, wer w
 
 Hier steckt die meiste Sorgfalt der Replica:
 
-- *Erst anwenden, dann antworten (Zeilen 126–151).* Jeder committete Befehl wird angewendet, auf jedem Server, ob Leader oder Follower. Wartet ein Client auf diesen Index, bekommt er das Ergebnis.
-- *Der Term entscheidet (Zeile 142).* Ein Index allein sagt nicht, *welcher* Eintrag dort steht. Hat ein neuer Leader den Eintrag überschrieben, steht an diesem Index etwas anderes, vielleicht sein No-op. Weil in jedem Term nur ein Leader jeden Index höchstens einmal beschreibt, beweist derselbe Term: Das ist der Eintrag, den `submit` vorgeschlagen hat. Sonst bekommt der Client eine Umleitung und versucht es beim neuen Leader, was dank Session sicher ist. Deshalb sucht die Schleife auch bei No-ops nach Wartenden.
-- *Lesezugriffe nach den Einträgen (Zeilen 155–170).* Der Knoten meldet einen Lesezugriff als fertig, sobald die Einträge bis zu seinem Read-Index herausgegeben sind, und die wurden eben angewendet.
-- *Wer nicht mehr Leader ist, gibt ab (Zeilen 177–182).* Ob ein offener Vorschlag noch committed wird, entscheidet jetzt ein anderer Leader, und vielleicht wird sein Index nie erreicht. Die Replica schickt die Clients sofort weiter. Diese Prüfung steht bewusst nach der Schleife: Ein Eintrag kann in derselben Runde committed werden, in der der Knoten zurücktritt, und sein Client verdient dann das echte Ergebnis.
+- *Erst anwenden, dann antworten (Zeilen #zeilen(replica-cpp, "for (const auto& [index, entry] : raft_out.committed) {")).* Jeder committete Befehl wird angewendet, auf jedem Server, ob Leader oder Follower. Wartet ein Client auf diesen Index, bekommt er das Ergebnis.
+- *Der Term entscheidet (Zeile #zeile(replica-cpp, "if (waiting->second.term == entry.term) {")).* Ein Index allein sagt nicht, *welcher* Eintrag dort steht. Hat ein neuer Leader den Eintrag überschrieben, steht an diesem Index etwas anderes, vielleicht sein No-op. Weil in jedem Term nur ein Leader jeden Index höchstens einmal beschreibt, beweist derselbe Term: Das ist der Eintrag, den `submit` vorgeschlagen hat. Sonst bekommt der Client eine Umleitung und versucht es beim neuen Leader, was dank Session sicher ist. Deshalb sucht die Schleife auch bei No-ops nach Wartenden.
+- *Lesezugriffe nach den Einträgen (Zeilen #zeile(replica-cpp, "for (const auto read : raft_out.reads_ready) {")–#ende(replica-cpp, "for (const auto read : raft_out.reads_failed) {")).* Der Knoten meldet einen Lesezugriff als fertig, sobald die Einträge bis zu seinem Read-Index herausgegeben sind, und die wurden eben angewendet.
+- *Wer nicht mehr Leader ist, gibt ab (Zeilen #zeilen(replica-cpp, "if (node_.current_role() != raft::role::leader) {")).* Ob ein offener Vorschlag noch committed wird, entscheidet jetzt ein anderer Leader, und vielleicht wird sein Index nie erreicht. Die Replica schickt die Clients sofort weiter. Diese Prüfung steht bewusst nach der Schleife: Ein Eintrag kann in derselben Runde committed werden, in der der Knoten zurücktritt, und sein Client verdient dann das echte Ergebnis.
 
 #figure(
   table(

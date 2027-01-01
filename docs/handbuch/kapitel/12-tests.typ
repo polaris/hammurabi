@@ -1,4 +1,6 @@
 #import "../vorlage.typ": *
+#let cluster-cpp = "tests/sim/cluster.cpp"
+#let linearizability-cpp = "tests/sim/linearizability.cpp"
 
 = Tests <kap-tests>
 
@@ -60,7 +62,7 @@ Weil der Raft-Kern kein I/O macht (@kap-architektur), kann ein Test ihn genauso 
 
 #auszug("tests/sim/network.h", "void network<Packet>::send(Packet packet, tick_t now) {")
 
-Ein Paket ist verloren, wenn Absender und Empfänger in verschiedenen Teilen des Netzes sind oder der Zufall es so will (Zeile 122). Sonst kommt es mit einer zufälligen Verzögerung in die Warteschlange, und vielleicht ein zweites Mal mit einer eigenen Verzögerung. Weil die Verzögerungen verschieden sein können, entstehen auch vertauschte Pakete. Das Netz kann also alles, was @tab-netzfehler aufzählt.
+Ein Paket ist verloren, wenn Absender und Empfänger in verschiedenen Teilen des Netzes sind oder der Zufall es so will (Zeile #zeile("tests/sim/network.h", "if (!reachable(packet.from, packet.to)")). Sonst kommt es mit einer zufälligen Verzögerung in die Warteschlange, und vielleicht ein zweites Mal mit einer eigenen Verzögerung. Weil die Verzögerungen verschieden sein können, entstehen auch vertauschte Pakete. Das Netz kann also alles, was @tab-netzfehler aufzählt.
 
 Dass Fehler beim Senden fallen, hat zwei Folgen, die je ein Test festhält. Ein Paket, das vor einer Teilung abgeschickt wurde, kommt noch an, wie ein Paket, das schon auf der Leitung war. Und ein Paket, das während einer Teilung abgeschickt wurde, bleibt verloren, auch wenn die Teilung vor seiner Ankunft endet. Der Vorteil: Jedes Paket verbraucht seine Zufallszahlen beim Senden, in fester Reihenfolge, und was später mit dem Netz geschieht, ändert nichts mehr an ihm. Das hält die Läufe reproduzierbar und das Netz einfach.
 
@@ -74,13 +76,13 @@ Zugestellt wird nach Fälligkeit und bei Gleichstand nach Sendereihenfolge (`seq
 
 #auszug("tests/sim/cluster.cpp", "void cluster::step() {")
 
-- *Zeile 69:* Ein Schritt ist ein Tick für alle.
-- *Zeilen 70–78:* Fällige Raft-Nachrichten gehen an ihre Replicas. Ist ein Knoten gerade abgestürzt, ist die Nachricht verloren.
-- *Zeilen 79–81:* Fällige Client-Pakete: Anfragen gehen an Replicas, Antworten an Clients. Der Cluster merkt sich zu jeder Anfrage, wer auf die Antwort wartet, wie der Host in `waiting_`.
-- *Zeilen 82–85:* Jede Replica tickt; ihre Ausgabe wird verteilt. Nachrichten gehen ins Raft-Netz, committete Einträge an den Invariantenprüfer, Antworten ins Client-Netz.
-- *Zeilen 86–92:* Jeder Client tickt und schickt, was er zu schicken hat.
-- *Zeilen 93–103:* Der Invariantenprüfer sieht sich alle Leader und alle Paare von Logs an.
-- *Zeilen 104–106:* Ein Verstoß bekommt die letzten 200 Ereignisse angehängt: wer wann was geschickt, zugestellt und committet hat.
+- *Zeile #zeile(cluster-cpp, "now_ += 1;", nach: "void cluster::step() {"):* Ein Schritt ist ein Tick für alle.
+- *Zeilen #zeilen(cluster-cpp, "for (const auto& packet : net_.deliver(now_)) {"):* Fällige Raft-Nachrichten gehen an ihre Replicas. Ist ein Knoten gerade abgestürzt, ist die Nachricht verloren.
+- *Zeilen #zeilen(cluster-cpp, "for (const auto& packet : client_net_.deliver(now_)) {"):* Fällige Client-Pakete: Anfragen gehen an Replicas, Antworten an Clients. Der Cluster merkt sich zu jeder Anfrage, wer auf die Antwort wartet, wie der Host in `waiting_`.
+- *Zeilen #zeilen(cluster-cpp, "for (const auto& [id, r] : replicas_) {", nach: "void cluster::step() {"):* Jede Replica tickt; ihre Ausgabe wird verteilt. Nachrichten gehen ins Raft-Netz, committete Einträge an den Invariantenprüfer, Antworten ins Client-Netz.
+- *Zeilen #zeilen(cluster-cpp, "for (auto& c : clients_) {", nach: "void cluster::step() {"):* Jeder Client tickt und schickt, was er zu schicken hat.
+- *Zeilen #zeile(cluster-cpp, "for (const auto& [id, r] : replicas_) {", nach: "for (auto& c : clients_) {")–#ende(cluster-cpp, "for (auto a = replicas_.begin(); a != replicas_.end(); ++a) {"):* Der Invariantenprüfer sieht sich alle Leader und alle Paare von Logs an.
+- *Zeilen #zeilen(cluster-cpp, "} catch (const invariant_violation& e) {"):* Ein Verstoß bekommt die letzten 200 Ereignisse angehängt: wer wann was geschickt, zugestellt und committet hat.
 
 Da jede Verzögerung mindestens einen Tick beträgt, kommt nichts, was in Schritt $t$ gesendet wird, noch in Schritt $t$ an. Die Reihenfolge der Knoten innerhalb eines Schritts spielt deshalb keine Rolle.
 
@@ -150,11 +152,11 @@ Der Prüfer sucht nach dem Verfahren von Wing und Gong @wing1993, mit einem Ged�
 
 #auszug("tests/sim/linearizability.cpp", "    bool search(const model& current) {")
 
-- *Zeilen 101–103:* Sind nur noch Operationen mit unbekanntem Ausgang übrig, ist die Suche fertig: Sie wirken später oder nie.
-- *Zeilen 109–115:* Als Nächstes darf nur eine Operation kommen, vor der keine verbleibende Operation schon beendet war. Ihr Aufruf muss also spätestens bei der frühesten verbleibenden Antwort liegen. Weil die Operationen nach Aufruf sortiert sind, kann die Schleife beim ersten zu späten Aufruf aufhören.
-- *Zeilen 120–123:* Der Prüfer spielt die Operation auf dem Modell nach, einem `std::optional<std::string>` für den einen Schlüssel. Liefert sie hier ein anderes Ergebnis als aufgezeichnet, passt sie an dieser Stelle nicht.
-- *Zeilen 124–129:* Sonst nimmt er sie, sucht rekursiv weiter und legt sie danach zurück. Das ist Backtracking.
-- *Zeile 132:* Führt kein Weg weiter, merkt er sich den Zustand als Sackgasse.
+- *Zeilen #zeilen(linearizability-cpp, "if (known_left_ == 0) {"):* Sind nur noch Operationen mit unbekanntem Ausgang übrig, ist die Suche fertig: Sie wirken später oder nie.
+- *Zeilen #zeilen(linearizability-cpp, "tick_t earliest_ret = never;", bis: "ops_[i]->call <= earliest_ret"):* Als Nächstes darf nur eine Operation kommen, vor der keine verbleibende Operation schon beendet war. Ihr Aufruf muss also spätestens bei der frühesten verbleibenden Antwort liegen. Weil die Operationen nach Aufruf sortiert sind, kann die Schleife beim ersten zu späten Aufruf aufhören.
+- *Zeilen #zeilen(linearizability-cpp, "auto [result, next] = apply(current, op.op);"):* Der Prüfer spielt die Operation auf dem Modell nach, einem `std::optional<std::string>` für den einen Schlüssel. Liefert sie hier ein anderes Ergebnis als aufgezeichnet, passt sie an dieser Stelle nicht.
+- *Zeilen #zeilen(linearizability-cpp, "take(i);", nach: "bool search(const model& current) {"):* Sonst nimmt er sie, sucht rekursiv weiter und legt sie danach zurück. Das ist Backtracking.
+- *Zeile #zeile(linearizability-cpp, "dead_ends_.emplace(done_, current);"):* Führt kein Weg weiter, merkt er sich den Zustand als Sackgasse.
 
 @abb-suche zeigt die Suche an einem kleinen Beispiel.
 

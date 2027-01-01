@@ -1,4 +1,5 @@
 #import "../vorlage.typ": *
+#let host-cpp = "src/net/host.cpp"
 
 = Netz, Host und Programme <kap-netz>
 
@@ -50,7 +51,7 @@ TCP liefert einen Strom von Bytes, keine Nachrichten. `frame_stream` setzt die G
 
 Die Länge wird geprüft, *bevor* Speicher reserviert wird: Ein Kopf, der ein Gigabyte ankündigt, kostet nichts. `async_read` ist erst fertig, wenn der Puffer voll ist oder ein Fehler auftritt; halbe Frames gibt es also nicht. Fehler kommen als Wert zurück (`frame_error::closed` oder `too_large`), denn ein Client, der auflegt, ist Alltag. `write` schickt Kopf und Nutzlast mit einem einzigen Aufruf, ohne sie erst in einen gemeinsamen Puffer zu kopieren.
 
-Nach dem ersten Fehler fasst `read` den Socket nicht mehr an und liefert sofort `closed` (Zeilen 26–30); die Lambda `fail` merkt sich den Fehler in `failed_`. Nach `too_large` steht der Rest des Frames noch im Strom, und ein weiteres Lesen hielte Nutzlast für einen Kopf. Nach dem Ende des Stroms käme ein zweites Lesen unter Linux nie zurück:
+Nach dem ersten Fehler fasst `read` den Socket nicht mehr an und liefert sofort `closed` (Zeilen #zeilen("src/net/frame_stream.cpp", "if (failed_) {")); die Lambda `fail` merkt sich den Fehler in `failed_`. Nach `too_large` steht der Rest des Frames noch im Strom, und ein weiteres Lesen hielte Nutzlast für einen Kopf. Nach dem Ende des Stroms käme ein zweites Lesen unter Linux nie zurück:
 
 #achtung[Unter Linux benutzt Asio epoll _flankengesteuert_: Der Kernel meldet nur Änderungen, etwa „jetzt sind Daten da“. Liefert ein Lesen 0 Bytes, schließt Asio daraus, dass nichts mehr da ist, und versucht das nächste Lesen erst nach der nächsten Meldung. Hat die Gegenseite aufgelegt, kommt keine mehr. Unter macOS mit kqueue versucht Asio jedes Lesen zuerst sofort und bekommt wieder das Ende des Stroms. Aufgefallen ist das erst im ersten CI-Lauf unter Linux: Ein Test las nach einem abgeschnittenen Frame ein zweites Mal und hing dort. `serve_client` und der Client lesen nach einem Fehler nie weiter; im Betrieb hing also nichts.]
 
@@ -68,7 +69,7 @@ C++ baut Member in der Reihenfolge ihrer Deklaration und zerstört sie in umgeke
 
 #auszug("src/net/host.cpp", "asio::awaitable<void> host::tick_loop() {")
 
-`next += tick_duration` hält einen festen Takt: Ein Tick, der zu spät kommt, verschiebt nicht alle folgenden. Nach einer langen Pause aber, etwa einem Laptop im Ruhezustand, würde der Takt alle verpassten Ticks auf einmal nachholen. Für den Knoten sähe das aus wie eine lange Stille des Leaders, und er würde eine Wahl beginnen. Zeile 142 lässt deshalb verpasste Ticks fallen.
+`next += tick_duration` hält einen festen Takt: Ein Tick, der zu spät kommt, verschiebt nicht alle folgenden. Nach einer langen Pause aber, etwa einem Laptop im Ruhezustand, würde der Takt alle verpassten Ticks auf einmal nachholen. Für den Knoten sähe das aus wie eine lange Stille des Leaders, und er würde eine Wahl beginnen. Zeile #zeile(host-cpp, "next = std::max(next,") lässt deshalb verpasste Ticks fallen.
 
 === Eine eigene asynchrone Operation
 
@@ -80,15 +81,15 @@ Die Lambda startet die Operation: Sie gibt der Anfrage eine `request_id`, überg
 
 #auszug("src/net/host.cpp", "asio::awaitable<void> host::serve_client(asio::ip::tcp::socket socket) {")
 
-- *Zeilen 202–204:* Nach jedem `co_await` prüft die Koroutine `stopped_`. Ein angehaltener Server antwortet nicht mehr, wie ein abgestürzter.
-- *Zeilen 205–211:* Ein zu großer Frame bekommt `too_large`, dann wird aufgelegt: Der Rest des Frames steht noch im Strom, und niemand liest ihn.
-- *Zeilen 212–215:* Eine Anfrage, die sich nicht dekodieren lässt, bekommt `malformed`, aber die Verbindung bleibt offen, denn der Frame drumherum war gültig.
+- *Zeilen #zeilen(host-cpp, "if (stopped_) {", nach: "asio::awaitable<void> host::serve_client("):* Nach jedem `co_await` prüft die Koroutine `stopped_`. Ein angehaltener Server antwortet nicht mehr, wie ein abgestürzter.
+- *Zeilen #zeilen(host-cpp, "if (!frame) {"):* Ein zu großer Frame bekommt `too_large`, dann wird aufgelegt: Der Rest des Frames steht noch im Strom, und niemand liest ihn.
+- *Zeilen #zeilen(host-cpp, "const auto request = kv::decode_request(*frame);", bis: "kv::rejection::malformed}"):* Eine Anfrage, die sich nicht dekodieren lässt, bekommt `malformed`, aber die Verbindung bleibt offen, denn der Frame drumherum war gültig.
 
 === `flush` und die Reentranz
 
 #auszug("src/net/host.cpp", "void host::flush() {")
 
-Der wichtigste Satz dieser Funktion steht in Zeile 244: Der Handler wird *gepostet*, nicht aufgerufen. Riefe `flush` ihn direkt auf, liefe die Koroutine des Clients sofort weiter, mitten in der Schleife über `out.responses`. Sie schriebe die Antwort, läse den nächsten Frame und könnte über `async_submit` erneut `flush` aufrufen, während das äußere `flush` noch über `waiting_` läuft. `asio::post` stellt den Handler stattdessen in die Warteschlange des `io_context`; er läuft, nachdem `flush` fertig ist.
+Der wichtigste Satz dieser Funktion steht in Zeile #zeile(host-cpp, "asio::post(executor_,"): Der Handler wird *gepostet*, nicht aufgerufen. Riefe `flush` ihn direkt auf, liefe die Koroutine des Clients sofort weiter, mitten in der Schleife über `out.responses`. Sie schriebe die Antwort, läse den nächsten Frame und könnte über `async_submit` erneut `flush` aufrufen, während das äußere `flush` noch über `waiting_` läuft. `asio::post` stellt den Handler stattdessen in die Warteschlange des `io_context`; er läuft, nachdem `flush` fertig ist.
 
 #figure(
   sequenz(

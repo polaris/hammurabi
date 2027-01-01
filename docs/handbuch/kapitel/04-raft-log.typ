@@ -1,4 +1,5 @@
 #import "../vorlage.typ": *
+#let node-cpp = "src/raft/node.cpp"
 
 = Raft II: Das Log und seine Replikation <kap-log>
 
@@ -102,9 +103,9 @@ Ein Follower, der 1000 Einträge verpasst hat, bräuchte so 1000 Runden. hammura
 
 Für Follower b aus @abb-figur7 heißt das: Der Leader beginnt mit `next_index` = 11. Das erste „nein“ meldet `last_log_index` = 4, also setzt der Leader `next_index` = min(10, 5) = 5. Das nächste AppendEntries mit `prev_log_index` = 4 und Term 4 passt, und b bekommt alle Einträge ab Index 5. Zwei Runden statt sieben. Bei f hilft der Hinweis nicht, denn sein Log reicht über die Stelle des Konflikts hinaus; hier setzt der Leader `next_index` Schritt für Schritt von 11 auf 4 zurück, in acht Runden. Das Papier beschreibt eine weitere Abkürzung, bei der der Follower den Term des Konflikts mitschickt; hammurabi verzichtet darauf, weil solche Konflikte selten und kurz sind.
 
-Die Zeilen 180–183 verwerfen Antworten von Absendern, die nicht zum Cluster gehören. Ein „ja“ zählt nur, wenn es Fortschritt bringt (Zeile 190): Dann wächst `match_index`, und `std::max` in Zeile 192 verhindert, dass `next_index` sinkt. Ein altes oder doppeltes „ja“ kann den Leader also nicht zurückwerfen und löst keinen zweiten Stapel aus. Ein „nein“ dagegen setzt `next_index` jedes Mal zurück, nie unter `match_index` + 1, und löst einen Versand aus, auch ein doppeltes. Das kostet höchstens einen überflüssigen Stapel (@tab-netzfehler).
+Die Zeilen #zeilen(node-cpp, "const auto it = leader->match_index.find(from);", nach: "void node::handle(node_id from, const append_entries_reply& m) {") verwerfen Antworten von Absendern, die nicht zum Cluster gehören. Ein „ja“ zählt nur, wenn es Fortschritt bringt (Zeile #zeile(node-cpp, "if (m.match_index > it->second) {")): Dann wächst `match_index`, und `std::max` in Zeile #zeile(node-cpp, "std::max(leader->next_index[from], m.match_index + 1)") verhindert, dass `next_index` sinkt. Ein altes oder doppeltes „ja“ kann den Leader also nicht zurückwerfen und löst keinen zweiten Stapel aus. Ein „nein“ dagegen setzt `next_index` jedes Mal zurück, nie unter `match_index` + 1, und löst einen Versand aus, auch ein doppeltes. Das kostet höchstens einen überflüssigen Stapel (@tab-netzfehler).
 
-#achtung[Die Zeilen 186–187 werten jede Antwort aus, auch ein „nein“: Sie beweist, dass der Follower den Absender als Leader dieses Terms anerkennt. Das braucht ReadIndex (@kap-clients-readindex).]
+#achtung[Die Zeilen #zeilen(node-cpp, "auto& acked = leader->acked_round[from];", bis: "acked = std::max(acked, m.round);", nach: "void node::handle(node_id from, const append_entries_reply& m) {") werten jede Antwort aus, auch ein „nein“: Sie beweist, dass der Follower den Absender als Leader dieses Terms anerkennt. Das braucht ReadIndex (@kap-clients-readindex).]
 
 == Was der Follower tut
 
@@ -112,11 +113,11 @@ Die Zeilen 180–183 verwerfen Antworten von Absendern, die nicht zum Cluster ge
 
 #auszug("src/raft/node.cpp", "void node::handle(node_id from, const append_entries& m) {")
 
-*Zeilen 116–117.* Kommt ein AppendEntries im eigenen Term an, gibt es einen Leader, und der eigene Server ist es nicht. Das `assert` hält diese Annahme fest: Zwei Leader im selben Term wären eine Verletzung der Election Safety. `become_follower(from)` merkt sich den Leader, stellt den Election Timer zurück und beendet eine laufende Kandidatur.
+*Zeilen #zeilen(node-cpp, "assert(!std::holds_alternative<leader_state>(role_));", bis: "become_follower(from);", nach: "void node::handle(node_id from, const append_entries& m) {").* Kommt ein AppendEntries im eigenen Term an, gibt es einen Leader, und der eigene Server ist es nicht. Das `assert` hält diese Annahme fest: Zwei Leader im selben Term wären eine Verletzung der Election Safety. `become_follower(from)` merkt sich den Leader, stellt den Election Timer zurück und beendet eine laufende Kandidatur.
 
-*Schritt 1, die Konsistenzprüfung (Zeilen 120–129).* Fehlt der Eintrag an `prev_log_index` oder hat er einen anderen Term, antwortet der Follower „nein“ und nennt sein Log-Ende.
+*Schritt 1, die Konsistenzprüfung (Zeilen #zeilen(node-cpp, "if (m.prev_log_index > last_log_index()")).* Fehlt der Eintrag an `prev_log_index` oder hat er einen anderen Term, antwortet der Follower „nein“ und nennt sein Log-Ende.
 
-*Schritt 2, überspringen, abschneiden, anhängen (Zeilen 132–143).* Der Follower geht die mitgeschickten Einträge durch und überspringt alle, die er schon hat. Beim ersten neuen oder abweichenden hört er auf. Weicht dieser ab, schneidet er sein Log ab dieser Stelle ab. Dann hängt er den Rest an. Beides geht zuerst auf die Platte.
+*Schritt 2, überspringen, abschneiden, anhängen (Zeilen #zeile(node-cpp, "auto first_new = m.entries.begin();")–#ende(node-cpp, "if (first_new != m.entries.end()) {")).* Der Follower geht die mitgeschickten Einträge durch und überspringt alle, die er schon hat. Beim ersten neuen oder abweichenden hört er auf. Weicht dieser ab, schneidet er sein Log ab dieser Stelle ab. Dann hängt er den Rest an. Beides geht zuerst auf die Platte.
 
 Warum nicht einfach alles nach `prev_log_index` löschen und die neuen Einträge anhängen? Weil Nachrichten sich überholen. Angenommen, der Leader schickt erst M1 mit den Einträgen 5 und 6, dann M2 mit 5 bis 7. M2 kommt zuerst an; der Follower hat jetzt Einträge bis 7 und antwortet „bis 7 übereinstimmend“. Dann kommt M1 verspätet an:
 
@@ -133,9 +134,9 @@ Warum nicht einfach alles nach `prev_log_index` löschen und die neuen Einträge
   caption: [Ein verspätetes AppendEntries. Eine naive Umsetzung löscht Eintrag 7, den der Follower schon bestätigt hat und den der Leader vielleicht schon als committed zählt. hammurabi findet die Einträge 5 und 6 schon vor, findet nichts Neues und löscht nichts.],
 ) <abb-verspaetet>
 
-Die Antwort auf M1 meldet dann „bis 6 übereinstimmend“. Der Leader kennt schon 7 und übergeht die kleinere Zahl (Zeile 190).
+Die Antwort auf M1 meldet dann „bis 6 übereinstimmend“. Der Leader kennt schon 7 und übergeht die kleinere Zahl (Zeile #zeile(node-cpp, "if (m.match_index > it->second) {")).
 
-*Schritt 3, den Commit übernehmen (Zeilen 146–147).* Der Follower übernimmt den Commit-Index des Leaders, aber nur bis zum Ende dessen, was diese Nachricht bestätigt hat: `min(leader_commit, last_verified)`. Ein Beispiel zeigt, warum. Der Follower hat noch die Einträge 5 und 6 aus einem alten Term, die der Leader nie hatte. Der Leader schickt, etwa weil die Einträge groß sind, nur einen: `prev_log_index` = 3, einen Eintrag für Index 4 und `leader_commit` = 6. Geprüft ist damit nur das Log bis Index 4. Die alten Einträge 5 und 6 des Followers können andere sein als die des Leaders; sie anzuwenden wäre falsch. min(6, 4) = 4 ist richtig.
+*Schritt 3, den Commit übernehmen (Zeilen #zeilen(node-cpp, "const log_index last_verified =", bis: "advance_commit_index(std::min(m.leader_commit, last_verified));")).* Der Follower übernimmt den Commit-Index des Leaders, aber nur bis zum Ende dessen, was diese Nachricht bestätigt hat: `min(leader_commit, last_verified)`. Ein Beispiel zeigt, warum. Der Follower hat noch die Einträge 5 und 6 aus einem alten Term, die der Leader nie hatte. Der Leader schickt, etwa weil die Einträge groß sind, nur einen: `prev_log_index` = 3, einen Eintrag für Index 4 und `leader_commit` = 6. Geprüft ist damit nur das Log bis Index 4. Die alten Einträge 5 und 6 des Followers können andere sein als die des Leaders; sie anzuwenden wäre falsch. min(6, 4) = 4 ist richtig.
 
 == Wann ein Eintrag committed ist <kap-log-commit>
 
@@ -178,11 +179,11 @@ Im Code berechnet `maybe_advance_commit` den höchsten Index, den eine Mehrheit 
 
 #auszug("src/raft/node.cpp", "void node::maybe_advance_commit() {")
 
-Die Zeilen 215–219 starten Lesezugriffe, die auf den ersten Commit des Terms gewartet haben; sie gehören zu ReadIndex (@kap-clients-readindex).
+Die Zeilen #zeilen(node-cpp, "auto& leader_now = std::get<leader_state>(role_);") starten Lesezugriffe, die auf den ersten Commit des Terms gewartet haben; sie gehören zu ReadIndex (@kap-clients-readindex).
 
 === Der No-op zu Beginn jeder Amtszeit
 
-Die Regel hat eine unangenehme Folge: Ein neuer Leader kann Einträge aus früheren Terms erst committen, wenn ein Eintrag seines eigenen Terms committed ist. Schreibt kein Client, bleiben sie liegen, und wartende Clients warten ewig. Deshalb hängt jeder neue Leader sofort einen leeren Eintrag an, den No-op (`become_leader`, Zeilen 410–411). Sobald er auf einer Mehrheit liegt, ist er committed und mit ihm alles davor. ReadIndex braucht den No-op aus demselben Grund (@kap-clients-readindex).
+Die Regel hat eine unangenehme Folge: Ein neuer Leader kann Einträge aus früheren Terms erst committen, wenn ein Eintrag seines eigenen Terms committed ist. Schreibt kein Client, bleiben sie liegen, und wartende Clients warten ewig. Deshalb hängt jeder neue Leader sofort einen leeren Eintrag an, den No-op (`become_leader`, Zeilen #zeilen(node-cpp, "const log_entry e{.term = current_term(), .kind = entry_kind::noop};", bis: "append_to_log(std::span{&e, 1});")). Sobald er auf einer Mehrheit liegt, ist er committed und mit ihm alles davor. ReadIndex braucht den No-op aus demselben Grund (@kap-clients-readindex).
 
 === Anwenden
 

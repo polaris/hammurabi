@@ -1,4 +1,5 @@
 #import "../vorlage.typ": *
+#let node-cpp = "src/raft/node.cpp"
 
 = Der Raft-Kern im Code <kap-kern>
 
@@ -10,12 +11,12 @@ Die Kapitel 3 bis 5 haben die Funktionen des Kerns dort gezeigt, wo sie im Verfa
   table(
     columns: (2.2fr, 3fr, 0.6fr),
     table.header[Datei][Inhalt][Zeilen],
-    [`include/hammurabi/raft/types.h`], [`node_id`, `term_t`, `log_index`, `log_entry`], [25],
-    [`include/hammurabi/raft/messages.h`], [die vier Nachrichten, `message` als `std::variant`, `envelope`], [58],
-    [`include/hammurabi/raft/node.h`], [`config`, `hard_state`, `storage`, `memory_storage`, `output`, `node`], [177],
-    [`src/raft/node.cpp`], [die ganze Logik von Raft], [430],
-    [`include/hammurabi/raft/codec.h`, `src/raft/codec.cpp`], [Nachrichten und Log-Einträge als Bytes (@kap-replica)], [221],
-    [`include/hammurabi/raft/format.h`], [`std::formatter` für Logs und Testausgaben], [71],
+    [`include/hammurabi/raft/types.h`], [`node_id`, `term_t`, `log_index`, `log_entry`], [#umfang("include/hammurabi/raft/types.h")],
+    [`include/hammurabi/raft/messages.h`], [die vier Nachrichten, `message` als `std::variant`, `envelope`], [#umfang("include/hammurabi/raft/messages.h")],
+    [`include/hammurabi/raft/node.h`], [`config`, `hard_state`, `storage`, `memory_storage`, `output`, `node`], [#umfang("include/hammurabi/raft/node.h")],
+    [`src/raft/node.cpp`], [die ganze Logik von Raft], [#umfang(node-cpp)],
+    [`include/hammurabi/raft/codec.h`, `src/raft/codec.cpp`], [Nachrichten und Log-Einträge als Bytes (@kap-replica)], [#(umfang("include/hammurabi/raft/codec.h") + umfang("src/raft/codec.cpp"))],
+    [`include/hammurabi/raft/format.h`], [`std::formatter` für Logs und Testausgaben], [#umfang("include/hammurabi/raft/format.h")],
   ),
   caption: [Die Bibliothek `hammurabi_raft`. Das Verfahren selbst steckt in gut 400 Zeilen.],
 ) <tab-raft-dateien>
@@ -65,26 +66,26 @@ Jede öffentliche Eingabe läuft vollständig durch, ohne zu warten: Sie liest u
   table(
     columns: (2.2fr, 0.8fr, 3fr, 0.8fr),
     table.header[Funktion][Zeile][Aufgabe][Kapitel],
-    [`tick`], [49], [Heartbeat fällig? Election Timeout abgelaufen?], [3],
-    [`receive`], [60], [Term vergleichen, dann `reject_stale` oder `handle`], [3],
-    [`reject_stale` (4×)], [75], [Nachricht aus altem Term: „nein“ oder verwerfen], [3],
-    [`handle(request_vote)`], [93], [Stimme vergeben oder nicht], [3],
-    [`handle(request_vote_reply)`], [108], [Stimme zählen], [3],
-    [`handle(append_entries)`], [115], [Konsistenzprüfung, anhängen, Commit übernehmen], [4],
-    [`truncate_log_from`, `append_to_log`], [158–167], [Log ändern: erst über `storage_` auf die Platte, dann im Speicher], [4],
-    [`advance_commit_index`], [169], [Commit-Index übernehmen; er sinkt nie], [4],
-    [`handle(append_entries_reply)`], [175], [`match_index`, `next_index`, Runden], [4, 6],
-    [`maybe_advance_commit`], [207], [Commit-Regel mit sortierten `match_index`], [4],
-    [`request_read`, `start_reads`, `confirmed`, `fail_reads`], [223–263], [ReadIndex], [6],
-    [`propose`], [265], [Befehl anhängen und verteilen], [4],
-    [`send_append_entries`, `broadcast_append_entries`], [279–312], [Stapel bauen und senden], [4],
-    [`take_output`], [314], [Ausgabe herausgeben], [8],
-    [`adopt_term`, `become_follower`, `become_candidate`, `become_leader_if_won`, `become_leader`], [362–414], [Rollenwechsel], [3, 8],
-    [`reset_election_timer`], [416], [neue zufällige Timeout], [3],
-    [`send`], [422], [Nachricht in `out_` legen], [8],
-    [`term_at`], [426], [Term an einem Index, 0 für Index 0], [4],
+    [`tick`], [#zeile(node-cpp, "void node::tick() {")], [Heartbeat fällig? Election Timeout abgelaufen?], [3],
+    [`receive`], [#zeile(node-cpp, "void node::receive(const envelope& env) {")], [Term vergleichen, dann `reject_stale` oder `handle`], [3],
+    [`reject_stale` (4×)], [#zeile(node-cpp, "void node::reject_stale(")], [Nachricht aus altem Term: „nein“ oder verwerfen], [3],
+    [`handle(request_vote)`], [#zeile(node-cpp, "void node::handle(node_id from, const request_vote& m) {")], [Stimme vergeben oder nicht], [3],
+    [`handle(request_vote_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const request_vote_reply& m) {")], [Stimme zählen], [3],
+    [`handle(append_entries)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries& m) {")], [Konsistenzprüfung, anhängen, Commit übernehmen], [4],
+    [`truncate_log_from`, `append_to_log`], [#zeile(node-cpp, "void node::truncate_log_from(")–#ende(node-cpp, "void node::append_to_log(")], [Log ändern: erst über `storage_` auf die Platte, dann im Speicher], [4],
+    [`advance_commit_index`], [#zeile(node-cpp, "void node::advance_commit_index(")], [Commit-Index übernehmen; er sinkt nie], [4],
+    [`handle(append_entries_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries_reply& m) {")], [`match_index`, `next_index`, Runden], [4, 6],
+    [`maybe_advance_commit`], [#zeile(node-cpp, "void node::maybe_advance_commit() {")], [Commit-Regel mit sortierten `match_index`], [4],
+    [`request_read`, `start_reads`, `confirmed`, `fail_reads`], [#zeile(node-cpp, "node::request_read(read_id id) {")–#ende(node-cpp, "void node::fail_reads() {")], [ReadIndex], [6],
+    [`propose`], [#zeile(node-cpp, "node::propose(std::vector<std::byte> command) {")], [Befehl anhängen und verteilen], [4],
+    [`send_append_entries`, `broadcast_append_entries`], [#zeile(node-cpp, "void node::send_append_entries(node_id peer) {")–#ende(node-cpp, "void node::broadcast_append_entries() {")], [Stapel bauen und senden], [4],
+    [`take_output`], [#zeile(node-cpp, "output node::take_output() {")], [Ausgabe herausgeben], [8],
+    [`adopt_term`, `become_follower`, `become_candidate`, `become_leader_if_won`, `become_leader`], [#zeile(node-cpp, "void node::adopt_term(term_t term) {")–#ende(node-cpp, "void node::become_leader() {")], [Rollenwechsel], [3, 8],
+    [`reset_election_timer`], [#zeile(node-cpp, "void node::reset_election_timer() {")], [neue zufällige Timeout], [3],
+    [`send`], [#zeile(node-cpp, "void node::send(node_id to, message msg) {")], [Nachricht in `out_` legen], [8],
+    [`term_at`], [#zeile(node-cpp, "term_t node::term_at(log_index index) const {")], [Term an einem Index, 0 für Index 0], [4],
   ),
-  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen 334–360) und `memory_storage` (Zeilen 20–36).],
+  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen #zeile(node-cpp, "role node::current_role() const {")–#ende(node-cpp, "std::span<const log_entry> node::log() const {")) und `memory_storage` (Zeilen #zeile(node-cpp, "memory_storage::memory_storage(")–#ende(node-cpp, "void memory_storage::truncate(")).],
 ) <tab-funktionen>
 
 Die Überladungen von `handle` und `reject_stale` gehören zum Muster von `receive` (@kap-wahl): `std::visit` packt die Nachricht aus, und der Compiler wählt die passende Überladung. Kommt eine fünfte Nachrichtenart hinzu, übersetzt der Code erst, wenn es für sie ein `handle` und ein `reject_stale` gibt.
@@ -115,10 +116,10 @@ Die Reihenfolge ist Absicht: `fail_reads()` braucht den Leader-Zustand noch, als
 
 #auszug("src/raft/node.cpp", "output node::take_output() {")
 
-- *Zeile 315* prüft die Ordnung der drei Zähler: Herausgegeben wird nur Committetes, und committed ist nur, was im Log steht.
-- *Zeilen 316–320* geben die neu committeten Einträge mit ihrem Index heraus. `std::views::zip` läuft dabei im Gleichschritt über `iota(handed_out_ + 1)` und den Ausschnitt des Logs.
-- *Zeilen 322–330* geben bestätigte Lesezugriffe frei, deren Read-Index erreicht ist (@kap-clients-readindex).
-- *Zeile 331* gibt `out_` zurück und hinterlässt einen leeren Puffer. `std::exchange` erledigt beides in einem Ausdruck.
+- *Zeile #zeile(node-cpp, "assert(", nach: "output node::take_output() {")* prüft die Ordnung der drei Zähler: Herausgegeben wird nur Committetes, und committed ist nur, was im Log steht.
+- *Zeilen #zeilen(node-cpp, "const auto fresh =", bis: "handed_out_ = commit_index_;")* geben die neu committeten Einträge mit ihrem Index heraus. `std::views::zip` läuft dabei im Gleichschritt über `iota(handed_out_ + 1)` und den Ausschnitt des Logs.
+- *Zeilen #zeilen(node-cpp, "if (auto* leader = std::get_if<leader_state>(&role_)) {", nach: "output node::take_output() {")* geben bestätigte Lesezugriffe frei, deren Read-Index erreicht ist (@kap-clients-readindex).
+- *Zeile #zeile(node-cpp, "return std::exchange(out_, {});")* gibt `out_` zurück und hinterlässt einen leeren Puffer. `std::exchange` erledigt beides in einem Ausdruck.
 
 == Invarianten im Code
 

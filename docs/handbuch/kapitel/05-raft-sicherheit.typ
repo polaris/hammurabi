@@ -13,7 +13,7 @@ Das Raft-Papier fasst die Sicherheit in fünf Eigenschaften zusammen @ongaro2014
     columns: (1.1fr, 1.9fr, 1.6fr, 1.9fr),
     table.header[Eigenschaft][Aussage][Warum sie gilt][Geprüft in hammurabi],
     [*Election Safety*], [In jedem Term gibt es höchstens einen Leader.], [Eine Stimme pro Term, gespeichert; Mehrheiten überschneiden sich.], [`observe_leader`, nach jedem Simulationsschritt],
-    [*Leader Append-Only*], [Ein Leader überschreibt und löscht nie Einträge in seinem Log, er hängt nur an.], [Nur `handle(append_entries)` kürzt das Log, und das läuft nie im Leader.], [durch Konstruktion; `assert` in Zeile 116],
+    [*Leader Append-Only*], [Ein Leader überschreibt und löscht nie Einträge in seinem Log, er hängt nur an.], [Nur `handle(append_entries)` kürzt das Log, und das läuft nie im Leader.], [durch Konstruktion; `assert` in Zeile #zeile("src/raft/node.cpp", "assert(!std::holds_alternative<leader_state>(role_));", nach: "void node::handle(node_id from, const append_entries& m) {")],
     [*Log Matching*], [Haben zwei Logs an einem Index Einträge mit demselben Term, sind sie bis zu diesem Index gleich.], [Die Konsistenzprüfung (@kap-log).], [`check_log_matching`, nach jedem Schritt für jedes Paar],
     [*Leader Completeness*], [Ist ein Eintrag in einem Term committed, steht er im Log jedes Leaders eines späteren Terms.], [Die Abstimmungsregel und die Commit-Regel zusammen.], [`check_leader_completeness`, bei jedem neuen Leader],
     [*State Machine Safety*], [Hat ein Server den Eintrag an Index _i_ angewendet, wendet kein Server an _i_ einen anderen an.], [Folgt aus Log Matching und Leader Completeness.], [`observe_committed`, für jeden herausgegebenen Eintrag],

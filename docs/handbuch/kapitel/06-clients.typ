@@ -1,4 +1,5 @@
 #import "../vorlage.typ": *
+#let state-machine-cpp = "src/kv/state_machine.cpp"
 
 = Clients: Sessions und linearisierbares Lesen <kap-clients>
 
@@ -75,12 +76,12 @@ Weil diese Logik in der deterministischen Zustandsmaschine läuft, treffen alle 
 
 #auszug("src/kv/state_machine.cpp", "std::expected<reply, rejection> state_machine::apply(std::uint64_t index, const command& cmd) {")
 
-- *Zeilen 71–80:* Eine Anmeldung legt eine Session unter ihrem eigenen Log-Index an. Eine Anmeldung, die schon eine Client-Id trägt, ist ein Fehler des Clients.
-- *Zeilen 82–88:* Ohne Session (Client-Id 0) darf nur `get` laufen. Lesen ändert nichts, zweimal Lesen schadet also nicht.
-- *Zeilen 90–93:* Eine unbekannte Client-Id wird nie ausgeführt. Die Session kann verdrängt worden sein, nachdem die Anfrage schon einmal lief.
-- *Zeilen 96–100:* Eine Wiederholung bekommt die gemerkte Antwort. Nummer 0 zählt nie als Wiederholung: Direkt nach der Anmeldung ist `last_sequence` 0, und es gibt noch kein Ergebnis zum Wiederholen.
-- *Zeilen 101–103:* Eine Lücke oder eine alte Nummer ist ein Fehler des Clients und wird abgelehnt.
-- *Zeilen 105–114:* Sonst wird ausgeführt, und Nummer, Ergebnis und Zeitpunkt der letzten Nutzung werden gemerkt.
+- *Zeilen #zeilen(state-machine-cpp, "if (std::holds_alternative<register_client>(cmd.op)) {"):* Eine Anmeldung legt eine Session unter ihrem eigenen Log-Index an. Eine Anmeldung, die schon eine Client-Id trägt, ist ein Fehler des Clients.
+- *Zeilen #zeilen(state-machine-cpp, "if (cmd.client_id == 0) {"):* Ohne Session (Client-Id 0) darf nur `get` laufen. Lesen ändert nichts, zweimal Lesen schadet also nicht.
+- *Zeilen #zeilen(state-machine-cpp, "const auto itr = sessions_.find(cmd.client_id);"):* Eine unbekannte Client-Id wird nie ausgeführt. Die Session kann verdrängt worden sein, nachdem die Anfrage schon einmal lief.
+- *Zeilen #zeilen(state-machine-cpp, "// sequence 0 is never a retry"):* Eine Wiederholung bekommt die gemerkte Antwort. Nummer 0 zählt nie als Wiederholung: Direkt nach der Anmeldung ist `last_sequence` 0, und es gibt noch kein Ergebnis zum Wiederholen.
+- *Zeilen #zeilen(state-machine-cpp, "if (cmd.sequence != s.last_sequence + 1) {"):* Eine Lücke oder eine alte Nummer ist ein Fehler des Clients und wird abgelehnt.
+- *Zeilen #zeilen(state-machine-cpp, "s.last_result = std::visit(", bis: "return s.last_result;"):* Sonst wird ausgeführt, und Nummer, Ergebnis und Zeitpunkt der letzten Nutzung werden gemerkt.
 
 Mit Sessions geht das Beispiel aus @abb-cas-doppelt gut aus:
 
