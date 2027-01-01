@@ -18,6 +18,27 @@
 
 namespace hammurabi::raft {
 
+namespace {
+
+// The bytes [from, to) of a followed by b, as if the two were one buffer: a piece of [configuration][state].
+std::vector<std::byte> slice_of_two(std::span<const std::byte> a, std::span<const std::byte> b, std::size_t from,
+                                    std::size_t to) {
+    std::vector<std::byte> out;
+    out.reserve(to - from);
+    if (from < a.size()) {
+        const auto part = a.subspan(from, std::min(to, a.size()) - from);
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    if (to > a.size()) {
+        const auto start = std::max(from, a.size()) - a.size();
+        const auto part = b.subspan(start, to - a.size() - start);
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+}
+
+} // namespace
+
 memory_storage::memory_storage(persistent_state initial) : state_{std::move(initial)} {}
 
 persistent_state memory_storage::load() {
@@ -38,7 +59,7 @@ void memory_storage::truncate(log_index first_removed) {
 }
 
 void memory_storage::save_snapshot(const snapshot& s) {
-    assert(s.last_index > state_.snap.last_index);
+    assert(s.last_index > state_.snap.last_index || (s.last_index == 0 && state_.log.empty())); // or the bootstrap
     const auto covered = std::min<std::size_t>(s.last_index - state_.snap.last_index, state_.log.size());
     state_.log.erase(state_.log.begin(), state_.log.begin() + static_cast<std::ptrdiff_t>(covered));
     state_.snap = s;
@@ -50,10 +71,16 @@ node::node(config cfg, storage* store) : cfg_{std::move(cfg)}, storage_(store) {
 
     rng_.seed(cfg_.random_seed);
     auto ps = storage_->load();
+    if (cfg_.bootstrap && ps.hard == hard_state{} && ps.snap == snapshot{} && ps.log.empty()) {
+        // A new cluster: the initial configuration becomes a snapshot at index 0, "before the first entry". On any
+        // other storage the stored configuration wins (section 5.14).
+        ps.snap.config = *cfg_.bootstrap;
+        storage_->save_snapshot(ps.snap);
+    }
     hard_ = ps.hard;
-    snapshot_ = std::move(ps.snap);
-    snapshot_crc_ = wire::crc32(snapshot_.data);
+    set_snapshot(std::move(ps.snap));
     log_ = std::move(ps.log);
+    set_configuration(configuration_at(last_log_index()));
     // Only committed entries are ever compacted, so everything up to the snapshot is committed, and the state
     // machine starts from the snapshot (section 5.13).
     commit_index_ = snapshot_.last_index;
@@ -71,7 +98,11 @@ void node::tick() {
             broadcast_append_entries();
         }
     } else if (++election_elapsed_ >= election_timeout_) {
-        become_candidate();
+        if (is_voter()) {
+            become_candidate();
+        } else {
+            reset_election_timer(); // a learner, or a node without a configuration, waits for a leader
+        }
     }
 }
 
@@ -195,7 +226,7 @@ void node::handle(node_id from, const install_snapshot& m) {
 
     // With the snapshot's last entry we have every entry it replaces (Log Matching): nothing to install.
     if (has_entry(m.last_index, m.last_term)) {
-        if (incoming_ && incoming_->snap.last_index <= m.last_index) {
+        if (incoming_ && incoming_->last_index <= m.last_index) {
             incoming_.reset();
         }
         reply(0, true);
@@ -203,29 +234,34 @@ void node::handle(node_id from, const install_snapshot& m) {
     }
 
     // Collect the pieces in order: a piece must start where the bytes we have of this snapshot end.
-    const bool same = incoming_ && incoming_->snap.last_index == m.last_index &&
-                      incoming_->snap.last_term == m.last_term && incoming_->crc == m.crc;
-    const std::uint64_t have = same ? incoming_->snap.data.size() : 0;
+    const bool same = incoming_ && incoming_->last_index == m.last_index && incoming_->last_term == m.last_term &&
+                      incoming_->crc == m.crc;
+    const std::uint64_t have = same ? incoming_->payload.size() : 0;
     if (m.offset != have) {
         reply(have, false); // lost, duplicated or out of order: tell the leader where to go on
         return;
     }
     if (!same) { // the first piece of another snapshot: start over
-        incoming_ = incoming_snapshot{.snap = {.last_index = m.last_index, .last_term = m.last_term}, .crc = m.crc};
+        incoming_ =
+            incoming_snapshot{.last_index = m.last_index, .last_term = m.last_term, .crc = m.crc, .payload = {}};
     }
-    incoming_->snap.data.insert(incoming_->snap.data.end(), m.data.begin(), m.data.end());
+    incoming_->payload.insert(incoming_->payload.end(), m.data.begin(), m.data.end());
     if (!m.done) {
-        reply(incoming_->snap.data.size(), false);
+        reply(incoming_->payload.size(), false);
         return;
     }
 
     incoming_snapshot complete = std::move(*incoming_); // the last piece: the collection is over either way
     incoming_.reset();
-    if (wire::crc32(complete.snap.data) != complete.crc) {
+    const auto payload = decode_snapshot_payload(complete.payload); // [configuration][state]
+    if (wire::crc32(complete.payload) != complete.crc || !payload) {
         reply(0, false); // the pieces don't add up to the leader's snapshot: start over
         return;
     }
-    install(std::move(complete.snap));
+    install(snapshot{.last_index = complete.last_index,
+                     .last_term = complete.last_term,
+                     .config = payload->config,
+                     .data = {payload->state.begin(), payload->state.end()}});
     reply(0, true);
 }
 
@@ -242,8 +278,8 @@ void node::install(snapshot s) {
     }
     storage_->save_snapshot(s); // durable, then the entries it covers go: here, all that are left
     log_.clear();
-    snapshot_ = std::move(s);
-    snapshot_crc_ = wire::crc32(snapshot_.data);
+    set_snapshot(std::move(s));
+    set_configuration({snapshot_.config, snapshot_.last_index}); // the log is empty: the snapshot's applies
     commit_index_ = snapshot_.last_index;
     handed_out_ = snapshot_.last_index;
     out_.restore = snapshot_; // the state machine starts over from it
@@ -253,11 +289,60 @@ void node::truncate_log_from(log_index index) {
     assert(index > snapshot_.last_index); // the snapshot holds committed entries, which never conflict
     storage_->truncate(index);
     log_.resize(index - snapshot_.last_index - 1);
+    if (configuration_index_ >= index) {
+        set_configuration(configuration_at(last_log_index())); // its entry is gone: the one before applies again
+    }
 }
 
 void node::append_to_log(std::span<const log_entry> entries) {
     storage_->append(entries);
     log_.insert(log_.end(), entries.begin(), entries.end());
+    // In effect at once, committed or not (rule 1): the configuration depends on the log alone, never on commits.
+    if (std::ranges::any_of(entries, [](const log_entry& e) { return e.kind == entry_kind::configuration; })) {
+        set_configuration(configuration_at(last_log_index()));
+    }
+}
+
+std::pair<configuration, log_index> node::configuration_at(log_index index) const {
+    for (auto i = std::min(index, last_log_index()); i > snapshot_.last_index; --i) {
+        const auto& e = log_[i - snapshot_.last_index - 1];
+        if (e.kind == entry_kind::configuration) {
+            auto config = decode_configuration(e.data);
+            assert(config); // entries reach the log only through the codec, which checks them, or from a leader
+            return {std::move(config).value_or(configuration{}), i};
+        }
+    }
+    return {snapshot_.config, snapshot_.last_index};
+}
+
+void node::set_configuration(std::pair<configuration, log_index> latest) {
+    configuration_ = std::move(latest.first);
+    configuration_index_ = latest.second;
+    sync_peers();
+}
+
+void node::sync_peers() {
+    auto* leader = std::get_if<leader_state>(&role_);
+    if (leader == nullptr) {
+        return;
+    }
+    const auto gone = [this](const auto& peer) { return configuration_.find(peer.first) == nullptr; };
+    std::erase_if(leader->next_index, gone);
+    std::erase_if(leader->match_index, gone);
+    std::erase_if(leader->snapshot_offset, gone);
+    std::erase_if(leader->acked_round, gone);
+    for (const auto& m : configuration_.members) {
+        if (m.id != cfg_.self && !leader->next_index.contains(m.id)) {
+            leader->next_index[m.id] = last_log_index() + 1; // optimistic, as for every peer of a new leader
+            leader->match_index[m.id] = 0;
+        }
+    }
+}
+
+void node::set_snapshot(snapshot s) {
+    snapshot_ = std::move(s);
+    snapshot_config_ = encode(snapshot_.config);
+    snapshot_crc_ = wire::crc32(snapshot_.data, wire::crc32(snapshot_config_)); // without copying the state
 }
 
 void node::advance_commit_index(log_index index) {
@@ -322,7 +407,7 @@ void node::handle(node_id from, const install_snapshot_reply& m) {
     // Only a new offset sends a piece at once: a duplicate reply must not trigger another send. Otherwise the
     // heartbeat resends the piece.
     auto& offset = leader->snapshot_offset[from];
-    if (m.offset != offset && m.offset <= snapshot_.data.size()) {
+    if (m.offset != offset && m.offset <= snapshot_config_.size() + snapshot_.data.size()) {
         offset = m.offset;
         send_snapshot_piece(from);
     }
@@ -330,8 +415,15 @@ void node::handle(node_id from, const install_snapshot_reply& m) {
 
 void node::maybe_advance_commit() {
     const auto& leader = std::get<leader_state>(role_);
-    auto matched = leader.match_index | std::views::values | std::ranges::to<std::vector>();
-    matched.push_back(last_log_index()); // the leader counts itself
+    auto matched = leader.match_index |
+                   std::views::filter([this](const auto& peer) { return configuration_.is_voter(peer.first); }) |
+                   std::views::values | std::ranges::to<std::vector>();
+    if (is_voter()) {
+        matched.push_back(last_log_index()); // the leader counts itself, if it votes
+    }
+    if (matched.size() < majority()) {
+        return; // no voters at all: nothing can be committed
+    }
     std::ranges::sort(matched, std::greater{});
     const log_index candidate = matched[majority() - 1]; // stored on at least a majority
     if (candidate > commit_index_ && term_at(candidate) == hard_.term) {
@@ -369,9 +461,11 @@ void node::start_reads(std::span<const read_id> ids) {
 }
 
 bool node::confirmed(const leader_state& leader, std::uint64_t round) const {
-    const auto acked =
-        std::ranges::count_if(leader.acked_round, [round](const auto& peer) { return peer.second >= round; });
-    return 1 + static_cast<std::size_t>(acked) >= majority(); // 1: the leader itself
+    const auto acked = std::ranges::count_if(leader.acked_round, [this, round](const auto& peer) {
+        return peer.second >= round && configuration_.is_voter(peer.first);
+    });
+    const std::size_t self = is_voter() ? 1 : 0; // the leader confirms itself, if it votes
+    return self + static_cast<std::size_t>(acked) >= majority();
 }
 
 void node::fail_reads() {
@@ -433,28 +527,27 @@ void node::send_append_entries(node_id peer) {
 void node::send_snapshot_piece(node_id peer) {
     auto& leader = std::get<leader_state>(role_);
     const auto offset = leader.snapshot_offset[peer]; // 0 when the transfer starts
-    assert(offset <= snapshot_.data.size());
-    const auto piece = std::span(snapshot_.data)
-                           .subspan(offset)
-                           .first(std::min<std::size_t>(cfg_.max_append_bytes, snapshot_.data.size() - offset));
+    // The payload is [configuration][state] (step 11.1); a piece may take bytes from both.
+    const auto total = snapshot_config_.size() + snapshot_.data.size();
+    assert(offset <= total);
+    const auto end = offset + std::min<std::size_t>(cfg_.max_append_bytes, total - offset);
     send(peer, install_snapshot{
                    .term = hard_.term,
                    .last_index = snapshot_.last_index,
                    .last_term = snapshot_.last_term,
                    .offset = offset,
-                   .data = {piece.begin(), piece.end()},
-                   .done = offset + piece.size() == snapshot_.data.size(),
+                   .data = slice_of_two(snapshot_config_, snapshot_.data, offset, end),
+                   .done = end == total,
                    .crc = snapshot_crc_,
                    .round = leader.round,
                });
 }
 
 void node::broadcast_append_entries() {
-    for (const auto peer : cfg_.members) {
-        if (peer == cfg_.self) {
-            continue;
+    for (const auto& m : configuration_.members) { // voters and learners: all of them get the log
+        if (m.id != cfg_.self) {
+            send_append_entries(m.id);
         }
-        send_append_entries(peer);
     }
 }
 
@@ -480,15 +573,18 @@ output node::take_output() {
 
 void node::compact(log_index up_to, std::vector<std::byte> state) {
     assert(snapshot_.last_index < up_to && up_to <= handed_out_);
-    snapshot next{.last_index = up_to, .last_term = term_at(up_to), .data = std::move(state)};
+    snapshot next{.last_index = up_to,
+                  .last_term = term_at(up_to),
+                  .config = configuration_at(up_to).first, // the entry that holds it may be among those that go
+                  .data = std::move(state)};
     storage_->save_snapshot(next); // durable before the entries go (section 5.13)
     log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(up_to - snapshot_.last_index));
-    snapshot_ = std::move(next);
-    snapshot_crc_ = wire::crc32(snapshot_.data);
+    set_snapshot(std::move(next));
+    configuration_index_ = std::max(configuration_index_, up_to); // as after a restart: it may come from the snapshot
     if (auto* leader = std::get_if<leader_state>(&role_)) {
         leader->snapshot_offset.clear(); // transfers in progress start over with the new snapshot
     }
-    if (incoming_ && incoming_->snap.last_index <= up_to) {
+    if (incoming_ && incoming_->last_index <= up_to) {
         incoming_.reset(); // we are past the snapshot we were collecting
     }
 }
@@ -542,32 +638,28 @@ void node::become_candidate() {
     hard_.voted_for = cfg_.self;
     storage_->save_hard_state(hard_);
     const auto lli = last_log_index();
-    for (const auto peer : cfg_.members) {
-        if (peer == cfg_.self) {
-            continue;
+    for (const auto& m : configuration_.members) { // only voters' votes count, so only voters are asked
+        if (m.id != cfg_.self && m.voter) {
+            send(m.id, request_vote{.term = current_term(), .last_log_index = lli, .last_log_term = term_at(lli)});
         }
-        const message msg = request_vote{.term = current_term(), .last_log_index = lli, .last_log_term = term_at(lli)};
-        send(peer, msg);
     }
     become_leader_if_won();
 }
 
 void node::become_leader_if_won() {
-    if (const auto* cs = std::get_if<candidate_state>(&role_); cs != nullptr && cs->votes.size() >= majority()) {
+    const auto* cs = std::get_if<candidate_state>(&role_);
+    if (cs == nullptr) {
+        return;
+    }
+    const auto votes = std::ranges::count_if(cs->votes, [this](node_id id) { return configuration_.is_voter(id); });
+    if (static_cast<std::size_t>(votes) >= majority()) {
         become_leader();
     }
 }
 
 void node::become_leader() {
-    leader_state ls;
-    for (const auto peer : cfg_.members) {
-        if (peer == cfg_.self) {
-            continue;
-        }
-        ls.next_index[peer] = last_log_index() + 1;
-        ls.match_index[peer] = 0;
-    }
-    role_ = std::move(ls);
+    role_ = leader_state{};
+    sync_peers(); // next_index and match_index for every member but us
     heartbeat_elapsed_ = 0;
     const log_entry e{.term = current_term(), .kind = entry_kind::noop};
     append_to_log(std::span{&e, 1});

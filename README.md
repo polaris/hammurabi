@@ -106,11 +106,14 @@ hammurabi-cli [--servers HOST:PORT,...] [--timeout-ms N] [--verbose] COMMAND
 ### The server
 
 ```sh
-hammurabi-server --id 2 --data-dir run/data/2 \
+hammurabi-server --id 2 --data-dir run/data/2 --bootstrap \
     --node 1=127.0.0.1:7001:8001 --node 2=127.0.0.1:7002:8002 --node 3=127.0.0.1:7003:8003
 ```
 
-Each `--node` is `ID=HOST:RAFT_PORT:CLIENT_PORT`; every server gets the full list, itself included.
+Each `--node` is `ID=HOST:RAFT_PORT:CLIENT_PORT`. The server's own entry says where it listens. With `--bootstrap`,
+on an empty data directory, all entries become the members of a new cluster; after that the configuration in the
+data directory counts, and a restart needs only the server's own entry. Without `--bootstrap`, a server on an
+empty data directory has no members and waits for a leader to add it. `scripts/cluster.sh start` passes the flag.
 `--snapshot-every N` takes a snapshot after every N applied entries (default 10 000; 0: never), and `--tick-ms`
 sets the length of a Raft tick (default 10). The server stops on SIGINT or SIGTERM, and on any disk error (after a
 failed `fsync`, nobody knows what is on disk).
@@ -118,7 +121,7 @@ failed `fsync`, nobody knows what is on disk).
 ## Tests
 
 ```sh
-ctest --preset conan-debug              # everything: about 280 tests, a few seconds
+ctest --preset conan-debug              # everything: about 300 tests, a few seconds
 ctest --preset conan-debug -L chaos     # only the randomized fault-injection tests
 ctest --preset conan-debug -L integration
 HAMMURABI_SEED=7 ./build/Debug/tests/sim/sim_tests "[chaos]"   # replay one seed of the chaos tests
@@ -183,16 +186,18 @@ hammurabi-cli ──TCP──▶ hammurabi-server
 - **Snapshots pause the server.** A snapshot serializes the whole state and writes it with `fsync` on the
   server's one thread. The node keeps the last snapshot's bytes to send it, so the state is in memory twice, and a
   follower behind the snapshot gets all of it.
-- **Data directories from before snapshots cannot be read.** Their log has no header; the server says so and
-  stops. Start the whole cluster again with empty data directories (`scripts/cluster.sh wipe`).
-- **No membership changes.** The cluster's members are fixed at startup.
+- **Data directories of earlier versions cannot be read.** A log from before snapshots has no header, and a
+  snapshot file from before configurations has version 1; the server says so and stops. Start the whole cluster
+  again with empty data directories (`scripts/cluster.sh wipe`).
+- **No membership changes yet.** The members are stored as a configuration in the log, but nothing changes them
+  at runtime.
 - **Never delete the data directory of a single node.** It would come back as a new member that has forgotten its
   votes and its log; Raft's safety depends on both. `scripts/cluster.sh wipe` deletes the whole cluster at once.
 - **Bit rot is treated like a torn write.** A damaged record in the middle of the log cuts off everything after
   it, which can lose entries this node had confirmed. Telling the two apart needs more than a per-record checksum.
 - **Small values.** Key and value together are limited to 1 KiB, so that every command fits into one UDP datagram.
-- **No security.** A datagram is accepted only from the configured address of the node it claims to come from;
-  that catches misconfiguration, not attackers.
+- **No security.** A datagram is accepted only from the address that the configuration gives for the node it
+  claims to come from; that catches misconfiguration, not attackers.
 
 ## History
 

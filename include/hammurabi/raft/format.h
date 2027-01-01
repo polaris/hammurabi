@@ -5,6 +5,7 @@
 #include <hammurabi/raft/types.h>
 
 #include <format>
+#include <string_view>
 #include <variant>
 
 namespace hammurabi::raft::detail {
@@ -12,6 +13,18 @@ namespace hammurabi::raft::detail {
 struct no_spec_formatter {
     constexpr auto parse(std::format_parse_context& ctx) { return ctx.begin(); }
 };
+
+constexpr std::string_view kind_name(entry_kind kind) {
+    switch (kind) {
+        case entry_kind::noop:
+            return "noop";
+        case entry_kind::command:
+            return "command";
+        case entry_kind::configuration:
+            return "configuration";
+    }
+    return "?";
+}
 
 } // namespace hammurabi::raft::detail
 
@@ -80,15 +93,29 @@ struct std::formatter<hammurabi::raft::envelope> : hammurabi::raft::detail::no_s
 template<>
 struct std::formatter<hammurabi::raft::log_entry> : hammurabi::raft::detail::no_spec_formatter {
     auto format(const hammurabi::raft::log_entry& e, std::format_context& ctx) const {
-        return std::format_to(ctx.out(), "term={} kind={} size={}", e.term,
-                              e.kind == hammurabi::raft::entry_kind::noop ? "noop" : "command", e.data.size());
+        return std::format_to(ctx.out(), "term={} kind={} size={}", e.term, hammurabi::raft::detail::kind_name(e.kind),
+                              e.data.size());
+    }
+};
+
+// "{1, 2, 3, 4 (learner)}"; the addresses are left out.
+template<>
+struct std::formatter<hammurabi::raft::configuration> : hammurabi::raft::detail::no_spec_formatter {
+    auto format(const hammurabi::raft::configuration& c, std::format_context& ctx) const {
+        auto out = std::format_to(ctx.out(), "{{");
+        for (bool first = true; const auto& m : c.members) {
+            out = std::format_to(out, "{}{}{}", first ? "" : ", ", m.id, m.voter ? "" : " (learner)");
+            first = false;
+        }
+        return std::format_to(out, "}}");
     }
 };
 
 template<>
 struct std::formatter<hammurabi::raft::snapshot> : hammurabi::raft::detail::no_spec_formatter {
     auto format(const hammurabi::raft::snapshot& s, std::format_context& ctx) const {
-        return std::format_to(ctx.out(), "snapshot={}/{} size={}", s.last_index, s.last_term, s.data.size());
+        return std::format_to(ctx.out(), "snapshot={}/{} members={} size={}", s.last_index, s.last_term, s.config,
+                              s.data.size());
     }
 };
 

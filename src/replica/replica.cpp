@@ -6,7 +6,6 @@
 #include <hammurabi/raft/types.h>
 #include <hammurabi/replica/replica.h>
 
-#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +14,6 @@
 #include <iterator>
 #include <map>
 #include <optional>
-#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -57,23 +55,10 @@ kv::response as_response(const std::expected<kv::reply, kv::rejection>& answer) 
     return std::visit([](const auto& r) -> kv::response { return r; }, *answer);
 }
 
-raft::config verify_client_addresses(raft::config cfg, const std::map<raft::node_id, std::string>& client_addresses) {
-    auto ids = cfg.members;
-    std::ranges::sort(ids);
-    const bool same = std::ranges::equal(ids, client_addresses | std::views::keys);
-    if (!same) {
-        throw std::runtime_error(
-            "Map of client addresses is inconsistent with the list of node IDs in the node configuration.");
-    }
-    return cfg;
-}
-
 } // namespace
 
-replica::replica(raft::config cfg, raft::storage* store, std::map<raft::node_id, std::string> client_addresses,
-                 std::uint64_t snapshot_every)
-: node_{verify_client_addresses(std::move(cfg), client_addresses), store}
-, client_addresses_{std::move(client_addresses)}
+replica::replica(raft::config cfg, raft::storage* store, std::uint64_t snapshot_every)
+: node_{std::move(cfg), store}
 , snapshot_every_{snapshot_every} {}
 
 void replica::tick() {
@@ -226,10 +211,13 @@ const kv::state_machine& replica::machine() const {
 kv::response replica::to_response(const std::variant<raft::not_leader, raft::command_too_large>& error) const {
     return std::visit(overloaded{
                           [this](const raft::not_leader& e) -> kv::response {
-                              return kv::not_leader{.leader_address =
-                                                        e.leader_hint.transform([this](raft::node_id leader) {
-                                                            return client_addresses_.at(leader);
-                                                        })};
+                              // The leader's client address from the configuration. A leader we don't know as a
+                              // member yet (our log is behind) gives no hint: the client tries another node.
+                              const auto address = [this](raft::node_id leader) -> std::optional<std::string> {
+                                  const auto* m = node_.current_configuration().find(leader);
+                                  return m != nullptr ? std::optional{m->client_address} : std::nullopt;
+                              };
+                              return kv::not_leader{.leader_address = e.leader_hint.and_then(address)};
                           },
                           [](const raft::command_too_large&) -> kv::response { return kv::rejection::too_large; },
                       },

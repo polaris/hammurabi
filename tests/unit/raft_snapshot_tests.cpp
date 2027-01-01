@@ -3,6 +3,7 @@
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <hammurabi/raft/codec.h>
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
@@ -68,19 +69,27 @@ std::vector<std::byte> pattern(std::size_t size) {
 
 constexpr std::size_t piece_size = config{}.max_append_bytes;
 
+// What InstallSnapshot carries: the configuration, then the state (step 11.1).
+std::vector<std::byte> payload_of(const snapshot& s) {
+    auto bytes = encode(s.config);
+    bytes.insert(bytes.end(), s.data.begin(), s.data.end());
+    return bytes;
+}
+
 // Piece k of snapshot s, as the leader of the given term sends it.
 install_snapshot piece_of(const snapshot& s, std::size_t k, term_t term = 3) {
+    const auto payload = payload_of(s);
     const auto offset = k * piece_size;
-    const auto end = std::min(offset + piece_size, s.data.size());
+    const auto end = std::min(offset + piece_size, payload.size());
     return install_snapshot{
         .term = term,
         .last_index = s.last_index,
         .last_term = s.last_term,
         .offset = offset,
-        .data = {s.data.begin() + static_cast<std::ptrdiff_t>(offset),
-                 s.data.begin() + static_cast<std::ptrdiff_t>(end)},
-        .done = end == s.data.size(),
-        .crc = hammurabi::wire::crc32(s.data),
+        .data = {payload.begin() + static_cast<std::ptrdiff_t>(offset),
+                 payload.begin() + static_cast<std::ptrdiff_t>(end)},
+        .done = end == payload.size(),
+        .crc = hammurabi::wire::crc32(payload),
     };
 }
 
@@ -135,7 +144,9 @@ node compacted_leader(memory_storage& store) {
 }
 
 persistent_state compacted_state(std::vector<std::byte> data) {
-    return persistent_state{.hard = {.term = 1}, .snap = {.last_index = 10, .last_term = 1, .data = std::move(data)}};
+    return persistent_state{
+        .hard = {.term = 1},
+        .snap = {.last_index = 10, .last_term = 1, .config = voters({1, 2, 3}), .data = std::move(data)}};
 }
 
 // Follower 2 rejects the first append_entries: its log is empty, so it needs entry 1, which only the snapshot still
@@ -303,7 +314,7 @@ TEST_CASE("compact replaces the handed-out prefix with a snapshot and persists b
     CHECK(n.last_log_index() == 5);
     CHECK(as_vector(n.log()) == std::vector(entries.begin() + 3, entries.end())); // entries 4 and 5
     const auto loaded = store.load();
-    CHECK(loaded.snap == snapshot{.last_index = 3, .last_term = 1, .data = state(10)});
+    CHECK(loaded.snap == snapshot{.last_index = 3, .last_term = 1, .config = voters({1}), .data = state(10)});
     CHECK(loaded.log == std::vector(entries.begin() + 3, entries.end()));
 
     SECTION("a proposal after compaction gets the next index") {
@@ -329,7 +340,8 @@ TEST_CASE("a node whose log is all snapshot still compares logs by the snapshot'
     // higher, or the same with an index of at least 5 (section 5.4.1).
     const auto voter = [] {
         return memory_storage{
-            persistent_state{.hard = {.term = 2}, .snap = {.last_index = 5, .last_term = 2, .data = state(1)}}};
+            persistent_state{.hard = {.term = 2},
+                             .snap = {.last_index = 5, .last_term = 2, .config = voters({1, 2, 3}), .data = state(1)}}};
     };
     const auto ask = [](memory_storage& store, log_index last_index, term_t last_term) {
         node n{make_config(1, {1, 2, 3}), &store};
@@ -352,8 +364,10 @@ TEST_CASE("a node whose log is all snapshot still compares logs by the snapshot'
 
 TEST_CASE("a follower accepts append_entries whose prev_log_index lies inside its snapshot", "[snapshot]") {
     // Follower 2: snapshot 5/2, then entries 6 and 7 of term 2.
-    memory_storage store{persistent_state{
-        .hard = {.term = 3}, .snap = {.last_index = 5, .last_term = 2, .data = state(1)}, .log = log_of({2, 2})}};
+    memory_storage store{
+        persistent_state{.hard = {.term = 3},
+                         .snap = {.last_index = 5, .last_term = 2, .config = voters({1, 2, 3}), .data = state(1)},
+                         .log = log_of({2, 2})}};
     node n{make_config(2, {1, 2, 3}), &store};
     (void)n.take_output(); // the restore
 
@@ -413,7 +427,7 @@ TEST_CASE("a follower accepts append_entries whose prev_log_index lies inside it
 }
 
 TEST_CASE("a node restarted from a snapshot hands it out first, then only the entries after it", "[snapshot]") {
-    const snapshot snap{.last_index = 5, .last_term = 2, .data = state(7)};
+    const snapshot snap{.last_index = 5, .last_term = 2, .config = voters({1, 2, 3}), .data = state(7)};
 
     SECTION("as a follower") {
         memory_storage store{persistent_state{.hard = {.term = 2}, .snap = snap, .log = log_of({2, 2})}};
@@ -438,19 +452,22 @@ TEST_CASE("a node restarted from a snapshot hands it out first, then only the en
     }
 
     SECTION("as the leader of a one-node cluster: restore and entries in the same output, restore first") {
-        memory_storage store{persistent_state{.hard = {.term = 2}, .snap = snap, .log = log_of({2, 2})}};
+        auto alone = snap;
+        alone.config = voters({1});
+        memory_storage store{persistent_state{.hard = {.term = 2}, .snap = alone, .log = log_of({2, 2})}};
         node n{make_config(1, {1}), &store};
         REQUIRE(ticks_until_election(n) != -1); // commits its no-op at 8, and with it 6 and 7
 
         const auto out = n.take_output();
-        CHECK(out.restore == snap);
+        CHECK(out.restore == alone);
         REQUIRE(out.committed.size() == 3);
         CHECK(out.committed[0].first == 6);
         CHECK(out.committed[2].first == 8);
     }
 
     SECTION("without a snapshot there is nothing to restore") {
-        memory_storage store{persistent_state{.hard = {.term = 2}, .log = log_of({1, 2})}};
+        memory_storage store{
+            persistent_state{.hard = {.term = 2}, .snap = bootstrapped({1, 2, 3}), .log = log_of({1, 2})}};
         node n{make_config(2, {1, 2, 3}), &store};
         CHECK(n.snapshot_index() == 0);
         CHECK(n.commit_index() == 0);
@@ -491,7 +508,7 @@ TEST_CASE("a leader with a compacted log still replicates and commits", "[snapsh
 }
 
 TEST_CASE("a follower collects a snapshot piece by piece and installs it after the last one", "[snapshot][install]") {
-    memory_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 1})}};
+    memory_storage store{persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3}), .log = log_of({1, 1})}};
     node n{make_config(2, {1, 2, 3}), &store};
     const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)}; // three pieces
 
@@ -528,7 +545,7 @@ TEST_CASE("a follower collects a snapshot piece by piece and installs it after t
 }
 
 TEST_CASE("a piece that does not continue the collected bytes is answered with where to go on", "[snapshot][install]") {
-    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    memory_storage store{persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(2, {1, 2, 3}), &store};
     const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)};
 
@@ -554,7 +571,7 @@ TEST_CASE("a piece that does not continue the collected bytes is answered with w
 }
 
 TEST_CASE("the first piece of another snapshot starts the collection over", "[snapshot][install]") {
-    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    memory_storage store{persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(2, {1, 2, 3}), &store};
     const snapshot older{.last_index = 10, .last_term = 3, .data = pattern(3000)};
     const snapshot newer{.last_index = 12, .last_term = 3, .data = state(2000)}; // two pieces
@@ -568,7 +585,7 @@ TEST_CASE("the first piece of another snapshot starts the collection over", "[sn
 }
 
 TEST_CASE("pieces that do not add up to the announced CRC are dropped", "[snapshot][install]") {
-    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    memory_storage store{persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(2, {1, 2, 3}), &store};
     const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)};
     auto damaged = piece_of(snap, 1);
@@ -588,7 +605,8 @@ TEST_CASE("pieces that do not add up to the announced CRC are dropped", "[snapsh
 
 TEST_CASE("a follower that has the snapshot's last entry needs no snapshot", "[snapshot][install]") {
     SECTION("the entry is in its log") {
-        memory_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 1, 2, 2})}};
+        memory_storage store{
+            persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3}), .log = log_of({1, 1, 2, 2})}};
         node n{make_config(2, {1, 2, 3}), &store};
         const snapshot snap{.last_index = 3, .last_term = 2, .data = pattern(3000)};
 
@@ -601,7 +619,8 @@ TEST_CASE("a follower that has the snapshot's last entry needs no snapshot", "[s
 
     SECTION("the entry is inside its own snapshot") {
         memory_storage store{
-            persistent_state{.hard = {.term = 3}, .snap = {.last_index = 5, .last_term = 2, .data = state(1)}}};
+            persistent_state{.hard = {.term = 3},
+                             .snap = {.last_index = 5, .last_term = 2, .config = voters({1, 2, 3}), .data = state(1)}}};
         node n{make_config(2, {1, 2, 3}), &store};
         (void)n.take_output(); // the restore
         const snapshot snap{.last_index = 4, .last_term = 2, .data = pattern(3000)};
@@ -615,7 +634,8 @@ TEST_CASE("installing a snapshot drops a conflicting suffix first, then replaces
           "[snapshot][install]") {
     // Follower 2: entries 1 and 2 of term 1, then 3 to 5 of term 2 from a leader that never committed them. The
     // leader of term 3 has compacted up to its own entry 4, of term 3.
-    recording_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 1, 2, 2, 2})}};
+    recording_storage store{
+        persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3}), .log = log_of({1, 1, 2, 2, 2})}};
     node n{make_config(2, {1, 2, 3}), &store};
     const snapshot snap{.last_index = 4, .last_term = 3, .data = pattern(1000)}; // one piece
 
@@ -634,7 +654,7 @@ TEST_CASE("installing a snapshot drops a conflicting suffix first, then replaces
 TEST_CASE("the collected pieces survive a change of leader", "[snapshot][install]") {
     // A snapshot at the same index holds the same bytes on every server (canonical encoding, section 5.13), so the
     // next leader can go on where the last one stopped.
-    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    memory_storage store{persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(2, {1, 2, 3}), &store};
     const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)};
 
@@ -649,7 +669,7 @@ TEST_CASE("the collected pieces survive a change of leader", "[snapshot][install
 
 TEST_CASE("an install_snapshot from an older term is answered with the current term and dropped",
           "[snapshot][install]") {
-    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    memory_storage store{persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(2, {1, 2, 3}), &store};
     const snapshot snap{.last_index = 10, .last_term = 2, .data = pattern(3000)};
 
@@ -660,9 +680,11 @@ TEST_CASE("an install_snapshot from an older term is answered with the current t
 }
 
 TEST_CASE("a leader sends its snapshot in pieces, one at a time, then the entries after it", "[snapshot][install]") {
-    const auto data = pattern(3000);
-    memory_storage store{compacted_state(data)};
+    const auto state = compacted_state(pattern(3000));
+    memory_storage store{state};
     auto n = compacted_leader(store);
+    const auto payload = payload_of(state.snap); // the configuration, then the state: three pieces
+    REQUIRE(payload.size() > 2600);
 
     auto sent = follower_2_is_empty(n);
     REQUIRE(sent.size() == 1);
@@ -671,22 +693,22 @@ TEST_CASE("a leader sends its snapshot in pieces, one at a time, then the entrie
     CHECK(piece.last_index == 10);
     CHECK(piece.last_term == 1);
     CHECK(piece.offset == 0);
-    CHECK(piece.data == std::vector(data.begin(), data.begin() + 1300));
+    CHECK(piece.data == std::vector(payload.begin(), payload.begin() + 1300));
     CHECK_FALSE(piece.done);
-    CHECK(piece.crc == hammurabi::wire::crc32(data));
+    CHECK(piece.crc == hammurabi::wire::crc32(payload));
 
     sent = snapshot_reply(n, 1300, false);
     REQUIRE(sent.size() == 1);
     piece = std::get<install_snapshot>(sent[0].msg);
     CHECK(piece.offset == 1300);
-    CHECK(piece.data == std::vector(data.begin() + 1300, data.begin() + 2600));
+    CHECK(piece.data == std::vector(payload.begin() + 1300, payload.begin() + 2600));
 
     CHECK(snapshot_reply(n, 1300, false).empty()); // a duplicate reply sends nothing: one piece in flight
 
     sent = snapshot_reply(n, 2600, false);
     REQUIRE(sent.size() == 1);
     piece = std::get<install_snapshot>(sent[0].msg);
-    CHECK(piece.data == std::vector(data.begin() + 2600, data.end()));
+    CHECK(piece.data == std::vector(payload.begin() + 2600, payload.end()));
     CHECK(piece.done);
 
     // Installed: follower 2 matches up to 10, and the entries after the snapshot follow at once.
@@ -746,7 +768,8 @@ TEST_CASE("a new snapshot in the middle of a transfer starts it over", "[snapsho
     CHECK(piece.last_index == 11);
     CHECK(piece.last_term == 2);
     CHECK(piece.offset == 0);
-    CHECK(piece.data == newer);
+    CHECK(piece.data ==
+          payload_of(snapshot{.last_index = 11, .last_term = 2, .config = voters({1, 2, 3}), .data = newer}));
     CHECK(piece.done);
 }
 
@@ -797,7 +820,12 @@ TEST_CASE("a follower far behind catches up through the snapshot over a lossy li
         CHECK(lagging.snapshot_index() == compacted);
         CHECK(std::ranges::equal(lagging.log(), leader.log()));
         // Every entry up to the snapshot is of the leader's term: there was no leader before it.
-        CHECK(c.restored == snapshot{.last_index = compacted, .last_term = leader.current_term(), .data = data});
+        // The snapshot brings the configuration along (step 11.1).
+        CHECK(c.restored == snapshot{.last_index = compacted,
+                                     .last_term = leader.current_term(),
+                                     .config = voters({1, 2, 3}),
+                                     .data = data});
+        CHECK(lagging.current_configuration() == voters({1, 2, 3}));
         // After the snapshot, node 3 applied exactly the entries that follow it, in order.
         REQUIRE(c.applied.size() == leader.log().size());
         for (std::size_t k = 0; k < c.applied.size(); ++k) {

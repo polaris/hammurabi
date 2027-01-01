@@ -26,7 +26,7 @@ core cannot include an Asio header, because Asio is not on its include path.
 
 | Layer | Knows about | Does not know about |
 |---|---|---|
-| `raft::node` | terms, votes, the log, majorities | sockets, clocks, files, keys and values |
+| `raft::node` | terms, votes, the log, the members and majorities | sockets and what an address means, clocks, files, keys and values |
 | `kv::state_machine` | keys, values, sessions | Raft, the network |
 | `replica` | which client waits for which log index or read | sockets, threads |
 | `net::host` | sockets, timers, coroutines | any Raft rule |
@@ -118,14 +118,14 @@ Each node has a data directory with four files:
 | File | Content | How it is written |
 |---|---|---|
 | `hard_state` | `[magic "HMHS"][version][term u64][has_vote][vote u32][crc32]` | write `hard_state.tmp`, `fsync`, `rename`, `fsync` the directory: the old or the new state, never a mix |
-| `snapshot` | `[magic "HMSN"][version][last index u64][last term u64][state][crc32]`; missing before the first snapshot | replaced like `hard_state` |
-| `log` | header `[magic "HMLG"][version][first index u64][crc32]`, then records `[length u32][crc32 u32][entry]`, entry = `[term u64][kind u8][data]` | append; `fsync` once per batch; truncate to a record boundary on conflict; after a snapshot, rewritten as `log.tmp` and renamed |
+| `snapshot` | `[magic "HMSN"][version 2][last index u64][last term u64][configuration][state][crc32]`; the first start of a new cluster writes one at index 0 that holds only the configuration (section 7) | replaced like `hard_state` |
+| `log` | header `[magic "HMLG"][version][first index u64][crc32]`, then records `[length u32][crc32 u32][entry]`, entry = `[term u64][kind u8][data]`, kind 1 no-op, 2 command, 3 configuration | append; `fsync` once per batch; truncate to a record boundary on conflict; after a snapshot, rewritten as `log.tmp` and renamed |
 | `lock` | empty | `flock` so that two servers cannot share a directory |
 
 At startup, a record that is incomplete or fails its CRC ends the log: everything from there on is cut off and the
 file truncated (a **torn write** from a crash in the middle of an append). A hard state or snapshot with a wrong
 magic, version or CRC is an error that stops the server, and so is a log without a valid header (logs written
-before snapshots existed have none). Any failed write or `fsync` stops it too: afterwards nobody knows what is on
+before snapshots existed have none) or a snapshot file of version 1 (written before configurations existed). Any failed write or `fsync` stops it too: afterwards nobody knows what is on
 disk.
 
 `save_snapshot` replaces the snapshot file first, then the log with one that starts right after the snapshot,
@@ -155,14 +155,36 @@ after    [snapshot: state after 6, index 6, term 3][7|t4][8|t4]
   differently from the nodes that applied every entry.
 - **InstallSnapshot.** A follower that needs entries the leader has compacted gets the snapshot instead, in pieces
   of at most 1300 bytes, one piece in flight per follower. The pieces are ordinary Raft messages over UDP, so the
-  simulation loses, duplicates and reorders them like any other message. A CRC-32 of the whole snapshot guards the
-  reassembly. The follower drops its entries after the snapshot's index, saves the snapshot, and hands it to the
+  simulation loses, duplicates and reorders them like any other message. The pieces carry the snapshot's
+  configuration followed by its state, and a CRC-32 of both guards the reassembly. The follower drops its entries after the snapshot's index, saves the snapshot, and hands it to the
   state machine through `out.restore`.
 
 Limits: the node keeps the snapshot's bytes to send them, so the state is in memory twice; taking a snapshot
 pauses the node's one thread; a follower behind the snapshot gets all of it, even if it lacks a few entries.
 
-## 7. Client sessions
+## 7. Members
+
+Who belongs to the cluster is a **configuration**: a list of members, each with an id, a Raft address, a client
+address, and whether it votes. It lives in the log as an entry of its own kind, so every node sees the same changes
+in the same order. A node uses the newest configuration in its log, committed or not, and goes back to the one
+before if a truncation removes that entry. A snapshot carries the configuration as of its index, because the entry
+may be gone.
+
+- **Only voters count.** A majority is a majority of the voters, for elections, commits and read confirmations. A
+  learner receives the log but neither votes nor counts, and it never starts an election.
+- **The first configuration.** The first start of a new cluster, with `--bootstrap`, turns the `--node` entries
+  into a configuration of voters and saves it as a snapshot at index 0 that holds only the configuration. That
+  happens only on an empty data directory; from then on the stored configuration wins over the command line. A
+  server started without `--bootstrap` on an empty directory has no members and waits for a leader.
+- **Addresses are text.** The core never parses them. The host reads the Raft addresses from the node's
+  configuration whenever it changes, and the replica takes the leader's client address for redirects from it. At
+  startup the host checks that the stored configuration expects it at the addresses of its own `--node` entry, and
+  stops otherwise: the others would go on sending to the stored ones.
+
+Changing the members at runtime, one server at a time (dissertation §4.1), builds on this; PLAN.md, section 5.14,
+has the rules.
+
+## 8. Client sessions
 
 | Rule | Why |
 |---|---|
@@ -173,7 +195,7 @@ pauses the node's one thread; a follower behind the snapshot gets all of it, eve
 | At most 10,000 sessions; the least recently used (by log index) is evicted | memory is bounded, and every node evicts the same one |
 | `get` needs no session | it changes nothing, so running it twice is harmless |
 
-## 8. Threads and coroutines
+## 9. Threads and coroutines
 
 Each server runs everything in one `asio::io_context` on one thread: no mutexes, no data races. Raft does little
 work per message; the disk is the limit. The coroutines are:
@@ -190,7 +212,7 @@ All of them are spawned with a completion handler that rethrows exceptions, so a
 client hanging up can never be mistaken for a disk error. While a coroutine is suspended, other code runs and may
 change state; the code re-checks what it needs after every `co_await`.
 
-## 9. How the tests are organized
+## 10. How the tests are organized
 
 | Suite | Drives | Checks |
 |---|---|---|
@@ -203,7 +225,7 @@ change state; the code re-checks what it needs after every `co_await`.
 The simulation follows determinism rules: no `std::uniform_int_distribution` (its output differs between standard
 libraries), no iteration over unordered containers, no real time.
 
-## 10. Key decisions
+## 11. Key decisions
 
 | Decision | Reason |
 |---|---|
@@ -219,6 +241,9 @@ libraries), no iteration over unordered containers, no real time.
 | The replica decides when to snapshot; the core gets bytes | Only the replica knows the state; the core stays free of `kv` and of callbacks |
 | InstallSnapshot in chunks inside the core, over UDP | The simulation tests lost, duplicated and reordered chunks like any other message |
 | Snapshot file first, then a new log whose header names its first index | A crash in between leaves an overlap that `load` cleans up, never a gap |
+| Members in configuration entries, in effect when appended | Every node sees the same changes in the same order, and nobody waits for a commit that nodes learn at different times |
+| The first configuration as a snapshot at index 0, written only with `--bootstrap` | No index shifts; a new server that lacks a flag waits instead of starting a cluster of its own |
+| Addresses in the configuration, as text | A new member's addresses reach everyone through the log; the core stays free of Asio |
 | ReadIndex instead of leases | Correct without assumptions about clock drift |
 | One thread per server | No locks; Raft is not CPU-bound |
 | Socket errors as values, disk errors as exceptions | The two must never be confused |

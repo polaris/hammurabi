@@ -12,13 +12,13 @@ Fehler in einem verteilten System brauchen meist eine seltene Reihenfolge von Er
   table(
     columns: (1.1fr, 0.6fr, 3.2fr, 1.4fr),
     table.header[Ebene][Tests][Was sie prüft][Wo],
-    [Unit], [204], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Snapshots, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
+    [Unit], [220], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Snapshots, Konfigurationen, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
     [Simulation], [63], [Ein ganzer Cluster in einem Prozess, mit Netzfehlern, Abstürzen und Snapshots: Invarianten, Clients, Linearisierbarkeit.], [`tests/sim/`],
     [Integration], [16], [Echte Sockets auf `localhost`: UDP-Transport, Frames, Host und Client.], [`tests/integration/`],
     [Smoke-Test], [Skript], [Echte Prozesse, echte Signale, die echte Kommandozeile, Snapshots auf echten Platten (@kap-netz).], [`scripts/`],
-    [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten, Log-Einträge und Snapshots mit Millionen zufälliger Eingaben.], [`fuzz/`],
+    [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten, Log-Einträge, Konfigurationen und Snapshots mit Millionen zufälliger Eingaben.], [`fuzz/`],
   ),
-  caption: [Die Testebenen. Die 283 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
+  caption: [Die Testebenen. Die 299 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
 ) <tab-testebenen>
 
 Die Unit-Tests des Raft-Knotens bedienen ihn von Hand: Nachrichten hinein, `take_output()`, Ergebnis prüfen. @kap-kern zeigt als Beispiel den Test zu Abbildung 8 des Papers. Dieses Kapitel konzentriert sich auf die Simulation, weil sie das meiste Vertrauen stiftet, und auf die Werkzeuge drumherum.

@@ -24,6 +24,16 @@ void write(wire::writer& w, const log_entry& e) {
     w.bytes(e.data);
 }
 
+void write(wire::writer& w, const configuration& config) {
+    w.u32(static_cast<std::uint32_t>(config.members.size()));
+    for (const auto& m : config.members) {
+        w.u32(m.id);
+        w.string(m.raft_address);
+        w.string(m.client_address);
+        w.boolean(m.voter);
+    }
+}
+
 void write(wire::writer& w, const append_entries& m) {
     w.u64(m.term);
     w.u64(m.prev_log_index);
@@ -73,17 +83,46 @@ request_vote_reply read_request_vote_reply(wire::reader& r) {
 
 entry_kind read_entry_kind(wire::reader& r) {
     const auto kind = static_cast<entry_kind>(r.u8());
-    if (kind != entry_kind::noop && kind != entry_kind::command) {
+    if (kind != entry_kind::noop && kind != entry_kind::command && kind != entry_kind::configuration) {
         r.fail(wire::decode_error::invalid_value);
     }
     return kind;
+}
+
+// The smallest encoded member: u32 id, the u32 lengths of two empty addresses, u8 voter.
+constexpr std::size_t min_encoded_member_size = 4 + 4 + 4 + 1;
+
+configuration read_configuration(wire::reader& r) {
+    configuration config;
+    const std::uint32_t count = r.u32();
+    // The count comes from outside. Check it against the bytes we actually have before reserving memory for it.
+    if (count > r.remaining() / min_encoded_member_size) {
+        r.fail(wire::decode_error::truncated);
+        return config;
+    }
+    config.members.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        auto m = member{.id = r.u32(), .raft_address = r.string(), .client_address = r.string(), .voter = r.boolean()};
+        // Ascending and each once: one encoding per configuration, and find() can rely on it. 0 is no node.
+        if (m.id == 0 || (!config.members.empty() && m.id <= config.members.back().id)) {
+            r.fail(wire::decode_error::invalid_value);
+            return config;
+        }
+        config.members.push_back(std::move(m));
+    }
+    return config;
 }
 
 // The smallest encoded entry: u64 term, u8 kind and the u32 length of empty data.
 constexpr std::size_t min_encoded_entry_size = 8 + 1 + 4;
 
 log_entry read_log_entry(wire::reader& r) {
-    return log_entry{.term = r.u64(), .kind = read_entry_kind(r), .data = r.bytes()};
+    auto entry = log_entry{.term = r.u64(), .kind = read_entry_kind(r), .data = r.bytes()};
+    // A node acts on a configuration entry as soon as it has it, so it must never hold one it cannot read.
+    if (entry.kind == entry_kind::configuration && !decode_configuration(entry.data)) {
+        r.fail(wire::decode_error::invalid_value);
+    }
+    return entry;
 }
 
 std::vector<log_entry> read_entries(wire::reader& r) {
@@ -184,6 +223,32 @@ std::expected<log_entry, wire::decode_error> decode_log_entry(std::span<const st
         return std::unexpected(done.error());
     }
     return entry;
+}
+
+std::vector<std::byte> encode(const configuration& config) {
+    wire::writer w;
+    write(w, config);
+    return std::move(w).take();
+}
+
+std::expected<configuration, wire::decode_error> decode_configuration(std::span<const std::byte> bytes) {
+    wire::reader r{bytes};
+    auto config = read_configuration(r);
+    if (const auto done = r.finish(); !done) {
+        return std::unexpected(done.error());
+    }
+    return config;
+}
+
+std::expected<snapshot_payload, wire::decode_error> decode_snapshot_payload(std::span<const std::byte> bytes) {
+    wire::reader r{bytes};
+    auto config = read_configuration(r);
+    const auto state = bytes.last(r.remaining()); // everything after the configuration
+    // finish() calls the state trailing bytes; any other error is about the configuration.
+    if (const auto done = r.finish(); !done && done.error() != wire::decode_error::trailing_bytes) {
+        return std::unexpected(done.error());
+    }
+    return snapshot_payload{.config = std::move(config), .state = state};
 }
 
 std::expected<envelope, wire::decode_error> decode_envelope(std::span<const std::byte> datagram) {

@@ -1,7 +1,7 @@
 // libFuzzer target for every decoder that sees bytes from outside: datagrams from peers, frames from clients,
-// records from the log file (step 9.1) and snapshots (step 10.1). libFuzzer calls LLVMFuzzerTestOneInput with millions
-// of inputs and mutates the ones that reach new code. Address and UB sanitizers turn every out-of-bounds read, overflow
-// or giant allocation into a crash, and so does the round-trip check below.
+// records from the log file (step 9.1), snapshots (step 10.1) and configurations (step 11.1). libFuzzer calls
+// LLVMFuzzerTestOneInput with millions of inputs and mutates the ones that reach new code. Address and UB sanitizers
+// turn every out-of-bounds read, overflow or giant allocation into a crash, and so does the round-trip check below.
 #include <hammurabi/kv/protocol.h>
 #include <hammurabi/kv/state_machine.h>
 #include <hammurabi/raft/codec.h>
@@ -37,6 +37,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const auto input = std::as_bytes(std::span{data, size});
     check_round_trip(input, raft::decode_envelope, [](const raft::envelope& e) { return raft::encode(e); });
     check_round_trip(input, raft::decode_log_entry, [](const raft::log_entry& e) { return raft::encode(e); });
+    check_round_trip(input, raft::decode_configuration, [](const raft::configuration& c) { return raft::encode(c); });
+    check_round_trip(input, raft::decode_snapshot_payload, [](const raft::snapshot_payload& p) {
+        auto bytes = raft::encode(p.config);
+        bytes.insert(bytes.end(), p.state.begin(), p.state.end());
+        return bytes;
+    });
     check_round_trip(input, kv::decode_request, [](const kv::request& r) { return kv::encode(r); });
     check_round_trip(input, kv::decode_response, [](const kv::response& r) { return kv::encode(r); });
     check_round_trip(input, kv::decode_command, [](const kv::command& c) { return kv::encode(c); });

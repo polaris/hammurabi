@@ -2,7 +2,7 @@
 
 = Alle Formate <anh-formate>
 
-Dieser Anhang beschreibt jedes Byte, das hammurabi verschickt oder speichert. Warum die Formate so aussehen, erklären die Kapitel #knr(<kap-replica>), #knr(<kap-persistenz>) und #knr(<kap-snapshots>); hier steht nur, wie.
+Dieser Anhang beschreibt jedes Byte, das hammurabi verschickt oder speichert. Warum die Formate so aussehen, erklären die Kapitel #knr(<kap-replica>), #knr(<kap-persistenz>), #knr(<kap-snapshots>) und #knr(<kap-mitglieder>); hier steht nur, wie.
 
 == Grundregeln
 
@@ -30,7 +30,7 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
 
 #figure(
   feldtabelle(
-    [0], [1], [Version], [`u8`, immer 3. Version 2 brachte die Runde in AppendEntries und der Antwort (Schritt 8.1), Version 3 InstallSnapshot und seine Antwort (Schritt 10.3).],
+    [0], [1], [Version], [`u8`, immer 4. Version 2 brachte die Runde in AppendEntries und der Antwort (Schritt 8.1), Version 3 InstallSnapshot und seine Antwort (Schritt 10.3), Version 4 Konfigurationseinträge und die Konfiguration in der Nutzlast eines Snapshots (Schritt 11.1).],
     [1], [1], [Typ], [`u8`: 1 RequestVote, 2 RequestVote-Antwort, 3 AppendEntries, 4 AppendEntries-Antwort, 5 InstallSnapshot, 6 InstallSnapshot-Antwort],
     [2], [4], [`from`], [`u32`, die ID des Absenders],
     [6], [4], [`to`], [`u32`, die ID des Empfängers],
@@ -65,10 +65,10 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
     [10], [8], [`term`], [`u64`, der Term des Leaders],
     [18], [8], [`last_index`], [`u64`, der Index des Snapshots],
     [26], [8], [`last_term`], [`u64`, der Term des Eintrags dort],
-    [34], [8], [`offset`], [`u64`, wo das Stück im Snapshot beginnt],
-    [42], [4 + n], [`data`], [`bytes`, das Stück, höchstens 1300 Byte],
+    [34], [8], [`offset`], [`u64`, wo das Stück in der Nutzlast beginnt],
+    [42], [4 + n], [`data`], [`bytes`, das Stück der Nutzlast (@tab-fmt-snapshot-nutzlast), höchstens 1300 Byte],
     [–], [1], [`done`], [`bool`, das letzte Stück],
-    [–], [4], [`crc`], [`u32`, CRC-32 des ganzen Snapshots],
+    [–], [4], [`crc`], [`u32`, CRC-32 der ganzen Nutzlast],
     [–], [8], [`round`], [`u64`, die Heartbeat-Runde für ReadIndex],
     table.cell(colspan: 4, fill: hell(farbe.follower))[*InstallSnapshot-Antwort* (Typ 6), 43 Byte],
     [10], [8], [`term`], [`u64`],
@@ -83,7 +83,7 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
 *Beispiel.* Knoten 1 bittet Knoten 2 in Term 3 um seine Stimme; sein letzter Eintrag hat Index 7 und Term 2. Das sind 34 Byte:
 
 ```
-03 01 00 00 00 01 00 00 00 02    Version 3, Typ 1, from 1, to 2
+04 01 00 00 00 01 00 00 00 02    Version 4, Typ 1, from 1, to 2
 00 00 00 00 00 00 00 03          term 3
 00 00 00 00 00 00 00 07          last_log_index 7
 00 00 00 00 00 00 00 02          last_log_term 2
@@ -94,8 +94,8 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
 #figure(
   feldtabelle(
     [0], [8], [`term`], [`u64`],
-    [8], [1], [Art], [`u8`: 1 No-op, 2 Befehl],
-    [9], [4 + n], [Daten], [`bytes`: bei einem Befehl seine Kodierung (@tab-fmt-befehl), bei einem No-op leer],
+    [8], [1], [Art], [`u8`: 1 No-op, 2 Befehl, 3 Konfiguration],
+    [9], [4 + n], [Daten], [`bytes`: bei einem Befehl seine Kodierung (@tab-fmt-befehl), bei einer Konfiguration deren Kodierung (@tab-fmt-konfiguration), bei einem No-op leer],
   ),
   caption: [Ein Log-Eintrag (`raft::log_entry`), mindestens 13 Byte. Weil ein Eintrag allein in ein AppendEntries passen muss, sind die Daten höchstens 1300 − 13 = 1287 Byte lang.],
 ) <tab-fmt-eintrag>
@@ -121,6 +121,24 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
   ),
   caption: [Operationen: ein `u8` für den Typ, dann die Felder. Schlüssel und Werte einer Anfrage dürfen zusammen höchstens 1024 Byte haben.],
 ) <tab-fmt-op>
+
+== Konfigurationen
+
+#figure(
+  feldtabelle(
+    [0], [4], [Anzahl], [`u32`, Zahl der Mitglieder],
+    [4], [–], [Mitglieder], [je `u32` Id (nicht 0), `string` Raft-Adresse, `string` Client-Adresse und `bool` Voter; aufsteigend nach Id, jede Id einmal],
+  ),
+  caption: [Eine Konfiguration (`raft::configuration`): 4 Byte und mindestens 13 je Mitglied. Sie sind die Daten eines Konfigurationseintrags und der Anfang der Nutzlast eines Snapshots. Zu jeder Konfiguration gibt es genau eine Kodierung (@kap-mitglieder-kern). Die Adressen haben die Form `HOST:PORT`; nur der Host liest sie.],
+) <tab-fmt-konfiguration>
+
+#figure(
+  feldtabelle(
+    [0], [$k$], [Konfiguration], [die Konfiguration am Index des Snapshots (@tab-fmt-konfiguration)],
+    [$k$], [$n$], [Zustand], [der Zustand (@tab-fmt-zustand): alle Bytes danach],
+  ),
+  caption: [Die Nutzlast eines Snapshots, wie InstallSnapshot sie in Stücken überträgt. Die CRC-32 in jedem Stück gilt für die ganze Nutzlast (@kap-mitglieder-snapshots).],
+) <tab-fmt-snapshot-nutzlast>
 
 == Der Zustand der Zustandsmaschine
 
@@ -185,13 +203,14 @@ Im Log steht derselbe Befehl ohne das Versionsbyte, also mit 27 Byte, als Daten 
 #figure(
   feldtabelle(
     [0], [4], [Kennung], [`u32` `0x484D534E`, die Buchstaben „HMSN“],
-    [4], [1], [Version], [`u8`, immer 1],
-    [5], [8], [`last_index`], [`u64`, der Index des letzten Eintrags, den der Snapshot ersetzt; nie 0],
-    [13], [8], [`last_term`], [`u64`, der Term dieses Eintrags],
-    [21], [$n$], [Daten], [der Zustand (@tab-fmt-zustand): alle Bytes bis zur Prüfsumme],
-    [21 + $n$], [4], [CRC], [`u32`, CRC-32 aller Bytes davor],
+    [4], [1], [Version], [`u8`, immer 2. Version 2 brachte die Konfiguration (Schritt 11.1); Version 1 wird nicht mehr gelesen.],
+    [5], [8], [`last_index`], [`u64`, der Index des letzten Eintrags, den der Snapshot ersetzt; 0 nur für die erste Konfiguration],
+    [13], [8], [`last_term`], [`u64`, der Term dieses Eintrags; 0 bei Index 0],
+    [21], [$k$], [Konfiguration], [die Konfiguration an diesem Index (@tab-fmt-konfiguration)],
+    [21 + $k$], [$n$], [Daten], [der Zustand (@tab-fmt-zustand): alle Bytes bis zur Prüfsumme; bei Index 0 leer],
+    [21 + $k$ + $n$], [4], [CRC], [`u32`, CRC-32 aller Bytes davor],
   ),
-  caption: [Die Datei `snapshot`, 25 Byte plus der Zustand. Sie wird über `snapshot.tmp` atomar ersetzt und fehlt, solange der Server keinen Snapshot hat (@kap-snapshots-platte).],
+  caption: [Die Datei `snapshot`, 25 Byte plus Konfiguration und Zustand. Sie wird über `snapshot.tmp` atomar ersetzt. Sie fehlt nur bei einem Server, der ohne Bootstrap startet und noch nichts bekommen hat (@kap-snapshots-platte, @kap-mitglieder-start).],
 ) <tab-fmt-snapshot>
 
 #figure(

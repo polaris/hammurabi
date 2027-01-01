@@ -25,6 +25,9 @@
 
 namespace hammurabi::sim {
 
+// A configuration in which every node votes, at the simulation's addresses: endpoint::node(id), for Raft and clients.
+[[nodiscard]] raft::configuration voters(const std::vector<raft::node_id>& ids);
+
 // How the cluster builds its replicas, beyond their ids and seeds (step 10.4).
 struct cluster_options {
     std::uint64_t snapshot_every = 0; // after how many applied entries a replica takes its next snapshot; 0: never

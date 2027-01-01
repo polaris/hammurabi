@@ -60,19 +60,21 @@ Jedes Datagramm zwischen Servern beginnt mit demselben Umschlag:
 
 #figure(
   feldbild((([Version], 1), ([Typ], 1), ([von], 4), ([an], 4), ([Inhalt], "n"))),
-  caption: [Der Umschlag jeder Raft-Nachricht: 10 Byte, Version 3. Die Typen sind 1 RequestVote, 2 dessen Antwort, 3 AppendEntries, 4 dessen Antwort, 5 InstallSnapshot, 6 dessen Antwort.],
+  caption: [Der Umschlag jeder Raft-Nachricht: 10 Byte, Version 4. Die Typen sind 1 RequestVote, 2 dessen Antwort, 3 AppendEntries, 4 dessen Antwort, 5 InstallSnapshot, 6 dessen Antwort.],
 ) <abb-umschlag>
 
 Der Inhalt folgt den Feldern der Strukturen aus @kap-kern in ihrer Reihenfolge; Anhang A zeigt jedes Byte. Ein Log-Eintrag sieht in AppendEntries und in der Log-Datei gleich aus:
 
 #figure(
   feldbild((([Term], 8), ([Art], 1), ([Länge], 4), ([Daten], "n"))),
-  caption: [Ein Log-Eintrag: 13 Byte plus der Befehl. Art 1 ist ein No-op, Art 2 ein Befehl.],
+  caption: [Ein Log-Eintrag: 13 Byte plus die Daten. Art 1 ist ein No-op, Art 2 ein Befehl, Art 3 eine Konfiguration (@kap-mitglieder).],
 ) <abb-eintrag>
 
 Eine Stelle verdient Aufmerksamkeit. Die Anzahl der Einträge in einem AppendEntries kommt vom Absender. Ein kaputtes oder bösartiges Datagramm könnte vier Milliarden ankündigen, und `entries.reserve(count)` würde versuchen, dafür Speicher zu holen. Der Decoder prüft deshalb zuerst, ob so viele Einträge überhaupt in die restlichen Bytes passen; jeder braucht mindestens 13:
 
 #auszug("src/raft/codec.cpp", "// The smallest encoded entry", bis: ("std::vector<log_entry> read_entries(wire::reader& r) {", "}"))
+
+Dieselbe Vorsicht gilt für die Zahl der Mitglieder einer Konfiguration (`read_configuration`, je Mitglied mindestens 13 Byte). Und ein Konfigurationseintrag muss eine gültige Konfiguration enthalten, sonst lehnt `read_log_entry` ihn ab: Ein Server benutzt ihn, sobald er ihn hat (@kap-mitglieder-kern).
 
 Der Decoder für den Umschlag nutzt den klebrigen Fehler auch für die Meldung: Ein leeres Datagramm heißt `truncated`, nicht „unbekannte Version“, und das einzelne Byte `02` heißt `truncated`, nicht „unbekannter Typ“, denn der erste Fehler bleibt stehen.
 

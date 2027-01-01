@@ -1,0 +1,241 @@
+#import "../vorlage.typ": *
+#let node-cpp = "src/raft/node.cpp"
+#let node-h = "include/hammurabi/raft/node.h"
+#let types-h = "include/hammurabi/raft/types.h"
+#let host-cpp = "src/net/host.cpp"
+#let replica-cpp = "src/replica/replica.cpp"
+
+= Mitglieder: Wer zum Cluster gehört <kap-mitglieder>
+
+Bis hierher kannte jeder Server die Mitglieder des Clusters von der Kommandozeile, und sie änderten sich nie. Einen Server zu ersetzen hieß, den ganzen Cluster anzuhalten. Raft kann die Mitglieder im laufenden Betrieb ändern @ongaro2014[§6] @ongaro2014diss[§4]. Dieses Kapitel beginnt mit dem Fundament dafür: Die Mitglieder kommen aus dem Log und aus dem Speicher, nicht mehr von der Kommandozeile, und gezählt wird nur, wer stimmberechtigt ist.
+
+== Die Idee <kap-mitglieder-idee>
+
+Die Liste der Mitglieder heißt *Konfiguration*. Sie bestimmt, was eine Mehrheit ist, und auf Mehrheiten beruht jede Sicherheitsregel von Raft (@kap-grundlagen). Genau deshalb kann man sie nicht einfach austauschen: Die Server stellen nie im selben Augenblick um. Eine Weile zählen manche noch mit der alten Konfiguration und andere schon mit der neuen.
+
+#figure(
+  cetz.canvas(length: 1cm, {
+    import cetz.draw: *
+    let x(i) = i * 1.35
+    rect((x(0) - 0.55, -0.6), (x(1) + 0.55, 0.6), radius: 0.3, fill: farbe.follower.lighten(92%),
+      stroke: (paint: farbe.follower, thickness: 0.9pt, dash: "dashed"))
+    rect((x(2) - 0.55, -0.6), (x(4) + 0.55, 0.6), radius: 0.3, fill: farbe.leader.lighten(92%),
+      stroke: (paint: farbe.leader, thickness: 0.9pt, dash: "dashed"))
+    content((x(0.5), 0.95), text(size: 8.5pt, fill: farbe.follower)[zählen mit {1, 2, 3}])
+    content((x(3), 0.95), text(size: 8.5pt, fill: farbe.leader)[zählen mit {1, 2, 3, 4, 5}])
+    for i in range(5) {
+      let c = if i < 2 { farbe.follower } else { farbe.leader }
+      circle((x(i), 0), radius: 0.34, fill: c.lighten(75%), stroke: 0.8pt + c)
+      content((x(i), 0), text(size: 9pt, weight: "bold", str(i + 1)))
+    }
+    content((x(0.5), -1.0), text(size: 8pt, fill: farbe.follower)[1 und 2: zwei von drei])
+    content((x(3), -1.0), text(size: 8pt, fill: farbe.leader)[3, 4 und 5: drei von fünf])
+  }),
+  caption: [Drei Server werden auf einen Schlag zu fünf. Für einen Moment zählen 1 und 2 noch mit der alten Konfiguration, 3, 4 und 5 schon mit der neuen. Beide Gruppen sind eine Mehrheit ihrer Konfiguration und haben keinen Server gemeinsam: Zwei Leader im selben Term wären möglich.],
+) <abb-zwei-mehrheiten>
+
+Das Paper bietet zwei Auswege. *Joint Consensus* geht über eine Zwischenkonfiguration, in der jede Entscheidung eine Mehrheit der alten _und_ eine der neuen Konfiguration braucht @ongaro2014[§6]. Einfacher ist es, *nur einen Server auf einmal* zu ändern @ongaro2014diss[§4.1]. Unterscheiden sich zwei Konfigurationen nur in einem Server, überschneidet sich jede Mehrheit der einen mit jeder Mehrheit der anderen. Dann kann es den Moment aus @abb-zwei-mehrheiten nicht geben:
+
+#figure(
+  table(
+    columns: (1.6fr, 1fr, 1fr, 1fr, 1.4fr),
+    align: (left, center, center, center, left),
+    table.header[Von → nach][Mehrheit alt][Mehrheit neu][zusammen][Server insgesamt],
+    [3 → 4], [2], [3], [5], [4: Überschneidung],
+    [4 → 5], [3], [3], [6], [5: Überschneidung],
+    [5 → 4], [3], [3], [6], [5: Überschneidung],
+    table.cell(fill: hell(farbe.fehler))[3 → 5], table.cell(fill: hell(farbe.fehler))[2],
+    table.cell(fill: hell(farbe.fehler))[3], table.cell(fill: hell(farbe.fehler))[5],
+    table.cell(fill: hell(farbe.fehler))[5: keine],
+  ),
+  caption: [Zwei Mehrheiten überschneiden sich, wenn sie zusammen mehr Server zählen, als es gibt. Mit einem Server Unterschied ist das immer so, mit zweien nicht mehr.],
+) <tab-ein-server>
+
+Allgemein: Kommt zu $n$ Servern einer dazu, hat eine alte Mehrheit mindestens $floor(n\/2) + 1$ Server und eine neue mindestens $floor((n+1)\/2) + 1$. Zusammen sind das mindestens $n + 2$, es gibt aber nur $n + 1$ Server. Für das Entfernen gilt dasselbe in umgekehrter Richtung. Größere Änderungen werden zu einer Folge solcher Schritte. hammurabi baut keinen Joint Consensus; ein Server nach dem anderen ist einfacher und reicht.
+
+Die Konfiguration ist selbst ein *Eintrag im Log*, mit eigener Art. So steht jede Änderung an einer festen Stelle zwischen den Befehlen, und jeder Server sieht dieselben Änderungen in derselben Reihenfolge. Zwei Regeln aus dem Entwurf (PLAN.md, Abschnitt 5.14) gelten schon in diesem Fundament:
+
+- *Gültig ab dem Anhängen.* Ein Server benutzt die neueste Konfiguration in seinem Log, ob committed oder nicht. Schneidet er den Eintrag wieder ab, gilt die vorige.
+- *Nachrichten sind unabhängig von der Konfiguration.* Ein Server nimmt Einträge von Servern an, die er nicht als Mitglieder kennt, und stimmt auch für sie. Ein Server, der zurückliegt, kennt den neuen Leader vielleicht noch nicht. Nur das Zählen richtet sich nach der Konfiguration: Stimmen, Commits und Bestätigungen für Lesezugriffe.
+
+#entscheidung(
+  [Gültig ab dem Anhängen],
+  lage: [Ein Server hat einen Konfigurationseintrag im Log, der noch nicht committed ist. Er muss entscheiden, mit welcher Konfiguration er zählt.],
+  optionen: [(a) Die neue Konfiguration gilt erst, wenn ihr Eintrag committed ist. (b) Sie gilt, sobald der Eintrag im Log steht; wird er abgeschnitten, gilt wieder die vorige.],
+  wahl: [(b), wie in der Dissertation @ongaro2014diss[§4.1].],
+  grund: [Mit (a) stellt ein Server um, wenn er vom Commit erfährt. Das geschieht auf jedem Server zu einer anderen Zeit, und nach einem Neustart weiß er es nicht mehr, denn der Commit-Index steht nicht auf der Platte (@tab-knoten-zustand). Der Leader wüsste nie, wann eine Mehrheit umgestellt hat. Begänne er die nächste Änderung zu früh, zählten manche Server noch mit einer Konfiguration, die sich von der neuesten um zwei Server unterscheidet, und zwei Mehrheiten ohne gemeinsamen Server wären wieder möglich. Mit (b) hängt die Konfiguration nur am Log, und das steht auf der Platte. Ist ihr Eintrag committed, hat ihn eine Mehrheit und zählt schon nach ihm; wer ihn nicht hat, gewinnt keine Wahl mehr, denn sein Log ist veraltet. Von da an ist die nächste Änderung sicher.],
+  preis: [Ein Server kann mit einer Konfiguration zählen, die nie committed wird. Der Kern muss sie beim Kürzen des Logs zurücknehmen können.],
+)
+
+Wer in der Konfiguration steht, ist ein *Voter* oder ein *Learner*. Ein Learner bekommt das Log wie jeder Follower, stimmt aber nicht und zählt für keine Mehrheit. Ein neuer Server wird zuerst Learner, bis er aufgeholt hat; davon handelt der nächste Schritt. In diesem Kapitel zählt nur: Learner gibt es, und sie zählen nicht.
+
+== Konfigurationen im Kern <kap-mitglieder-kern>
+
+Ein Mitglied hat eine Id, zwei Adressen und ein Flag:
+
+#auszug(types-h, "// One server of the cluster", bis: ("struct configuration {", "}"))
+
+- *Adressen als Text.* `raft_address` und `client_address` haben die Form `HOST:PORT`. Der Kern liest sie nie; er gibt sie nur weiter. Der Host schickt Datagramme an die Raft-Adresse (@kap-mitglieder-host), und die Replica nennt die Client-Adresse des Leaders in ihren Umleitungen.
+- *Aufsteigende Ids, jede einmal.* Der Decoder nimmt nur solche Listen an (Zeile #zeile("src/raft/codec.cpp", "if (m.id == 0 || (!config.members.empty() && m.id <= config.members.back().id)) {")). So hat jede Konfiguration genau eine Kodierung, wie der Zustand eines Snapshots (@kap-snapshots-zustand), und der Fuzzer kann auch hier streng auf Hin und Zurück prüfen.
+- *Der Eintrag.* Ein Eintrag der Art `configuration` (3) trägt die kodierte Konfiguration als Daten (@tab-fmt-konfiguration). Weil ein Server den Eintrag benutzt, sobald er ihn hat, lehnt der Decoder einen Konfigurationseintrag ab, dessen Daten keine gültige Konfiguration sind (Zeile #zeile("src/raft/codec.cpp", "if (entry.kind == entry_kind::configuration && !decode_configuration(entry.data)) {")). Ein Server soll nie einen Eintrag halten, nach dem er nicht zählen kann.
+
+Der Knoten hält seine aktuelle Konfiguration in `configuration_` und den Index, aus dem sie stammt, in `configuration_index_`. Beide sind abgeleitet: aus dem neuesten Konfigurationseintrag im Log, sonst aus dem Snapshot, der seit diesem Kapitel eine Konfiguration mitträgt (@kap-mitglieder-snapshots). Gesucht wird rückwärts:
+
+#auszug(node-cpp, "std::pair<configuration, log_index> node::configuration_at(log_index index) const {")
+
+Neu berechnet wird die Konfiguration nur, wenn sich etwas ändern kann: beim Start, wenn ein Konfigurationseintrag angehängt wird, wenn das Kürzen ihren Eintrag entfernt und wenn ein Snapshot installiert wird. Der Kern sucht also nicht bei jedem Eintrag:
+
+#auszug(node-cpp, "void node::truncate_log_from(log_index index) {", bis: ("void node::append_to_log(std::span<const log_entry> entries) {", "}"))
+
+#figure(
+  logbild(
+    (
+      ([vorher], (1, (t: 1, c: [+6]))),
+      ([nachher], (1, 2)),
+    ),
+    breite: 0.9,
+    hervor: ((0, 2),),
+  ),
+  caption: [Follower 2 von {1, …, 5} bekommt von Leader 1 aus Term 1 dessen No-op und einen Eintrag, der Server 6 als Learner aufnimmt. Sofort zählt er mit {1, …, 5, 6 (Learner)}. Den Eintrag haben nur 1 und 2, eine Minderheit; 3, 4 und 5 wählen 3 zum Leader von Term 2. Dessen No-op ersetzt den Eintrag an Index 2, und für Follower 2 gilt wieder die erste Konfiguration, die aus dem Snapshot bei Index 0.],
+) <abb-konfig-kuerzen>
+
+Ein Leader muss seine eigenen Tabellen nachführen, wenn sich seine Konfiguration ändert: `next_index` und `match_index` für jedes neue Mitglied, und wer gegangen ist, fällt heraus. Das erledigt `sync_peers`, aufgerufen von `set_configuration` und beim Amtsantritt:
+
+#auszug(node-cpp, "void node::set_configuration(", bis: ("void node::sync_peers() {", "}"))
+
+Ein neues Mitglied beginnt wie jeder Follower eines neuen Leaders: mit `next_index` hinter dem Log und `match_index` 0. Die Konsistenzprüfung findet dann die Stelle, ab der es Einträge braucht (@kap-log). Antworten von Servern, die nicht in den Tabellen stehen, ignoriert der Leader, wie bisher Antworten von Fremden.
+
+== Wer zählt <kap-mitglieder-zaehlen>
+
+Die Mehrheit ist jetzt eine Mehrheit der Voter. Die beiden Zeilen in `node.h` tragen alles Weitere:
+
+#auszug(node-h, "// Only voters count (section 5.14)", zeilen: 3)
+
+Vier Stellen zählen, und alle fragen `is_voter`:
+
+- *Stimmen.* `become_leader_if_won` zählt nur die Stimmen von Votern. Die Menge `votes` nimmt jede Stimme auf, aber eine Stimme von einem Learner oder von einem Server außerhalb der Konfiguration bringt keinen Candidate ans Ziel. Gefragt werden ohnehin nur Voter (Zeile #zeile(node-cpp, "if (m.id != cfg_.self && m.voter) {")).
+- *Commits.* `maybe_advance_commit` nimmt die `match_index` der Voter, und die eigene letzte Position nur, wenn der Leader selbst Voter ist:
+
+#auszug(node-cpp, "void node::maybe_advance_commit() {", bis: "std::ranges::sort(matched, std::greater{});")
+
+- *Lesezugriffe.* `confirmed` zählt für ReadIndex nur die Runden von Votern (@kap-clients-readindex), und den Leader selbst nur, wenn er Voter ist.
+- *Wahlen.* Nur ein Voter beginnt eine Wahl. Ein Learner, oder ein Server ohne Konfiguration, setzt seinen Timer zurück und wartet (Zeile #zeile(node-cpp, "if (is_voter()) {")). Ein Learner soll den Cluster nicht stören; er ist Mitglied, um aufzuholen, ohne dass sich eine Mehrheit ändert. Jede Wahl, die er begänne, erhöhte den Term und setzte den Leader ab, etwa weil der Learner eine Weile nichts gehört hat. Gewänne er, führte den Cluster ein Server, der in keiner seiner Mehrheiten zählt.
+
+Gesendet wird an alle: `broadcast_append_entries` schickt jedem Mitglied außer sich selbst Einträge, Voter wie Learner (Zeile #zeile(node-cpp, "for (const auto& m : configuration_.members) { // voters and learners")).
+
+#merke[Ein Leader muss nicht Voter sein. Einen Leader, der sich selbst entfernt, gibt es mit dem nächsten Schritt; bis sein Eintrag committed ist, führt er weiter, zählt sich aber nicht mit.]
+
+== Die erste Konfiguration <kap-mitglieder-start>
+
+Irgendwo muss die erste Konfiguration herkommen. Ein neuer Cluster startet mit `--bootstrap`: Der Host macht aus den `--node`-Angaben eine Konfiguration, in der alle Voter sind, und gibt sie dem Kern als `config::bootstrap`. Der Kern schreibt sie als *Snapshot bei Index 0* in den Speicher, einen Snapshot ohne Zustand, nur mit der Konfiguration. Von da an gilt, was im Speicher steht:
+
+#auszug(node-cpp, "auto ps = storage_->load();", bis: "set_configuration(configuration_at(last_log_index()));")
+
+Die Regel ist streng: Nur ein völlig leerer Speicher wird gebootstrappt, ohne Term, ohne Stimme, ohne Snapshot, ohne Einträge. Ein Server, der schon einmal lief, behält seine Konfiguration, auch wenn sie leer ist, und auch wenn die Kommandozeile etwas anderes sagt. So kann ein zweites `--bootstrap` nie eine gespeicherte Konfiguration überschreiben. `cluster.sh start` gibt es jedes Mal mit; beim zweiten Start ändert es nichts.
+
+#entscheidung(
+  [Die erste Konfiguration als Snapshot bei Index 0],
+  lage: [Vor dem ersten Eintrag muss jeder Server des neuen Clusters wissen, wer mitzählt, sonst kann niemand gewählt werden. Nach dem Start soll der Speicher gelten, nicht die Kommandozeile.],
+  optionen: [(a) Jeder Start liest die Mitglieder wie bisher von der Kommandozeile. (b) Der erste Leader schreibt die Konfiguration als ersten Eintrag, Index 1. (c) Bootstrapping schreibt einen Snapshot bei Index 0, der nur die Konfiguration enthält.],
+  wahl: [(c).],
+  grund: [(a) widerspricht dem Ziel: Änderungen im Log wären nach einem Neustart vergessen, wenn die Kommandozeile gewinnt. Bei (b) bräuchte schon die erste Wahl eine Konfiguration, die erst der Gewählte schreiben könnte, und alle Indizes verschöben sich um eins, mit ihnen alle Beispiele und Tests. Index 0 bedeutet schon „vor dem ersten Eintrag“, genau das ist eine erste Konfiguration, und der Snapshot ist der Ort, an dem der Kern eine Konfiguration ohne Eintrag ohnehin halten muss.],
+  preis: [Die erste Konfiguration steht in keinem Log-Eintrag. Ein Server, der später dazukommt, kennt sie nicht; für Indizes vor dem Eintrag, der ihn aufnimmt, hat er keine Konfiguration (@kap-mitglieder-snapshots).],
+)
+
+#entscheidung(
+  [Bootstrapping nur ausdrücklich],
+  lage: [Ein Server startet mit leerem Verzeichnis. Er kann einen neuen Cluster beginnen oder einem laufenden beitreten, und beides sieht von innen gleich aus.],
+  optionen: [(a) Jeder Server bootstrappt, außer er bekommt `--join`. (b) Nur ein Server mit `--bootstrap` bootstrappt; ohne wartet er auf einen Leader.],
+  wahl: [(b).],
+  grund: [Bei (a) wählt sich ein Server, dem jemand `--join` vergessen hat, zum Leader eines Clusters aus ihm allein. Seine Einträge beginnen bei Index 1 in Term 1, wie die des echten Clusters. Nimmt der echte Cluster ihn später auf, besteht sein Log die Konsistenzprüfung: gleicher Index, gleicher Term, anderer Inhalt. Log Matching wäre verletzt, still. Ein vergessenes `--bootstrap` dagegen hinterlässt nur einen Server, der wartet; er schreibt nichts, und ein neuer Start mit der Option holt es nach.],
+  preis: [Ein neuer Cluster braucht eine Option mehr. `cluster.sh start` setzt sie selbst.],
+)
+
+Ein Server ohne Konfiguration ist kein Fehler, sondern der normale Anfang eines neuen Mitglieds: Er kennt niemanden, beginnt keine Wahl und nimmt Einträge von jedem Leader an. Der Eintrag, der ihn aufnimmt, macht ihn zum Mitglied.
+
+== Snapshots tragen die Konfiguration <kap-mitglieder-snapshots>
+
+Ein Snapshot ersetzt alle Einträge bis zu seinem Index (@kap-snapshots), auch Konfigurationseinträge. Deshalb merkt er sich die Konfiguration an seinem Index: `snapshot::config`. `compact` holt sie mit `configuration_at(up_to)` (Zeile #zeile(node-cpp, ".config = configuration_at(up_to).first,")), denn ihr Eintrag kann unter denen sein, die wegfallen. Danach stammt die Konfiguration vielleicht aus dem Snapshot, und `configuration_index_` rückt auf dessen Index vor, wie er es nach einem Neustart täte (Zeile #zeile(node-cpp, "configuration_index_ = std::max(configuration_index_, up_to);")).
+
+Mit dem Snapshot reist auch die Konfiguration. InstallSnapshot trägt deshalb als *Nutzlast* erst die kodierte Konfiguration, dann den Zustand (@tab-fmt-snapshot-nutzlast). Die Stücke schneidet der Leader aus beiden Teilen, als wären sie ein Puffer, ohne den Zustand dafür zu kopieren:
+
+#auszug(node-cpp, "// The bytes [from, to) of a followed by b", bis: ("std::vector<std::byte> slice_of_two(", "}"))
+
+Die CRC-32 gilt für die ganze Nutzlast. `wire::crc32` kann an einer früheren Prüfsumme weiterrechnen: `crc32(b, crc32(a))` ist die Prüfsumme von `a` gefolgt von `b`. `set_snapshot` rechnet sie so einmal aus, wenn ein Snapshot entsteht, geladen oder installiert wird:
+
+#auszug(node-cpp, "void node::set_snapshot(snapshot s) {")
+
+Der Follower sammelt die Stücke wie bisher (@kap-snapshots-senden). Nach dem letzten prüft er die CRC und zerlegt die Nutzlast mit `decode_snapshot_payload` in Konfiguration und Zustand. Lässt sich die Konfiguration nicht lesen, behandelt er das wie eine falsche Prüfsumme: alles verwerfen, Versatz 0. Installiert er den Snapshot, gilt dessen Konfiguration, denn sein Log ist danach leer.
+
+Auch die Snapshot-Datei trägt die Konfiguration, zwischen Term und Zustand; ihre Version ist jetzt 2 (@tab-fmt-snapshot). Eine Datei der Version 1 nimmt `load` nicht an: Schritt 10.5 wurde nie freigegeben, und wer einen Cluster von damals hat, startet ihn neu. Index 0 ist jetzt erlaubt, aber nur mit Term 0: Vor dem ersten Eintrag gibt es keinen Term.
+
+Die Konfiguration an einem Index ist auf allen Servern dieselbe, denn bis zu einem committeten Index sind ihre Logs gleich. Eine Ausnahme folgt aus der ersten Konfiguration, die in keinem Eintrag steht. Ein Server, der später beitritt und sein Log ab Index 1 vom Leader bekommt, kennt für die Indizes vor seinem Aufnahme-Eintrag keine Konfiguration. Kompaktiert er dort, trägt sein Snapshot eine leere Konfiguration. Das ist sicher: Eine leere Konfiguration zählt nichts, und wer sie installiert, beginnt keine Wahl, bis die Einträge dahinter ihm die richtige bringen. Verschieden sind dann nur die Bytes zweier Snapshots desselben Index, und die CRC unterscheidet sie. Praktisch kommt es kaum vor: Der Leader hat bis dahin meist selbst kompaktiert und schickt seinen Snapshot, der die richtige Konfiguration trägt.
+
+== Adressen im Host <kap-mitglieder-host>
+
+Der Host nimmt die Adressen der Mitglieder jetzt aus der Konfiguration des Knotens, nicht mehr von der Kommandozeile. Beim Bootstrap schreibt er sie selbst hinein:
+
+#auszug(host-cpp, "raft::config raft_config(const host_config& cfg) {")
+
+Ändert sich die Konfiguration, liest der Host die Raft-Adressen neu. Er vergleicht dazu nach jedem Ereignis die Konfiguration des Knotens mit der, die er zuletzt gesehen hat, und zwar bevor er Nachrichten verschickt: Die Ausgabe kann schon an ein Mitglied gehen, das eben dazugekommen ist.
+
+#auszug(host-cpp, "void host::follow_configuration() {")
+
+Eine Nachricht an einen Server ohne Adresse lässt `flush` fallen, mit einer Zeile im Debug-Log. Das kommt vor, wenn ein Server eben entfernt wurde und noch eine Antwort an ihn aussteht. Eine Adresse, die sich nicht lesen lässt, überspringt der Host mit einer Warnung; dieses Mitglied bekommt dann nichts von ihm und kann ihm nichts schicken.
+
+Datagramme nimmt der Host bisher nur von Mitgliedern an, und nur von der Adresse, die die Konfiguration für sie nennt (`from_member`, @kap-netz). Ein Server ohne Konfiguration hört also noch niemanden. Das lockert erst der Schritt, der Server im Betrieb aufnimmt: Ein Follower, der zurückliegt, muss auch einem Leader antworten können, den er noch nicht kennt.
+
+#entscheidung(
+  [Adressen in der Konfiguration, als Text],
+  lage: [Jeder Server muss wissen, wohin er Datagramme für ein Mitglied schickt. Kommt ein Server im Betrieb dazu, müssen alle anderen seine Adresse erfahren.],
+  optionen: [(a) Die Konfiguration enthält nur Ids; die Adressen stehen weiter auf der Kommandozeile jedes Servers. (b) Die Konfiguration enthält die Adressen als Asio-Endpunkte, die der Kern speichert. (c) Sie enthält die Adressen als Text, den nur der Host liest.],
+  wahl: [(c).],
+  grund: [Mit (a) müsste man zum Aufnehmen eines Servers jeden anderen neu starten. Mit (b) hinge der Kern von Asio ab und wäre nicht mehr sans-I/O (@kap-architektur). Als Text erreicht die Adresse eines neuen Servers alle anderen über das Log, und der Kern bleibt unabhängig davon, was eine Adresse ist.],
+  preis: [Der Host muss Adressen aus dem Log lesen und mit einer, die nicht passt, umgehen können.],
+)
+
+Beim Start prüft der Host, ob die gespeicherte Konfiguration diesen Server dort erwartet, wo er lauscht:
+
+#auszug(host-cpp, "// The others send to the addresses in the configuration", bis: ("if (const auto* me = stored.find(cfg_.self); me != nullptr) {", "}"))
+
+Die anderen schicken an die Adressen in der Konfiguration und nehmen nur Datagramme an, die von dort kommen (@kap-netz). Ein Server, der mit anderen Ports neu startet, hörte nichts und würde nicht gehört; lieber hält er mit einer Meldung an. Eine Adresse zu ändern heißt, den Server zu entfernen und neu aufzunehmen.
+
+Die Replica nimmt die Client-Adresse für Umleitungen ebenfalls aus der Konfiguration:
+
+#auszug(replica-cpp, "kv::response replica::to_response(")
+
+Kennt ein Server den Leader, aber noch nicht als Mitglied, weil sein Log zurückliegt, nennt die Umleitung keine Adresse, und der Client versucht einen anderen Server (@kap-clients). Der Parameter `client_addresses` des Konstruktors und seine Prüfung sind damit weggefallen.
+
+Auf der Kommandozeile bleibt `--node`, aber seine Bedeutung hat sich verschoben. Der eigene Eintrag sagt, wo der Server lauscht; die übrigen zählen nur mit `--bootstrap`, als Mitglieder des neuen Clusters:
+
+```
+hammurabi-server --id 1 --data-dir run/data/1 --bootstrap \
+  --node 1=127.0.0.1:7001:8001 --node 2=127.0.0.1:7002:8002 --node 3=127.0.0.1:7003:8003
+```
+
+Beim Start schreibt der Host die Mitglieder in sein Log, etwa „members: 1, 2, 3 (configuration of index 0)“, und jede Änderung danach ebenso. Ein Server ohne Konfiguration meldet „no members yet: waiting for a leader to add this node“.
+
+== Tests <kap-mitglieder-tests>
+
+Die Tests mit dem Tag `[membership]` prüfen das Fundament in `tests/unit/raft_membership_tests.cpp`, im Codec, in der Replica und mit echten Dateien:
+
+- Bootstrapping schreibt den Snapshot bei Index 0 einmal. Ein Neustart mit einer anderen oder ohne Bootstrap-Konfiguration behält die gespeicherte, und ein Speicher mit Term oder Einträgen wird nie gebootstrappt.
+- Ein Server ohne Bootstrap hat keine Mitglieder, beginnt keine Wahl und schreibt nichts, bis ein Leader ihm das Log bringt.
+- Ein Konfigurationseintrag gilt, sobald er angehängt ist. Das Kürzen nimmt ihn zurück, Eintrag für Eintrag, und ein Neustart findet dieselbe Konfiguration.
+- Ein Learner bekommt Einträge, zählt aber weder für Stimmen noch für Commits noch für Lesezugriffe. Eine Stimme von außerhalb der Konfiguration zählt nicht. Learner und Fremde beginnen nie eine Wahl.
+- Ein Snapshot trägt die Konfiguration an seinem Index, auch nach einem Neustart. Ein Follower übernimmt sie mit dem Snapshot des Leaders; eine Nutzlast, deren Konfiguration sich nicht lesen lässt, lehnt er ab wie eine beschädigte.
+- Der Codec: Konfigurationen hin und zurück, auch leere und mit Learnern; Ids, die nicht aufsteigen, doppelt oder 0 sind; zu große Anzahlen; Konfigurationseinträge mit ungültigen Daten; die Nutzlast eines Snapshots.
+- Die Snapshot-Datei hält die Konfiguration, auch die bei Index 0. Eine wohlgeformte Datei mit Version 1, mit einem Term für Index 0 oder mit einer unlesbaren Konfiguration hält `load` an.
+
+Alle früheren Tests laufen unverändert weiter, nun mit einer Bootstrap-Konfiguration. Wo ein Test einen Knoten auf vorbereitetem Speicher startet, legt er die erste Konfiguration selbst hinein (`bootstrapped({1, 2, 3})`), denn ein Speicher mit Term oder Einträgen wird nicht mehr gebootstrappt. Die Simulation bootstrappt jeden Knoten mit den Votern 1 bis $n$, bei jedem Start, wie `cluster.sh`.
+
+#fragen(
+  [Drei Server sollen zu fünf werden. Warum darf man nicht beide neuen Server in einem Schritt aufnehmen, wohl aber nacheinander?],
+  [Warum gilt eine Konfiguration schon, wenn ihr Eintrag angehängt ist, und nicht erst, wenn er committed ist?],
+  [Ein Follower hat einen Konfigurationseintrag angehängt, der nie committed wird. Was geschieht mit seiner Konfiguration, wenn der nächste Leader den Eintrag überschreibt?],
+  [Warum zählt die Stimme eines Learners nicht, und warum beginnt ein Learner keine Wahl?],
+  [Warum ist die erste Konfiguration ein Snapshot bei Index 0 und kein Eintrag bei Index 1?],
+  [Ein Server startet ohne `--bootstrap` in einem leeren Verzeichnis. Was tut er? Was geschähe, wenn Server stattdessen standardmäßig bootstrappten und man zum Beitreten `--join` bräuchte, es aber vergäße?],
+  [Warum merkt sich ein Snapshot die Konfiguration an seinem Index?],
+  [Warum prüft der Host beim Start, ob die gespeicherte Konfiguration ihn unter seinen Ports erwartet, statt einfach die Kommandozeile zu nehmen?],
+)

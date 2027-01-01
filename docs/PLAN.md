@@ -629,7 +629,11 @@ it may be gone.
 **Rules**, each with its reason:
 1. *A configuration takes effect when it is appended, not when it is committed.* A node uses the latest
    configuration in its log. If a truncation removes that entry, the one before applies again. Waiting for the
-   commit would not work: the leader needs the new configuration to count the majority for that very commit.
+   commit would not work: servers learn of a commit at different times and forget it on a restart, because the
+   commit index is not on disk. The leader could not tell when a majority has switched, and a change started
+   too early could leave some servers counting with a configuration that is two voters away from the newest.
+   With the rule, the configuration depends only on the log: once its entry is committed, a majority has it and
+   counts with it, and a server without it loses every election because its log is behind (dissertation §4.1).
 2. *One change at a time.* A leader proposes a change only after the previous one is committed. Otherwise two
    uncommitted steps could add up to two voters.
 3. *First an entry of the current term.* A new leader proposes a change only after it has committed an entry
@@ -3252,7 +3256,7 @@ The smoke test passes, and so do the sanitizer build and clang-tidy.
 
 ### Phase 11: Membership changes
 
-Section 5.14 explains the design. As in phase 10, the handbook's chapter comes with the last step.
+Section 5.14 explains the design. As in phase 10, the handbook's chapter grows with every step.
 
 #### Step 11.1: Configurations in the Raft core
 
@@ -3299,6 +3303,49 @@ and read confirmations only from the voters of its current configuration.
 - A non-voter never starts an election.
 - A snapshot carries the configuration as of its index.
 - Codec round trips; every earlier test passes with a bootstrap configuration.
+
+**Changes while building it:**
+- Bootstrapping is strict: only a storage without term, vote, snapshot and entries is bootstrapped. A node that
+  ran before keeps its stored configuration, even an empty one, so a second `--bootstrap` never overwrites
+  anything, and `cluster.sh start` can pass it every time. Tests that start a node on prepared storage put the
+  first configuration there themselves (`bootstrapped({1, 2, 3})` in `raft_test_helpers.h`).
+- The accessor is `current_configuration()`: a member function named `configuration` would hide the type inside
+  the class.
+- `slice_of_two` cuts the pieces from the encoded configuration and the state as if they were one buffer, without
+  copying the state. `wire::crc32` takes an optional previous value, so the payload's CRC is
+  `crc32(state, crc32(config))`, computed once in `set_snapshot`.
+- A complete payload whose configuration cannot be decoded is answered like a CRC mismatch: drop it, offset 0.
+- `compact` moves `configuration_index_` up to the snapshot's index, so after compacting the configuration's
+  entry it says the same as after a restart.
+- The host compares configurations, not `configuration_index()`: `compact` moves the index without a change, and
+  a truncation followed by another configuration at the same index changes it without moving the index. `flush`
+  follows the configuration first, then drops messages to nodes without an address (debug log).
+- At startup the host checks that the stored configuration has this node at the addresses of its own `--node`
+  entry, and stops with a message otherwise: the others would go on sending to the stored addresses. `from_member`
+  stays strict in this step (members only, from their configured address); step 11.3 relaxes it.
+- The replica's hint is `leader_hint.and_then(address)`: no address when the leader is not (yet) a member.
+- Snapshot files of version 1 are refused, since step 10.5 was never released; index 0 must come with term 0.
+  `read_configuration` checks the member count against the remaining bytes (at least 13 per member), and
+  `read_log_entry` rejects a configuration entry whose data is not a configuration: a node uses the entry as soon
+  as it has it.
+- A corner case: a node that joins later gets its log from index 1 and knows no configuration for the indexes
+  before the entry that added it. If it compacts there, its snapshot carries an empty configuration. That is safe,
+  since an empty configuration counts nothing and starts no election, and the CRC tells such a snapshot apart from
+  the leader's for the same index.
+- The first reason given for rule 1 (the leader needs the new configuration to count that entry's commit) does
+  not hold for single-server changes, whose majorities overlap either way. The real reason is when servers switch:
+  they learn of commits at different times and forget them on a restart. Rule 1, the handbook and the code comment
+  now say so. The two truncation tests use five voters, because with three the leader of the next term could not
+  have been elected without the entry.
+- 299 tests pass (16 new: 9 `[membership]` tests in `raft_membership_tests.cpp`, 5 codec, 2 storage), also with
+  ASan and UBSan (`halt_on_error=1`); clang-tidy is clean. 60 seconds of fuzzing with the new decoders and seeds
+  (about 2 million runs) found nothing. 300 seeds of `[chaos]` and of `[snapshot]` pass, and the smoke test passes
+  three times in a row. A scratch cluster logs "members: 1, 2, 3 (configuration of index 0)", survives a kill and
+  a restart, stops with a clear message when a node restarts on other ports, and a node without `--bootstrap`
+  waits, writing only the lock and an empty log.
+- Handbook: chapter 14 begins (the idea, configurations in the core, who counts, the first configuration,
+  snapshots, the host, tests), with four decision boxes. Chapters 1 to 4, 6, 8, 9, 11, 12, 13 and 15, Appendix A
+  and the glossary follow. TOUR.md gets station 17 (members), ARCHITECTURE.md a section on members.
 
 #### Step 11.2: Changing the configuration
 

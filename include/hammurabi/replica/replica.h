@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -41,8 +40,8 @@ struct replica_output {
 class replica {
 public:
     // snapshot_every: after how many applied entries the replica takes its next snapshot; 0: never (step 10.4).
-    replica(raft::config cfg, raft::storage* store, std::map<raft::node_id, std::string> client_addresses,
-            std::uint64_t snapshot_every = 0);
+    // The client addresses for redirects come from the node's configuration (step 11.1).
+    replica(raft::config cfg, raft::storage* store, std::uint64_t snapshot_every = 0);
     void tick();
     void receive(const raft::envelope& env);
     void submit(request_id id, const kv::request& req);
@@ -59,14 +58,11 @@ private:
         request_id id = 0;
         kv::get op;
     };
-    // node_ must stay declared before client_addresses_: the constructor checks the addresses while
-    // building node_, and only then moves them into client_addresses_.
     raft::node node_;
     kv::state_machine machine_;
     std::map<raft::log_index, pending> pending_;
     std::map<raft::read_id, waiting_read> reads_; // gets waiting for ReadIndex (step 8.2)
     raft::read_id next_read_id_ = 1;
-    std::map<raft::node_id, std::string> client_addresses_;
     std::uint64_t snapshot_every_;
     replica_output out_;
 

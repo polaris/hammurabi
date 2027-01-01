@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <map>
 #include <utility>
 #include <variant>
@@ -23,8 +24,26 @@ namespace hammurabi::raft::testing {
 inline constexpr int min_timeout = config{}.election_timeout_ticks;
 inline constexpr int max_timeout = 2 * min_timeout;
 
-inline config make_config(node_id self, std::vector<node_id> members, std::uint64_t seed = 0) {
-    return config{.self = self, .members = std::move(members), .random_seed = seed};
+// A configuration in which every node votes. The addresses are made up: the core never parses them.
+inline configuration voters(const std::vector<node_id>& ids) { // ids in ascending order
+    configuration config;
+    for (const auto id : ids) {
+        config.members.push_back(member{.id = id,
+                                        .raft_address = std::format("node-{}:7000", id),
+                                        .client_address = std::format("node-{}:8000", id),
+                                        .voter = true});
+    }
+    return config;
+}
+
+// The snapshot at index 0 that bootstrapping leaves in storage (section 5.14). A test that starts a node on a
+// prepared storage puts it there: the node's bootstrap only counts on an empty storage.
+inline snapshot bootstrapped(const std::vector<node_id>& ids) {
+    return snapshot{.config = voters(ids)};
+}
+
+inline config make_config(node_id self, const std::vector<node_id>& members, std::uint64_t seed = 0) {
+    return config{.self = self, .bootstrap = voters(members), .random_seed = seed};
 }
 
 inline int ticks_until_election(node& n, int limit = 100) {

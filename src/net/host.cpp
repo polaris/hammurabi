@@ -25,10 +25,13 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -51,29 +54,56 @@ std::string_view role_name(raft::role r) {
     return "?";
 }
 
+// A member as the configuration holds it: the addresses as text, which only the host parses (section 5.14).
+raft::member to_member(const node_address& node) {
+    return raft::member{.id = node.id,
+                        .raft_address = to_string(node.raft_endpoint()),
+                        .client_address = to_string(node.client_endpoint()),
+                        .voter = true};
+}
+
+const node_address& own_entry(const host_config& cfg) {
+    const auto it = std::ranges::find(cfg.nodes, cfg.self, &node_address::id);
+    if (it == cfg.nodes.end()) {
+        throw std::invalid_argument(std::format("node {} has no entry in host_config::nodes", cfg.self));
+    }
+    return *it;
+}
+
 raft::config raft_config(const host_config& cfg) {
     std::random_device device; // the server's only source of randomness: the core never reads one (section 5.11)
     const auto seed = (std::uint64_t{device()} << 32U) | device();
-    return raft::config{
-        .self = cfg.self,
-        .members = cfg.nodes | std::views::transform(&node_address::id) | std::ranges::to<std::vector>(),
-        .random_seed = seed,
-    };
+    std::optional<raft::configuration> bootstrap;
+    if (cfg.bootstrap) {
+        auto members = cfg.nodes | std::views::transform(to_member) | std::ranges::to<std::vector>();
+        std::ranges::sort(members, {}, &raft::member::id); // a configuration lists the ids in ascending order
+        bootstrap = raft::configuration{.members = std::move(members)};
+    }
+    return raft::config{.self = cfg.self, .bootstrap = std::move(bootstrap), .random_seed = seed};
 }
 
-// What a follower puts into a leader hint: where clients reach the leader.
-std::map<raft::node_id, std::string> client_addresses(const host_config& cfg) {
-    std::map<raft::node_id, std::string> result;
-    for (const auto& node : cfg.nodes) {
-        result.emplace(node.id, to_string(node.client_endpoint()));
+// Where the members listen for Raft messages. A member whose address does not parse is left out: it gets nothing
+// from us, and we accept nothing from it.
+std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints(const raft::configuration& config) {
+    std::map<raft::node_id, asio::ip::udp::endpoint> result;
+    for (const auto& m : config.members) {
+        if (const auto endpoint = parse_endpoint(m.raft_address)) {
+            result.emplace(m.id, asio::ip::udp::endpoint{endpoint->address(), endpoint->port()});
+        } else {
+            log::warning("node {} has an invalid raft address: {}", m.id, endpoint.error());
+        }
     }
     return result;
 }
 
-std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints(const host_config& cfg) {
-    std::map<raft::node_id, asio::ip::udp::endpoint> result;
-    for (const auto& node : cfg.nodes) {
-        result.emplace(node.id, node.raft_endpoint());
+// "1, 2, 3, 4 (learner)" for the log.
+std::string describe(const raft::configuration& config) {
+    if (config.members.empty()) {
+        return "none yet";
+    }
+    std::string result;
+    for (const auto& m : config.members) {
+        result += std::format("{}{}{}", result.empty() ? "" : ", ", m.id, m.voter ? "" : " (learner)");
     }
     return result;
 }
@@ -83,9 +113,8 @@ std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints(const host_confi
 host::host(asio::any_io_executor executor, host_config cfg, udp_transport transport, asio::ip::tcp::acceptor acceptor)
 : executor_{std::move(executor)}
 , cfg_{std::move(cfg)}
-, raft_endpoints_{raft_endpoints(cfg_)}
 , storage_{cfg_.data_dir}
-, replica_{raft_config(cfg_), &storage_, client_addresses(cfg_), cfg_.snapshot_every} // loads from storage_
+, replica_{raft_config(cfg_), &storage_, cfg_.snapshot_every} // loads from storage_
 , transport_{std::move(transport)}
 , acceptor_{std::move(acceptor)}
 , timer_{executor_}
@@ -100,6 +129,22 @@ host::host(asio::any_io_executor executor, host_config cfg, udp_transport transp
     } else {
         log::info("starting in term {} with a snapshot up to index {} and {} log entries after it", last_term_,
                   last_snapshot_, replica_.node().log().size());
+    }
+    // The others send to the addresses in the configuration, and accept only datagrams from there (section 5.6).
+    // Listening elsewhere, this node would hear nothing and be heard by nobody.
+    const auto& stored = replica_.node().current_configuration();
+    if (const auto* me = stored.find(cfg_.self); me != nullptr) {
+        const auto given = to_member(own_entry(cfg_));
+        if (me->raft_address != given.raft_address || me->client_address != given.client_address) {
+            throw std::runtime_error(std::format("the configuration has node {} at {} (raft) and {} (clients), but "
+                                                 "its --node entry says {} and {}",
+                                                 cfg_.self, me->raft_address, me->client_address, given.raft_address,
+                                                 given.client_address));
+        }
+    }
+    follow_configuration();
+    if (members_.members.empty()) {
+        log::info("no members yet: waiting for a leader to add this node");
     }
 }
 
@@ -233,12 +278,28 @@ bool host::from_member(raft::node_id id, const asio::ip::udp::endpoint& sender) 
     return it != raft_endpoints_.end() && it->second == sender;
 }
 
+void host::follow_configuration() {
+    const auto& current = replica_.node().current_configuration();
+    if (current == members_) {
+        return;
+    }
+    members_ = current;
+    raft_endpoints_ = raft_endpoints(members_);
+    log::info("members: {} (configuration of index {})", describe(members_), replica_.node().configuration_index());
+}
+
 void host::flush() {
     // The node has already written to disk what these messages promise ("persist before you speak", section 5.7):
     // it calls the storage while it handles an event, and messages only leave through take_output().
     auto out = replica_.take_output();
+    follow_configuration(); // first: the messages may already go to a member that has just joined
     for (const auto& env : out.messages) {
-        transport_.send(env, raft_endpoints_.at(env.to));
+        const auto it = raft_endpoints_.find(env.to);
+        if (it == raft_endpoints_.end()) {
+            log::debug("dropped a message to node {}: it is not a member", env.to); // say, removed a moment ago
+            continue;
+        }
+        transport_.send(env, it->second);
     }
     for (auto& [id, response] : out.responses) {
         const auto it = waiting_.find(id);

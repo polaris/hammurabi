@@ -212,7 +212,7 @@ Ein Lesezugriff kommt über `request_read` herein. Vor dem ersten Commit des Ter
 
 #auszug("src/raft/node.cpp", "std::expected<void, not_leader> node::request_read(read_id id) {")
 
-`start_reads` gibt allen übergebenen Lesezugriffen eine neue Runde und schickt sie sofort hinaus, nicht erst mit dem nächsten Heartbeat. `confirmed` zählt die Server, die mindestens diese Runde bestätigt haben:
+`start_reads` gibt allen übergebenen Lesezugriffen eine neue Runde und schickt sie sofort hinaus, nicht erst mit dem nächsten Heartbeat. `confirmed` zählt die stimmberechtigten Server, die mindestens diese Runde bestätigt haben, und den Leader selbst, wenn er stimmberechtigt ist; Learner zählen nicht (@kap-mitglieder-zaehlen):
 
 #auszug("src/raft/node.cpp", "void node::start_reads(std::span<const read_id> ids) {")
 #auszug("src/raft/node.cpp", "bool node::confirmed(const leader_state& leader, std::uint64_t round) const {")
