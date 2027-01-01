@@ -32,8 +32,8 @@ static_assert(crc_table[255] == 0x2D02EF8DU, "the last entry of the well-known t
 
 } // namespace
 
-std::uint32_t crc32(std::span<const std::byte> data) {
-    std::uint32_t crc = 0xFFFFFFFFU;
+std::uint32_t crc32(std::span<const std::byte> data, std::uint32_t previous) {
+    std::uint32_t crc = previous ^ 0xFFFFFFFFU; // undoes the final inversion, so the computation goes on from there
     for (const auto b : data) {
         crc = crc_table[(crc ^ std::to_integer<std::uint32_t>(b)) & 0xFFU] ^ (crc >> 8U);
     }

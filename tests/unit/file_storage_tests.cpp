@@ -1,4 +1,5 @@
 #include "raft_string_makers.h" // IWYU pragma: keep
+#include "raft_test_helpers.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -7,8 +8,11 @@
 #include <hammurabi/raft/types.h>
 #include <hammurabi/storage/file.h>
 #include <hammurabi/storage/file_storage.h>
+#include <hammurabi/wire/codec.h>
+#include <hammurabi/wire/crc32.h>
 #include <support/temp_dir.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <filesystem>
@@ -38,6 +42,18 @@ void overwrite(const std::filesystem::path& path, std::span<const std::byte> con
 
 std::vector<std::byte> read(const std::filesystem::path& path) {
     return file::open(path, O_RDONLY).read_all();
+}
+
+// Changes one byte of a file that ends in a CRC-32, and makes the CRC match again: the file is well formed, but says
+// something else.
+void patch(const std::filesystem::path& path, std::size_t offset, std::byte value) {
+    auto content = read(path);
+    content.at(offset) = value;
+    hammurabi::wire::writer crc;
+    crc.u32(hammurabi::wire::crc32(std::span{content}.first(content.size() - 4)));
+    const auto tail = std::move(crc).take();
+    std::ranges::copy(tail, content.end() - 4);
+    overwrite(path, content);
 }
 
 } // namespace
@@ -244,7 +260,7 @@ TEST_CASE("file_storage: a node votes, appends, and comes back with the same sta
     using namespace hammurabi::raft;
 
     const temp_dir dir;
-    const config cfg{.self = 1, .members = {1}, .random_seed = 1};
+    const config cfg{.self = 1, .bootstrap = testing::voters({1}), .random_seed = 1};
     std::vector<log_entry> log_before;
     {
         file_storage storage{dir.path()};
@@ -385,6 +401,55 @@ TEST_CASE("file_storage: a corrupt snapshot is detected", "[storage][snapshot]")
     CHECK_THROWS_AS(storage.load(), std::runtime_error);
 }
 
+TEST_CASE("file_storage: a snapshot keeps its configuration, the first one at index 0 too",
+          "[storage][snapshot][membership]") {
+    using namespace hammurabi::raft;
+
+    const temp_dir dir;
+    const snapshot initial{.config = testing::voters({1, 2, 3})}; // what bootstrapping writes
+    auto with_4 = testing::voters({1, 2, 3, 4});
+    with_4.members.back().voter = false;
+    const snapshot later{.last_index = 1, .last_term = 1, .config = with_4, .data = bytes_of("state after 1")};
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().snap == snapshot{});
+        storage.save_snapshot(initial);
+        storage.append(std::vector{command(1, "a")});
+    }
+    {
+        file_storage storage{dir.path()};
+        const auto state = storage.load();
+        CHECK(state.snap == initial);
+        CHECK(state.log == std::vector{command(1, "a")}); // the log goes on at index 1
+        storage.save_snapshot(later);
+    }
+    file_storage storage{dir.path()};
+    CHECK(storage.load().snap == later);
+}
+
+TEST_CASE("file_storage: a well-formed snapshot file with impossible content is rejected",
+          "[storage][snapshot][membership]") {
+    using namespace hammurabi::raft;
+
+    const temp_dir dir;
+    {
+        file_storage storage{dir.path()};
+        REQUIRE(storage.load().log.empty());
+        storage.save_snapshot({.config = testing::voters({1})});
+    }
+    SECTION("version 1, from before the configuration was in it") {
+        patch(dir.path() / "snapshot", 4, std::byte{1}); // after the magic number
+    }
+    SECTION("a term for index 0, before the first entry") {
+        patch(dir.path() / "snapshot", 4 + 1 + 8 + 7, std::byte{1}); // the last byte of the term
+    }
+    SECTION("a configuration that does not decode") {
+        patch(dir.path() / "snapshot", 4 + 1 + 8 + 8, std::byte{0xff}); // the member count: four billion
+    }
+    file_storage storage{dir.path()};
+    CHECK_THROWS_WITH(storage.load(), Catch::Matchers::ContainsSubstring("corrupt"));
+}
+
 TEST_CASE("file_storage: a log without a valid header is rejected", "[storage][snapshot]") {
     const temp_dir dir;
     {
@@ -430,7 +495,7 @@ TEST_CASE("file_storage: a node compacts, and comes back from its snapshot", "[s
     using namespace hammurabi::raft;
 
     const temp_dir dir;
-    const config cfg{.self = 1, .members = {1}, .random_seed = 1};
+    const config cfg{.self = 1, .bootstrap = testing::voters({1}), .random_seed = 1};
     std::vector<log_entry> log_before;
     {
         file_storage storage{dir.path()};
@@ -450,5 +515,6 @@ TEST_CASE("file_storage: a node compacts, and comes back from its snapshot", "[s
     node n{cfg, &storage};
     CHECK(n.snapshot_index() == 2);
     CHECK(std::vector(n.log().begin(), n.log().end()) == log_before);
-    CHECK(n.take_output().restore == snapshot{.last_index = 2, .last_term = 1, .data = bytes_of("state after 2")});
+    CHECK(n.take_output().restore ==
+          snapshot{.last_index = 2, .last_term = 1, .config = testing::voters({1}), .data = bytes_of("state after 2")});
 }

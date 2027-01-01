@@ -73,7 +73,7 @@ Im Kern ist ein Snapshot ein kleiner Datentyp:
 
 #auszug("include/hammurabi/raft/types.h", "struct snapshot {")
 
-`last_index` 0 heißt „kein Snapshot“. Dann ist auch `last_term` 0, und alles verhält sich wie zuvor. Der Knoten hält den Snapshot in `snapshot_` und dahinter in `log_` nur noch die Einträge danach. Dasselbe gilt für `persistent_state`, den die Speicherschnittstelle beim Start liefert: ein Snapshot und das Log dahinter.
+`last_index` 0 heißt „kein Zustand“. Dann ist auch `last_term` 0, und alles verhält sich wie zuvor. Seit @kap-mitglieder trägt ein Snapshot außerdem die Konfiguration an seinem Index. Ein Snapshot bei Index 0 hält so die erste Konfiguration eines neuen Clusters und sonst nichts (@kap-mitglieder-start). Der Knoten hält den Snapshot in `snapshot_` und dahinter in `log_` nur noch die Einträge danach. Dasselbe gilt für `persistent_state`, den die Speicherschnittstelle beim Start liefert: ein Snapshot und das Log dahinter.
 
 === Rechnen mit dem Versatz
 
@@ -113,7 +113,7 @@ Umgekehrt kann ein Leader keine Einträge mehr schicken, die in seinem eigenen S
 
 === Neustart
 
-Beim Start lädt der Knoten den Snapshot mit dem Log und berechnet die CRC-32 des Snapshots, die er zum Verschicken braucht. Alles bis zum Snapshot ist committed und war herausgegeben; `commit_index_` und `handed_out_` beginnen deshalb bei seinem Index:
+Beim Start lädt der Knoten den Snapshot mit dem Log und berechnet die CRC-32, die er zum Verschicken braucht (`set_snapshot`). Auf einem leeren Speicher schreibt er vorher die erste Konfiguration (@kap-mitglieder-start). Alles bis zum Snapshot ist committed und war herausgegeben; `commit_index_` und `handed_out_` beginnen deshalb bei seinem Index:
 
 #auszug(node-cpp, "node::node(config cfg, storage* store)")
 
@@ -164,7 +164,7 @@ Ein Snapshot ist meist größer als ein Datagramm. hammurabi schickt ihn deshalb
 
 #auszug(node-cpp, "void node::send_snapshot_piece(node_id peer) {")
 
-Jedes Stück trägt Index und Term des Snapshots, seinen Versatz, ein Flag `done` für das letzte Stück und die CRC-32 des ganzen Snapshots. Die CRC berechnet der Knoten nur einmal, wenn ein Snapshot entsteht, geladen oder installiert wird, und hält sie in `snapshot_crc_`.
+Die Stücke stammen aus der *Nutzlast* des Snapshots: erst seine kodierte Konfiguration, dann der Zustand (@kap-mitglieder-snapshots). Jedes Stück trägt Index und Term des Snapshots, seinen Versatz in der Nutzlast, ein Flag `done` für das letzte Stück und die CRC-32 der ganzen Nutzlast. Die CRC berechnet der Knoten nur einmal, wenn ein Snapshot entsteht, geladen oder installiert wird, und hält sie in `snapshot_crc_`.
 
 Wie bei AppendEntries ist pro Follower immer nur ein Stück unterwegs. Die Antwort sagt, wie viele Bytes der Follower hat:
 
@@ -184,15 +184,15 @@ Ein Stück nimmt der Follower an wie ein AppendEntries: Es kommt vom Leader dies
 
 + *Schon da?* Hat der Follower den letzten Eintrag des Snapshots mit demselben Term, oder liegt dessen Index in seinem eigenen Snapshot, braucht er nichts (`has_entry`). Nach Log Matching stimmt sein Log bis dahin mit dem des Leaders überein. Er antwortet sofort „fertig“ und behält sein Log, auch die Einträge danach; ob die passen, klärt das nächste AppendEntries.
 + *Sammeln.* Ein Stück wird nur angehängt, wenn es genau dort beginnt, wo die gesammelten Bytes enden. Jedes andere beantwortet der Follower mit dem Stand, den er hat, und der Leader macht dort weiter. So heilen verlorene, doppelte und vertauschte Stücke, ohne dass der Follower einen eigenen Zeitgeber bräuchte.
-+ *Prüfen.* Nach dem letzten Stück vergleicht er die CRC-32 der gesammelten Bytes mit der angekündigten. Passt sie nicht, wirft er alles weg und antwortet mit Versatz 0. Die Prüfsumme von UDP hat nur 16 Bit, und ein Snapshot besteht aus vielen Datagrammen; ein unbemerkt falsches Byte gäbe diesem Server still einen anderen Zustand.
++ *Prüfen.* Nach dem letzten Stück vergleicht er die CRC-32 der gesammelten Bytes mit der angekündigten und zerlegt sie in Konfiguration und Zustand. Passt die CRC nicht oder lässt sich die Konfiguration nicht lesen, wirft er alles weg und antwortet mit Versatz 0. Die Prüfsumme von UDP hat nur 16 Bit, und ein Snapshot besteht aus vielen Datagrammen; ein unbemerkt falsches Byte gäbe diesem Server still einen anderen Zustand.
 
-Welcher Snapshot gerade gesammelt wird, erkennt der Follower an Index, Term und CRC; das erste Stück eines anderen Snapshots beginnt die Sammlung neu. Die Sammlung in `incoming_` ist flüchtig und übersteht einen Wechsel des Terms. Der Zustand ist kanonisch (@kap-snapshots-zustand), also schreiben alle Server für denselben Index dieselben Bytes, und ein neuer Leader kann dort weitermachen, wo sein Vorgänger aufgehört hat.
+Welcher Snapshot gerade gesammelt wird, erkennt der Follower an Index, Term und CRC; das erste Stück eines anderen Snapshots beginnt die Sammlung neu. Die Sammlung in `incoming_` ist flüchtig und übersteht einen Wechsel des Terms. Zustand und Konfiguration sind kanonisch (@kap-snapshots-zustand, @kap-mitglieder-kern), also schreiben alle Server für denselben Index dieselben Bytes, und ein neuer Leader kann dort weitermachen, wo sein Vorgänger aufgehört hat. Eine seltene Ausnahme beschreibt @kap-mitglieder-snapshots; dann unterscheidet die CRC die beiden Snapshots, und die Sammlung beginnt neu.
 
 Dann installiert der Follower:
 
 #auszug(node-cpp, "void node::install(snapshot s) {")
 
-Die Reihenfolge ist wieder Absicht. Den letzten Eintrag des Snapshots hat der Follower nicht; alle Einträge nach diesem Index hängen also an einem anderen Vorgänger, sie gehören zu einer anderen Geschichte. Sie gehen zuerst, und erst dann wird der Snapshot gespeichert. Umgekehrt könnte ein Absturz dazwischen den Snapshot zurücklassen und dahinter Einträge, die an einen anderen Vorgänger angehängt wurden. Das verletzte Log Matching. So bleibt schlimmstenfalls ein kürzeres Log, und was fehlt, war nie committed. Schließlich springen `commit_index_` und `handed_out_` auf den Index des Snapshots, und `out_.restore` gibt ihn an die Zustandsmaschine.
+Die Reihenfolge ist wieder Absicht. Den letzten Eintrag des Snapshots hat der Follower nicht; alle Einträge nach diesem Index hängen also an einem anderen Vorgänger, sie gehören zu einer anderen Geschichte. Sie gehen zuerst, und erst dann wird der Snapshot gespeichert. Umgekehrt könnte ein Absturz dazwischen den Snapshot zurücklassen und dahinter Einträge, die an einen anderen Vorgänger angehängt wurden. Das verletzte Log Matching. So bleibt schlimmstenfalls ein kürzeres Log, und was fehlt, war nie committed. Schließlich springen `commit_index_` und `handed_out_` auf den Index des Snapshots, seine Konfiguration gilt, denn das Log ist leer, und `out_.restore` gibt ihn an die Zustandsmaschine.
 
 == Snapshots in der Replica <kap-snapshots-replica>
 
@@ -236,7 +236,7 @@ Ob diese Tests Fehler in der Replica finden, ist ausprobiert (@kap-tests): Ignor
 
 == Snapshots auf der Platte <kap-snapshots-platte>
 
-`file_storage` hält den Snapshot in einer eigenen Datei, `snapshot`, neben `hard_state` und `log` (@tab-datenverzeichnis). Sie enthält Index und Term des letzten Eintrags, den Zustand als Bytes und eine Prüfsumme (@tab-fmt-snapshot). Ersetzt wird sie wie der Hard State, mit `replace_file` (@tab-ersetzen): Ein Absturz hinterlässt den alten oder den neuen Snapshot, nie eine Mischung. Stimmt beim Laden die Prüfsumme nicht, ist die Platte beschädigt, und `load` hält an. Die Einträge, die der Snapshot ersetzt hat, gibt es auf diesem Server nicht mehr. Ohne ihn weiterzumachen hieße, mit einem Zustand weiterzumachen, dem committete Einträge fehlen.
+`file_storage` hält den Snapshot in einer eigenen Datei, `snapshot`, neben `hard_state` und `log` (@tab-datenverzeichnis). Sie enthält Index und Term des letzten Eintrags, die Konfiguration an diesem Index, den Zustand als Bytes und eine Prüfsumme (@tab-fmt-snapshot). Ersetzt wird sie wie der Hard State, mit `replace_file` (@tab-ersetzen): Ein Absturz hinterlässt den alten oder den neuen Snapshot, nie eine Mischung. Stimmt beim Laden die Prüfsumme nicht, ist die Platte beschädigt, und `load` hält an. Die Einträge, die der Snapshot ersetzt hat, gibt es auf diesem Server nicht mehr. Ohne ihn weiterzumachen hieße, mit einem Zustand weiterzumachen, dem committete Einträge fehlen.
 
 Das Log ist schwieriger. Nach dem Kompaktieren soll die Log-Datei nur noch die Einträge hinter dem Snapshot enthalten, aber vorne aus einer Datei schneiden kann POSIX nicht. `file_storage` schreibt deshalb eine neue Log-Datei und ersetzt die alte, wieder mit `replace_file`. Damit gibt es zwei Dateien, die zusammenpassen müssen, und zwischen den beiden `rename` kann der Server abstürzen.
 

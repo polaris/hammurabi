@@ -20,7 +20,10 @@ namespace hammurabi::raft {
 
 struct config {
     node_id self = 0;
-    std::vector<node_id> members;    // all nodes, including self
+    // The first configuration of a new cluster (section 5.14). It counts only on an empty storage (term 0, no vote,
+    // no snapshot, no entries): the node saves it there as a snapshot at index 0. From then on the storage wins.
+    // Without it, a node on an empty storage has no members and waits until a leader sends it the log.
+    std::optional<configuration> bootstrap{};
     int election_timeout_ticks = 15; // actual timeout is random in [t, 2t)
     int heartbeat_interval_ticks = 5;
     std::size_t max_append_bytes = 1300; // fits in one 1400-byte datagram (step 4.4)
@@ -53,7 +56,8 @@ public:
     virtual void append(std::span<const log_entry> entries) = 0; // after the current last entry
     virtual void truncate(log_index first_removed) = 0;          // remove this entry and all after it
     // Stores s durably, replacing the previous snapshot, and only then removes the entries up to s.last_index. Later
-    // entries stay. s.last_index is higher than the previous snapshot's.
+    // entries stay. s.last_index is higher than the previous snapshot's, except for the initial configuration: a
+    // snapshot at index 0 on an empty storage (section 5.14).
     virtual void save_snapshot(const snapshot& s) = 0;
 };
 
@@ -123,6 +127,11 @@ public:
     // The entries after the snapshot: log()[k] has index snapshot_index() + 1 + k.
     [[nodiscard]] std::span<const log_entry> log() const;
     [[nodiscard]] node_id id() const { return cfg_.self; }
+    // The latest configuration in the log, else the snapshot's: it is in effect as soon as it is appended, committed
+    // or not (section 5.14, rule 1).
+    [[nodiscard]] const configuration& current_configuration() const { return configuration_; }
+    // The index of the entry the current configuration comes from; the snapshot's index if it comes from there.
+    [[nodiscard]] log_index configuration_index() const { return configuration_index_; }
 
 private:
     struct follower_state {
@@ -146,8 +155,10 @@ private:
         std::deque<pending_read> reads;                   // in arrival order: rounds and read indexes only grow
     };
     struct incoming_snapshot {
-        snapshot snap;     // data grows piece by piece
-        std::uint32_t crc; // of the whole snapshot, as the leader announced it
+        log_index last_index;
+        term_t last_term;
+        std::uint32_t crc;              // of the whole payload, as the leader announced it
+        std::vector<std::byte> payload; // [configuration][state], growing piece by piece
     };
 
     void handle(node_id from, const request_vote& m);
@@ -175,7 +186,15 @@ private:
     void send_append_entries(node_id peer);
     void send_snapshot_piece(node_id peer); // the piece at the peer's snapshot_offset
     void broadcast_append_entries();
-    [[nodiscard]] std::size_t majority() const { return cfg_.members.size() / 2 + 1; }
+    // Only voters count (section 5.14): for elections, commits and read confirmations.
+    [[nodiscard]] std::size_t majority() const { return configuration_.voter_count() / 2 + 1; }
+    [[nodiscard]] bool is_voter() const { return configuration_.is_voter(cfg_.self); }
+    // The configuration as of index: the latest configuration entry up to it, else the snapshot's, with the index it
+    // comes from.
+    [[nodiscard]] std::pair<configuration, log_index> configuration_at(log_index index) const;
+    void set_configuration(std::pair<configuration, log_index> latest);
+    void sync_peers(); // a leader's maps follow its configuration: who joined gets an entry, who left loses it
+    void set_snapshot(snapshot s); // with its encoded configuration and the CRC of the payload
     // From the snapshot's index to the last index; 0 for index 0. Below the snapshot the terms are gone.
     [[nodiscard]] term_t term_at(log_index index) const;
     // Do we have the entry with this index and term? Inside our snapshot every index counts: it is committed.
@@ -192,12 +211,15 @@ private:
     config cfg_;
     storage* storage_;
     std::mt19937_64 rng_;
-    hard_state hard_;                // persistent
-    snapshot snapshot_;              // persistent; replaces the entries up to snapshot_.last_index
-    std::uint32_t snapshot_crc_ = 0; // of snapshot_.data, sent with every piece
-    std::vector<log_entry> log_;     // persistent; entry with index i lives at log_[i - snapshot_.last_index - 1]
-    log_index commit_index_ = 0;     // volatile; never below snapshot_.last_index
-    log_index handed_out_ = 0;       // volatile; "lastApplied" from the paper (see step 4.3); never below the snapshot
+    hard_state hard_;                        // persistent
+    snapshot snapshot_;                      // persistent; replaces the entries up to snapshot_.last_index
+    std::vector<std::byte> snapshot_config_; // snapshot_.config, encoded: InstallSnapshot sends it before the state
+    std::uint32_t snapshot_crc_ = 0;         // of that payload, [configuration][state], sent with every piece
+    std::vector<log_entry> log_;  // persistent; entry with index i lives at log_[i - snapshot_.last_index - 1]
+    configuration configuration_; // derived from the log and the snapshot; see current_configuration()
+    log_index configuration_index_ = 0;
+    log_index commit_index_ = 0; // volatile; never below snapshot_.last_index
+    log_index handed_out_ = 0;   // volatile; "lastApplied" from the paper (see step 4.3); never below the snapshot
     std::optional<incoming_snapshot> incoming_; // volatile; the pieces so far, kept across terms (section 5.13)
     std::variant<follower_state, candidate_state, leader_state> role_;
     int election_elapsed_ = 0;

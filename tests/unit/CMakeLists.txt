@@ -5,6 +5,7 @@ add_executable(unit_tests codec_tests.cpp
                           raft_codec_tests.cpp
                           raft_node_tests.cpp
                           raft_snapshot_tests.cpp
+                          raft_membership_tests.cpp
                           kv_tests.cpp
                           protocol_tests.cpp
                           replica_tests.cpp

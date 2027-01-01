@@ -7,9 +7,11 @@ Ein Leader ist gewählt. Jetzt nimmt er Befehle an und sorgt dafür, dass alle S
 
 == Das Log
 
-Das Log ist eine Folge von Einträgen. Jeder Eintrag hat einen *Index*, seine Position, und einen *Term*: den Term, in dem ein Leader ihn erzeugt hat. Dazu kommt der Befehl für die Zustandsmaschine. In hammurabi gibt es zwei Arten von Einträgen: Befehle und leere Einträge (No-ops), die ein neuer Leader schreibt (@kap-log-commit).
+Das Log ist eine Folge von Einträgen. Jeder Eintrag hat einen *Index*, seine Position, und einen *Term*: den Term, in dem ein Leader ihn erzeugt hat. Dazu kommt der Befehl für die Zustandsmaschine. In hammurabi gibt es drei Arten von Einträgen: Befehle, leere Einträge (No-ops), die ein neuer Leader schreibt (@kap-log-commit), und Konfigurationen, die sagen, wer zum Cluster gehört (@kap-mitglieder).
 
-#auszug("include/hammurabi/raft/types.h", "using node_id", bis: ("struct log_entry {", "}"))
+#auszug("include/hammurabi/raft/types.h", "using node_id", zeilen: 3)
+
+#auszug("include/hammurabi/raft/types.h", "enum class entry_kind", bis: ("struct log_entry {", "}"))
 
 Der erste Eintrag hat den Index 1. Index 0 bedeutet „vor dem ersten Eintrag“; sein Term ist per Definition 0. Im Speicher liegt der Eintrag mit Index _i_ an der Stelle `log_[i - 1]`, solange es keinen Snapshot gibt. Ein Snapshot bis Index _s_ verschiebt ihn nach `log_[i - s - 1]` (@kap-snapshots-kern). Die meisten Funktionen rechnen deshalb nicht selbst um, sondern fragen `term_at` und `last_log_index`:
 
@@ -91,7 +93,7 @@ Raft löst das radikal: *Das Log des Leaders gilt.* Er sucht für jeden Follower
 - `next_index`: der Index des nächsten Eintrags, den er diesem Follower schickt.
 - `match_index`: der höchste Index, von dem er *weiß*, dass er beim Follower mit seinem eigenen Log übereinstimmt.
 
-Ein neuer Leader ist optimistisch: Er setzt `next_index` hinter sein letztes Log-Ende und `match_index` auf 0. Dann hängt er den No-op an und schickt allen ein AppendEntries:
+Ein neuer Leader ist optimistisch: Er setzt `next_index` hinter sein letztes Log-Ende und `match_index` auf 0, für jedes Mitglied seiner Konfiguration außer sich selbst. Das erledigt `sync_peers`, das auch später die Tabellen nachführt, wenn sich die Konfiguration ändert (@kap-mitglieder-kern). Dann hängt er den No-op an und schickt allen ein AppendEntries:
 
 #auszug("src/raft/node.cpp", "void node::become_leader() {")
 
@@ -177,7 +179,7 @@ Daraus folgt die Regel @ongaro2014[§5.4.2]:
 
 #merke[Ein Leader committet durch Zählen nur Einträge *seines eigenen Terms*. Ältere Einträge werden dabei mit committed, denn nach Log Matching ist alles vor einem committeten Eintrag auf denselben Servern gleich.]
 
-Im Code berechnet `maybe_advance_commit` den höchsten Index, den eine Mehrheit hat: Sie sortiert die `match_index`-Werte aller Server absteigend, den Leader mit seinem Log-Ende eingeschlossen, und nimmt den Wert an der Stelle `majority() - 1`. Bei fünf Servern mit den Werten 7, 7, 5, 5, 2 ist das 5: Mindestens drei Server haben Index 5. Committed wird er nur, wenn sein Term der aktuelle ist:
+Im Code berechnet `maybe_advance_commit` den höchsten Index, den eine Mehrheit hat: Sie sortiert die `match_index`-Werte aller stimmberechtigten Server absteigend, den Leader mit seinem Log-Ende eingeschlossen, wenn er selbst stimmberechtigt ist, und nimmt den Wert an der Stelle `majority() - 1`. Learner zählen nicht mit (@kap-mitglieder-zaehlen). Bei fünf Servern mit den Werten 7, 7, 5, 5, 2 ist das 5: Mindestens drei Server haben Index 5. Committed wird er nur, wenn sein Term der aktuelle ist:
 
 #auszug("src/raft/node.cpp", "void node::maybe_advance_commit() {")
 

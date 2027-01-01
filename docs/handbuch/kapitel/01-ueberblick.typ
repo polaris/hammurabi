@@ -32,7 +32,7 @@ Das Versprechen heißt *Linearisierbarkeit*: Jede Operation wirkt so, als gesch�
 - *Linearisierbares Lesen mit ReadIndex* @ongaro2014diss[§6.4]: Ein Lesezugriff kostet eine Heartbeat-Runde, keinen Log-Eintrag.
 - *Echtes Netz:* UDP zwischen den Servern, TCP mit Längenpräfix für Clients, Asio-Coroutinen auf einem Thread.
 - *Ein ehrlicher Client:* Er findet den Leader, wiederholt sicher und meldet „Ausgang unbekannt“, statt zu raten, wenn die Antwort auf einen Schreibzugriff verloren geht.
-- *Tests:* Unit-Tests, eine deterministische Simulation mit Fehlerinjektion und laufend geprüften Invarianten, ein Prüfer für Linearisierbarkeit, Integrationstests über echte Sockets, ein Smoke-Test mit echten Prozessen und ein Fuzzer für die Decoder der Nachrichten, Log-Einträge und Snapshots.
+- *Tests:* Unit-Tests, eine deterministische Simulation mit Fehlerinjektion und laufend geprüften Invarianten, ein Prüfer für Linearisierbarkeit, Integrationstests über echte Sockets, ein Smoke-Test mit echten Prozessen und ein Fuzzer für die Decoder der Nachrichten, Log-Einträge, Konfigurationen und Snapshots.
 
 === Umfang
 
@@ -105,21 +105,21 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
   table(
     columns: (auto, 1fr, auto),
     table.header[Verzeichnis][Inhalt][Zeilen],
-    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [4396],
-    [`apps/`], [Die Programme `hammurabi-server` und `hammurabi-cli`], [300],
-    [`tests/unit/`], [Unit-Tests: 204 Testfälle], [4977],
-    [`tests/sim/`], [Deterministische Simulation, Invarianten, Linearisierbarkeit: 63 Testfälle], [2918],
-    [`tests/integration/`], [Echte Sockets auf localhost: 16 Testfälle], [684],
-    [`fuzz/`], [libFuzzer für die Decoder der Nachrichten, Log-Einträge und Snapshots], [182],
+    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [4712],
+    [`apps/`], [Die Programme `hammurabi-server` und `hammurabi-cli`], [306],
+    [`tests/unit/`], [Unit-Tests: 220 Testfälle], [5512],
+    [`tests/sim/`], [Deterministische Simulation, Invarianten, Linearisierbarkeit: 63 Testfälle], [2934],
+    [`tests/integration/`], [Echte Sockets auf localhost: 16 Testfälle], [685],
+    [`fuzz/`], [libFuzzer für die Decoder der Nachrichten, Log-Einträge, Konfigurationen und Snapshots], [202],
     [`scripts/`], [`check.sh` (Standardprüfung), `cluster.sh` (Cluster starten), `smoke_test.sh`], [],
     [`docs/`], [`PLAN.md` (Plan und Entscheidungen), `ARCHITECTURE.md`, `TOUR.md`, dieses Handbuch], [],
   ),
   caption: [Aufbau des Repositorys. Die Zeilen zählen Header und Quelltext, Stand Januar 2027.],
 ) <tab-repo>
 
-Der Produktionscode umfasst damit knapp 4700 Zeilen, die Tests sind mit über 8500 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
+Der Produktionscode umfasst damit gut 5000 Zeilen, die Tests sind mit über 9100 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
 
-Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 283 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
+Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 299 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
 
 == Wie dieses Handbuch aufgebaut ist
 
@@ -134,6 +134,7 @@ Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft 
     [#knr(<kap-kern>)–#knr(<kap-netz>)], [Der Code: Raft-Kern, Replica und Formate, Persistenz, Netz und Programme],
     [#knr(<kap-tests>)], [Wie das alles getestet ist],
     [#knr(<kap-snapshots>)], [Snapshots: das Log begrenzen und Snapshots verschicken],
+    [#knr(<kap-mitglieder>)], [Mitglieder: wer zum Cluster gehört, die Konfiguration im Log],
     [#knr(<kap-entscheidungen>)–#knr(<kap-grenzen>)], [Alle Entscheidungen auf einen Blick; Grenzen und Ausblick],
     [#knr(<kap-antworten>)], [Antworten auf die Verständnisfragen der Kapitel],
     [A–B], [Alle Formate byte-genau; Glossar],

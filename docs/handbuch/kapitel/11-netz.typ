@@ -36,7 +36,7 @@ Ein Sendefehler wird nur protokolliert. Für Raft ist er dasselbe wie eine verlo
 
 Der Puffer fasst 65 507 Byte, die größte mögliche UDP-Nutzlast. So schneidet er nie ein Datagramm ab, und eines, das sich nicht dekodieren lässt, ist wirklich kaputt; es wird verworfen. Manche Fehler eines UDP-Sockets betreffen nur ein einzelnes früheres Paket, etwa eine ICMP-Meldung „Port nicht erreichbar“, weil ein anderer Server gerade nicht läuft. Diese überspringt `receive`. Jeder andere Fehler heißt, dass der Socket selbst kaputt ist; er wird geworfen und beendet den Server (@kap-architektur).
 
-Die `receive_loop` des Hosts nimmt nur Datagramme an, die an diesen Knoten gerichtet sind und von der konfigurierten Adresse des Absenders kommen (`from_member`). Das schützt vor Fehlkonfiguration, etwa einem Server aus einem anderen Cluster auf demselben Port, nicht vor Angreifern.
+Die `receive_loop` des Hosts nimmt nur Datagramme an, die an diesen Knoten gerichtet sind und von der Adresse kommen, die die Konfiguration für den Absender nennt (`from_member`). Die Adressen liest der Host aus der Konfiguration des Knotens, nicht von der Kommandozeile (@kap-mitglieder-host). Das schützt vor Fehlkonfiguration, etwa einem Server aus einem anderen Cluster auf demselben Port, nicht vor Angreifern.
 
 == TCP für Clients: Frames
 
@@ -89,7 +89,7 @@ Die Lambda startet die Operation: Sie gibt der Anfrage eine `request_id`, überg
 
 #auszug("src/net/host.cpp", "void host::flush() {")
 
-Der wichtigste Satz dieser Funktion steht in Zeile #zeile(host-cpp, "asio::post(executor_,"): Der Handler wird *gepostet*, nicht aufgerufen. Riefe `flush` ihn direkt auf, liefe die Koroutine des Clients sofort weiter, mitten in der Schleife über `out.responses`. Sie schriebe die Antwort, läse den nächsten Frame und könnte über `async_submit` erneut `flush` aufrufen, während das äußere `flush` noch über `waiting_` läuft. `asio::post` stellt den Handler stattdessen in die Warteschlange des `io_context`; er läuft, nachdem `flush` fertig ist.
+Vor dem Senden gleicht `follow_configuration` die Adressen mit der Konfiguration des Knotens ab (@kap-mitglieder-host); eine Nachricht an einen Server ohne Adresse fällt weg. Der wichtigste Satz dieser Funktion steht in Zeile #zeile(host-cpp, "asio::post(executor_,"): Der Handler wird *gepostet*, nicht aufgerufen. Riefe `flush` ihn direkt auf, liefe die Koroutine des Clients sofort weiter, mitten in der Schleife über `out.responses`. Sie schriebe die Antwort, läse den nächsten Frame und könnte über `async_submit` erneut `flush` aufrufen, während das äußere `flush` noch über `waiting_` läuft. `asio::post` stellt den Handler stattdessen in die Warteschlange des `io_context`; er läuft, nachdem `flush` fertig ist.
 
 #figure(
   sequenz(
@@ -165,14 +165,14 @@ Jeder Versuch läuft als eigene Koroutine, gestartet mit `co_spawn` und dem Toke
 
 == Die Programme
 
-*`hammurabi-server`* startet einen Knoten. Jeder Server bekommt die Liste aller Mitglieder, sich selbst eingeschlossen:
+*`hammurabi-server`* startet einen Knoten. Beim ersten Start eines neuen Clusters bekommt jeder Server mit `--bootstrap` die Liste aller Mitglieder, sich selbst eingeschlossen:
 
 ```sh
-hammurabi-server --id 1 --data-dir run/data/1 \
+hammurabi-server --id 1 --data-dir run/data/1 --bootstrap \
   --node 1=127.0.0.1:7001:8001 --node 2=127.0.0.1:7002:8002 --node 3=127.0.0.1:7003:8003
 ```
 
-Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. `--tick-ms` ändert die Länge eines Ticks (Standard 10). `--snapshot-every` sagt, nach wie vielen angewendeten Einträgen der Server den nächsten Snapshot nimmt (Standard 10~000, 0 heißt nie; @kap-snapshots-server). `--verbose` schaltet Debug-Meldungen ein. `SIGINT` und `SIGTERM` halten den Server geordnet an. Jede Exception aus dem Host, etwa ein Plattenfehler oder ein belegter Port, landet in `main`, wird ausgegeben und beendet den Prozess mit Code 1.
+Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. Die eigene sagt, wo der Server lauscht; die übrigen zählen nur mit `--bootstrap`. Danach gilt die Konfiguration aus dem Datenverzeichnis, und ein Neustart braucht nur noch den eigenen Eintrag (@kap-mitglieder-start). `--tick-ms` ändert die Länge eines Ticks (Standard 10). `--snapshot-every` sagt, nach wie vielen angewendeten Einträgen der Server den nächsten Snapshot nimmt (Standard 10~000, 0 heißt nie; @kap-snapshots-server). `--verbose` schaltet Debug-Meldungen ein. `SIGINT` und `SIGTERM` halten den Server geordnet an. Jede Exception aus dem Host, etwa ein Plattenfehler oder ein belegter Port, landet in `main`, wird ausgegeben und beendet den Prozess mit Code 1.
 
 *`hammurabi-cli`* führt eine Operation aus: `get KEY`, `put KEY VALUE`, `delete KEY` oder `cas KEY NEW` mit `--expect VALUE` oder `--expect-absent`. `--servers` nennt die Client-Adressen (Standard: der Cluster von `cluster.sh`), `--timeout-ms` die Gesamtfrist. Der Exit-Code sagt Skripten, was geschah:
 
@@ -196,11 +196,11 @@ Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. `--tick-ms` �
   table(
     columns: (1.4fr, 3fr),
     table.header[Befehl][Wirkung],
-    [`start N`], [N Knoten; Raft-Ports 7001 …, Client-Ports 8001 …],
+    [`start N`], [N Knoten; Raft-Ports 7001 …, Client-Ports 8001 …; ein neuer Cluster beginnt mit allen N als Mitgliedern (`--bootstrap`)],
     [`stop`], [alle Knoten mit `SIGTERM` anhalten],
     [`status`], [welche Knoten laufen, mit ihren Ports],
     [`kill ID`], [einen Knoten mit `SIGKILL` töten: ein Absturz],
-    [`restart ID`], [ihn mit demselben Datenverzeichnis neu starten],
+    [`restart ID`], [ihn mit demselben Datenverzeichnis neu starten, ohne `--bootstrap`],
     [`servers`], [der Wert für `--servers` von `hammurabi-cli`],
     [`wipe`], [alles anhalten und `run/` löschen, nur für den ganzen Cluster],
   ),

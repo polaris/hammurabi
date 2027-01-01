@@ -163,6 +163,8 @@ Im Code ist die Mehrheit eine einzige Funktion. Der Code von 2019 hatte sie aus 
 
 #auszug("include/hammurabi/raft/node.h", "std::size_t majority() const", zeilen: 1)
 
+Gezählt werden die Server der aktuellen Konfiguration, die stimmberechtigt sind. Woher die Konfiguration kommt und wer nicht mitzählt, erklärt @kap-mitglieder.
+
 == Warum ein Leader
 
 Das bekannteste Konsensverfahren ist Paxos. Es gilt als schwer zu verstehen und noch schwerer vollständig umzusetzen, weil die Literatur vor allem die Einigung auf einen einzigen Wert beschreibt und vieles für ein ganzes Log offenlässt. Raft wurde 2014 ausdrücklich mit dem Ziel entworfen, verständlich zu sein @ongaro2014. Zwei Ideen tragen das:

@@ -1,4 +1,5 @@
 #include "kv_string_makers.h" // IWYU pragma: keep
+#include "raft_test_helpers.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -48,7 +49,16 @@ struct test_cluster {
     std::vector<replica> replicas;
     std::map<request_id, kv::response> responses; // everything any replica answered
     request_id next_id = 1;
-    const std::map<raft::node_id, std::string> addresses{{1, "c1"}, {2, "c2"}, {3, "c3"}};
+    const std::map<raft::node_id, std::string> addresses{{1, "c1"}, {2, "c2"}, {3, "c3"}}; // for clients
+
+    // Voters 1, 2 and 3, with the client addresses that leader hints name.
+    [[nodiscard]] raft::configuration configuration() const {
+        auto config = raft::testing::voters({1, 2, 3});
+        for (auto& m : config.members) {
+            m.client_address = addresses.at(m.id);
+        }
+        return config;
+    }
 
     // Network faults: messages to or from an isolated node, or on a blocked (from, to) link, are dropped.
     std::set<raft::node_id> isolated;
@@ -56,8 +66,8 @@ struct test_cluster {
 
     explicit test_cluster(std::uint64_t snapshot_every = 0) {
         for (raft::node_id id = 1; id <= 3; ++id) {
-            replicas.emplace_back(raft::config{.self = id, .members = {1, 2, 3}, .random_seed = id}, &stores.at(id - 1),
-                                  addresses, snapshot_every);
+            replicas.emplace_back(raft::config{.self = id, .bootstrap = configuration(), .random_seed = id},
+                                  &stores.at(id - 1), snapshot_every);
         }
     }
     test_cluster(const test_cluster&) = delete;
@@ -214,18 +224,18 @@ const kv::response ok{kv::result{.code = kv::status::ok}};
 
 } // namespace
 
-TEST_CASE("constructor rejects client addresses that don't match the members", "[replica]") {
+TEST_CASE("a node that does not know the leader as a member redirects without an address", "[replica][membership]") {
+    // A new node: no bootstrap, so no members. It follows node 1, but the entry that adds it has not arrived yet.
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1, 2, 3}};
+    replica r(raft::config{.self = 4}, &store);
+    r.receive(raft::envelope{.from = 1, .to = 4, .msg = raft::append_entries{.term = 1}});
+    (void)r.take_output();
+    REQUIRE(r.node().leader_hint() == 1);
 
-    const std::map<raft::node_id, std::string> missing{{1, "a"}, {2, "b"}};
-    REQUIRE_THROWS_AS(replica(cfg, &store, missing), std::runtime_error);
-
-    const std::map<raft::node_id, std::string> extra{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}};
-    REQUIRE_THROWS_AS(replica(cfg, &store, extra), std::runtime_error);
-
-    const std::map<raft::node_id, std::string> exact{{1, "a"}, {2, "b"}, {3, "c"}};
-    REQUIRE_NOTHROW(replica(cfg, &store, exact));
+    r.submit(1, kv::request{.op = kv::get{.key = "x"}});
+    const auto out = r.take_output();
+    REQUIRE(out.responses.size() == 1);
+    CHECK(out.responses.front().second == kv::response{kv::not_leader{.leader_address = std::nullopt}});
 }
 
 TEST_CASE("put then get returns the value", "[replica]") {
@@ -280,8 +290,8 @@ TEST_CASE("a single-node cluster answers at the next take_output", "[replica]") 
     // With one node, propose() commits at once; submit() must register the client in pending_ before
     // the next take_output() hands out that entry, or the answer is lost.
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
-    replica r(cfg, &store, {{1, "a"}});
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
+    replica r(cfg, &store);
 
     single_replica_elect(r, cfg);
     const auto startup = r.take_output(); // the leader's committed no-op: nobody waits for it
@@ -327,8 +337,8 @@ TEST_CASE("a request to a follower answers not_leader with the leader's client a
 TEST_CASE("a request at exactly max_payload_bytes is accepted", "[replica]") {
     // Key + value == 1024 bytes: appended to the log and answered with a result.
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
-    replica r(cfg, &store, {{1, "a"}});
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
+    replica r(cfg, &store);
 
     single_replica_elect(r, cfg);
     auto client = single_replica_register(r);
@@ -359,8 +369,8 @@ TEST_CASE("a request over max_payload_bytes answers too_large and adds nothing t
     CAPTURE(op.index()); // not op itself: it would print over 1 KiB
 
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
-    replica r(cfg, &store, {{1, "a"}});
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
+    replica r(cfg, &store);
 
     single_replica_elect(r, cfg);
     auto client = single_replica_register(r);
@@ -380,8 +390,8 @@ TEST_CASE("a request over max_payload_bytes answers too_large and adds nothing t
 TEST_CASE("raft's command_too_large answers too_large", "[replica]") {
     // A small max_append_bytes makes propose() reject a command that is well under the replica's 1 KiB limit.
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}, .max_append_bytes = 100};
-    replica r(cfg, &store, {{1, "a"}});
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1}), .max_append_bytes = 100};
+    replica r(cfg, &store);
 
     single_replica_elect(r, cfg);
     auto client = single_replica_register(r);
@@ -515,8 +525,8 @@ TEST_CASE("a request that breaks the session rules answers malformed and adds no
     CAPTURE(req);
 
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
-    replica r(cfg, &store, {{1, "a"}});
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
+    replica r(cfg, &store);
     single_replica_elect(r, cfg);
     REQUIRE(single_replica_register(r).id == 2); // so client id 2 above exists
     const auto log_before = r.node().log().size();
@@ -591,8 +601,8 @@ TEST_CASE("a get waiting for its confirmation answers not_leader when the leader
 
 TEST_CASE("a single-node cluster answers a get at the next take_output", "[replica][read_index]") {
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
-    replica r(cfg, &store, {{1, "a"}});
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
+    replica r(cfg, &store);
     single_replica_elect(r, cfg);
     (void)r.take_output();
     auto client = single_replica_register(r);
@@ -646,8 +656,8 @@ TEST_CASE("an unknown client id answers session_expired on every node and execut
 
 TEST_CASE("a replica takes a snapshot every snapshot_every applied entries", "[replica][snapshot]") {
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
-    replica r(cfg, &store, {{1, "a"}}, 3);
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
+    replica r(cfg, &store, 3);
 
     single_replica_elect(r, cfg);
     (void)r.take_output();                    // index 1: the leader's no-op
@@ -672,8 +682,8 @@ TEST_CASE("a replica takes a snapshot every snapshot_every applied entries", "[r
 
 TEST_CASE("with snapshot_every 0 a replica never takes a snapshot", "[replica][snapshot]") {
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
-    replica r(cfg, &store, {{1, "a"}});
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
+    replica r(cfg, &store);
 
     single_replica_elect(r, cfg);
     (void)r.take_output();
@@ -688,10 +698,10 @@ TEST_CASE("with snapshot_every 0 a replica never takes a snapshot", "[replica][s
 
 TEST_CASE("a restarted replica starts from its snapshot and replays the entries after it", "[replica][snapshot]") {
     raft::memory_storage store;
-    const raft::config cfg{.self = 1, .members = {1}};
+    const raft::config cfg{.self = 1, .bootstrap = raft::testing::voters({1})};
     kv::state_machine before;
     {
-        replica r(cfg, &store, {{1, "a"}}, 3);
+        replica r(cfg, &store, 3);
         single_replica_elect(r, cfg);
         (void)r.take_output();
         auto client = single_replica_register(r);
@@ -703,7 +713,7 @@ TEST_CASE("a restarted replica starts from its snapshot and replays the entries 
         before = r.machine();
     } // the replica is gone, its storage stays
 
-    replica restarted(cfg, &store, {{1, "a"}}, 3);
+    replica restarted(cfg, &store, 3);
     CHECK(restarted.take_output().restored == 3); // the first output hands over the snapshot
     CHECK(restarted.machine().read(kv::get{.key = "x"}) == kv::result{.code = kv::status::ok, .value = "1"});
     // Index 4 is in the log, but the restarted node does not know yet that it is committed.
@@ -718,7 +728,7 @@ TEST_CASE("a snapshot that is not a valid state throws", "[replica][snapshot]") 
     // Only state_machine::snapshot() writes these bytes, so this is corruption, like a log entry that is not a command.
     raft::memory_storage store{raft::persistent_state{
         .hard = {.term = 1}, .snap = {.last_index = 5, .last_term = 1, .data = {std::byte{0xFF}}}}};
-    replica r(raft::config{.self = 1, .members = {1}}, &store, {{1, "a"}});
+    replica r(raft::config{.self = 1, .bootstrap = raft::testing::voters({1})}, &store);
     CHECK_THROWS_AS(r.take_output(), std::runtime_error);
 }
 

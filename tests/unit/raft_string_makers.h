@@ -64,4 +64,8 @@ template<>
 struct Catch::StringMaker<hammurabi::raft::snapshot>
 : hammurabi::raft::testing::formatter_string_maker<hammurabi::raft::snapshot> {};
 
+template<>
+struct Catch::StringMaker<hammurabi::raft::configuration>
+: hammurabi::raft::testing::formatter_string_maker<hammurabi::raft::configuration> {};
+
 #endif // HAMMURABI_TESTS_RAFT_STRING_MAKERS_H

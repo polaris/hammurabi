@@ -5,6 +5,7 @@
 #include <hammurabi/raft/codec.h>
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/node.h>
+#include <hammurabi/raft/types.h>
 #include <hammurabi/wire/codec.h>
 
 #include <algorithm>
@@ -18,22 +19,48 @@
 
 namespace {
 
+// Two voters and a learner; one of them with an IPv6 address. The core never parses the addresses.
+hammurabi::raft::configuration sample_configuration() {
+    using namespace hammurabi::raft;
+    return configuration{
+        .members = {
+            member{.id = 1, .raft_address = "10.0.0.1:7001", .client_address = "10.0.0.1:8001"},
+            member{.id = 2, .raft_address = "10.0.0.2:7002", .client_address = "10.0.0.2:8002"},
+            member{.id = 4, .raft_address = "[::1]:7004", .client_address = "[::1]:8004", .voter = false},
+        }};
+}
+
+// A configuration as the codec writes it, but with the given ids in the given order.
+std::vector<std::byte> configuration_with_ids(const std::vector<std::uint32_t>& ids) {
+    hammurabi::wire::writer w;
+    w.u32(static_cast<std::uint32_t>(ids.size()));
+    for (const auto id : ids) {
+        w.u32(id);
+        w.string("127.0.0.1:7000");
+        w.string("127.0.0.1:8000");
+        w.boolean(true);
+    }
+    return std::move(w).take();
+}
+
 // One envelope per message kind, with entries and data so truncation also cuts inside nested fields.
 std::vector<hammurabi::raft::envelope> sample_envelopes() {
     using namespace hammurabi::raft;
     return {
         envelope{.from = 1, .to = 2, .msg = request_vote{.term = 3, .last_log_index = 4, .last_log_term = 5}},
         envelope{.from = 1, .to = 2, .msg = request_vote_reply{.term = 3, .granted = true}},
-        envelope{.from = 1,
-                 .to = 2,
-                 .msg = append_entries{.term = 3,
-                                       .prev_log_index = 4,
-                                       .prev_log_term = 5,
-                                       .entries = {{.term = 3, .kind = entry_kind::noop},
-                                                   {.term = 3,
-                                                    .kind = entry_kind::command,
-                                                    .data = {std::byte{0xff}, std::byte{0x01}}}},
-                                       .leader_commit = 6}},
+        envelope{
+            .from = 1,
+            .to = 2,
+            .msg =
+                append_entries{
+                    .term = 3,
+                    .prev_log_index = 4,
+                    .prev_log_term = 5,
+                    .entries = {{.term = 3, .kind = entry_kind::noop},
+                                {.term = 3, .kind = entry_kind::command, .data = {std::byte{0xff}, std::byte{0x01}}},
+                                {.term = 3, .kind = entry_kind::configuration, .data = encode(sample_configuration())}},
+                    .leader_commit = 6}},
         envelope{.from = 1,
                  .to = 2,
                  .msg = append_entries_reply{.term = 3, .success = true, .match_index = 4, .last_log_index = 5}},
@@ -198,7 +225,7 @@ TEST_CASE("encoded size matches the bytes an entry adds to a datagram", "[raft][
 TEST_CASE("decode entry with unknown kind", "[raft][codec]") {
     using namespace hammurabi::raft;
 
-    const auto kind = GENERATE(as<std::uint8_t>{}, 0, 3, 255);
+    const auto kind = GENERATE(as<std::uint8_t>{}, 0, 4, 255);
     CAPTURE(static_cast<int>(kind));
 
     auto datagram =
@@ -254,4 +281,78 @@ TEST_CASE("a single log entry round-trips, in the layout it has inside AppendEnt
     auto longer = bytes;
     longer.push_back(std::byte{0});
     CHECK(decode_log_entry(longer) == std::unexpected{hammurabi::wire::decode_error::trailing_bytes});
+}
+
+TEST_CASE("a configuration round-trips, with learners, and empty", "[raft][codec][membership]") {
+    using namespace hammurabi::raft;
+
+    const auto config = GENERATE(sample_configuration(), configuration{});
+    const auto bytes = encode(config);
+    CHECK(decode_configuration(bytes) == config);
+
+    for (std::size_t n = 0; n < bytes.size(); ++n) {
+        CAPTURE(n);
+        CHECK(decode_configuration(std::span{bytes}.first(n)) ==
+              std::unexpected{hammurabi::wire::decode_error::truncated});
+    }
+    auto longer = bytes;
+    longer.push_back(std::byte{0});
+    CHECK(decode_configuration(longer) == std::unexpected{hammurabi::wire::decode_error::trailing_bytes});
+}
+
+TEST_CASE("a configuration lists ascending ids, each once, none of them 0", "[raft][codec][membership]") {
+    using namespace hammurabi::raft;
+
+    CHECK(decode_configuration(configuration_with_ids({1, 2, 5})).has_value());
+    const auto ids = GENERATE(std::vector<std::uint32_t>{2, 1}, std::vector<std::uint32_t>{1, 3, 3},
+                              std::vector<std::uint32_t>{0, 1});
+    CAPTURE(ids);
+    CHECK(decode_configuration(configuration_with_ids(ids)) ==
+          std::unexpected{hammurabi::wire::decode_error::invalid_value});
+}
+
+TEST_CASE("decode a member count larger than the bytes", "[raft][codec][membership]") {
+    using namespace hammurabi::raft;
+
+    // Without the guard in read_configuration this would reserve memory for 4 billion members.
+    auto bytes = configuration_with_ids({1});
+    std::ranges::fill(std::span{bytes}.first(4), std::byte{0xff});
+    CHECK(decode_configuration(bytes) == std::unexpected{hammurabi::wire::decode_error::truncated});
+}
+
+TEST_CASE("a configuration entry must hold a configuration", "[raft][codec][membership]") {
+    using namespace hammurabi::raft;
+
+    // A node uses a configuration entry as soon as it has it: the decoder keeps out what it could not read.
+    const auto data = GENERATE(std::vector<std::byte>{}, configuration_with_ids({2, 1}));
+    const log_entry entry{.term = 3, .kind = entry_kind::configuration, .data = data};
+    CHECK(decode_log_entry(encode(entry)) == std::unexpected{hammurabi::wire::decode_error::invalid_value});
+    const auto result = decode_envelope(encode(envelope{.msg = append_entries{.term = 3, .entries = {entry}}}));
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == hammurabi::wire::decode_error::invalid_value);
+}
+
+TEST_CASE("a snapshot's payload is its configuration, then its state", "[raft][codec][membership]") {
+    using namespace hammurabi::raft;
+
+    const auto config = sample_configuration();
+    const auto state = GENERATE(std::vector<std::byte>{}, std::vector<std::byte>{std::byte{0}, std::byte{0xff}});
+    auto payload = encode(config);
+    payload.insert(payload.end(), state.begin(), state.end());
+
+    const auto decoded = decode_snapshot_payload(payload);
+    REQUIRE(decoded.has_value());
+    CHECK(decoded->config == config);
+    CHECK(std::ranges::equal(decoded->state, state));
+
+    // Whatever follows the configuration is state, so only a cut configuration is an error.
+    const auto config_size = payload.size() - state.size();
+    for (std::size_t n = 0; n < config_size; ++n) {
+        CAPTURE(n);
+        const auto cut = decode_snapshot_payload(std::span{payload}.first(n));
+        REQUIRE_FALSE(cut.has_value());
+        CHECK(cut.error() == hammurabi::wire::decode_error::truncated);
+    }
+    CHECK(decode_snapshot_payload(configuration_with_ids({1, 1})).error() ==
+          hammurabi::wire::decode_error::invalid_value);
 }

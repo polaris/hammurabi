@@ -3,6 +3,7 @@
 # Works with bash 3.2 (the one macOS ships), so: no associative arrays, no mapfile.
 #
 #   scripts/cluster.sh start N      N nodes; raft ports 7001…, client ports 8001…; data in run/data/<id>
+#                                   (a new cluster starts with all N as members: --bootstrap)
 #   scripts/cluster.sh stop         stop all nodes (SIGTERM)
 #   scripts/cluster.sh status       which nodes run, and their ports
 #   scripts/cluster.sh kill ID      kill one node with SIGKILL (a crash)
@@ -30,7 +31,7 @@ die() {
 }
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -60,6 +61,8 @@ is_running() {
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= | grep -q hammurabi-server
 }
 
+# Starts node $1. With --bootstrap as $2, the nodes of the cluster become its first configuration; a server whose
+# data directory holds a configuration already keeps that one.
 start_node() {
     local id="$1" size i
     size="$(cluster_size)"
@@ -68,6 +71,9 @@ start_node() {
     for ((i = 1; i <= size; i++)); do
         args+=(--node "$i=127.0.0.1:$((raft_base + i)):$((client_base + i))")
     done
+    if [ "${2:-}" = --bootstrap ]; then
+        args+=(--bootstrap)
+    fi
     if [ -n "${HAMMURABI_SNAPSHOT_EVERY:-}" ]; then
         args+=(--snapshot-every "$HAMMURABI_SNAPSHOT_EVERY")
     fi
@@ -110,7 +116,7 @@ cmd_start() {
     mkdir -p "$run_dir"
     echo "$size" >"$run_dir/size"
     for ((i = 1; i <= size; i++)); do
-        start_node "$i"
+        start_node "$i" --bootstrap
     done
     sleep 0.3
     cmd_status

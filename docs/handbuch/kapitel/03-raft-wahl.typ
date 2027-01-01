@@ -129,7 +129,7 @@ Ein Follower erwartet regelmäßig Nachrichten vom Leader. Hört er eine *Electi
 + Er erhöht seinen Term um eins.
 + Er stimmt für sich selbst.
 + Er schreibt Term und Stimme auf die Platte.
-+ Er schickt jedem anderen Server ein RequestVote mit seinem neuen Term und der Position seines letzten Log-Eintrags.
++ Er schickt jedem anderen stimmberechtigten Server seiner Konfiguration ein RequestVote mit seinem neuen Term und der Position seines letzten Log-Eintrags (wer stimmberechtigt ist, zeigt @kap-mitglieder-zaehlen).
 
 #auszug("src/raft/node.cpp", "void node::become_candidate() {")
 
@@ -188,7 +188,7 @@ Die zweite Regel ist der Schlüssel zur Sicherheit von Raft: Sie verhindert, das
 
 Wer eine Stimme gibt, stellt seinen Election Timer zurück (Zeile #zeile("src/raft/node.cpp", "reset_election_timer();", nach: "void node::handle(node_id from, const request_vote& m) {")). Sonst könnte er kurz nach der Stimmabgabe selbst eine Wahl beginnen und dem Candidate, den er gerade gewählt hat, in die Quere kommen.
 
-Der Candidate zählt die Stimmen in einem `std::set`. Eine doppelt zugestellte Antwort fügt denselben Absender noch einmal ein und zählt deshalb nicht doppelt; der Code von 2019 hatte hier einen Zähler und zählte Duplikate mit. Antworten aus alten Terms kommen gar nicht erst an, das hat `receive` erledigt:
+Der Candidate sammelt die Stimmen in einem `std::set`. Eine doppelt zugestellte Antwort fügt denselben Absender noch einmal ein und zählt deshalb nicht doppelt; der Code von 2019 hatte hier einen Zähler und zählte Duplikate mit. Antworten aus alten Terms kommen gar nicht erst an, das hat `receive` erledigt. Für den Sieg zählen nur die Stimmen von Votern der Konfiguration; eine Stimme von einem Learner oder von einem Fremden bleibt in der Menge, bringt aber nichts:
 
 #auszug("src/raft/node.cpp", "void node::handle(node_id from, const request_vote_reply& m) {")
 
@@ -232,7 +232,7 @@ Beginnen mehrere Follower gleichzeitig eine Wahl, teilen sich die Stimmen: Jeder
   caption: [Zufällige Timeouts nach dem Ausfall eines Leaders. Der Timer von S1 läuft zuerst ab. Seine RequestVotes erreichen S2 und S3, lange bevor deren Timer ablaufen; beide geben ihm ihre Stimme und stellen ihre Timer neu.],
 ) <abb-timeouts>
 
-In hammurabi zählt der Knoten keine Millisekunden, sondern *Ticks*. Der Server ruft `tick()` alle 10 ms auf, die Simulation, wann immer sie will. Die Standardwerte stehen in der Konfiguration:
+In hammurabi zählt der Knoten keine Millisekunden, sondern *Ticks*. Der Server ruft `tick()` alle 10 ms auf, die Simulation, wann immer sie will. Die Standardwerte stehen in `raft::config`, den Einstellungen des Knotens (`bootstrap` gehört zu @kap-mitglieder-start):
 
 #auszug("include/hammurabi/raft/node.h", "struct config {")
 
@@ -253,7 +253,7 @@ Der Zufallsgenerator ist ein `std::mt19937_64` mit dem Startwert aus der Konfigu
 
 == Heartbeats und die Zeitbedingung
 
-Ein Leader schickt alle `heartbeat_interval_ticks` jedem Follower ein AppendEntries, auch wenn es nichts Neues gibt. Jedes gültige AppendEntries stellt beim Follower den Election Timer zurück, solange der Leader also lebt und erreichbar ist, beginnt niemand eine Wahl. Ein Leader selbst hat keinen Election Timer:
+Ein Leader schickt alle `heartbeat_interval_ticks` jedem Follower ein AppendEntries, auch wenn es nichts Neues gibt. Jedes gültige AppendEntries stellt beim Follower den Election Timer zurück, solange der Leader also lebt und erreichbar ist, beginnt niemand eine Wahl. Ein Leader selbst hat keinen Election Timer. Und wer nicht stimmberechtigt ist, ein Learner oder ein Server ohne Konfiguration, stellt seinen Timer nur zurück und wartet:
 
 #auszug("src/raft/node.cpp", "void node::tick() {")
 

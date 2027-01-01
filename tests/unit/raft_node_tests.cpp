@@ -40,7 +40,7 @@ request_vote_reply ask_for_vote(node& n, const envelope& request) {
 // Makes node 1 leader over the given log and lets node 2 reject, so that the leader goes back to index 1.
 // Returns the entries of the append_entries it answers with: the first batch of the log.
 std::vector<log_entry> first_batch(const std::vector<log_entry>& log) {
-    memory_storage store{persistent_state{.hard = {.term = 1}, .log = log}};
+    memory_storage store{persistent_state{.hard = {.term = 1}, .snap = bootstrapped({1, 2, 3}), .log = log}};
     node n{make_config(1, {1, 2, 3}), &store};
     elect(n);
     const auto out =
@@ -96,7 +96,7 @@ TEST_CASE("memory_storage truncates from a 1-based index", "[storage]") {
 }
 
 TEST_CASE("constructor loads state from storage", "[election]") {
-    memory_storage store{persistent_state{.hard = {.term = 5}}};
+    memory_storage store{persistent_state{.hard = {.term = 5}, .snap = bootstrapped({1})}};
     node n{make_config(1, {1}), &store};
 
     ticks_until_election(n);
@@ -180,7 +180,8 @@ TEST_CASE("timeout is random but reproducible", "[election]") {
 }
 
 TEST_CASE("already voted another node -> refused", "[election]") {
-    memory_storage store{persistent_state{.hard = hard_state{.term = 42, .voted_for = 2}}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 42, .voted_for = 2}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
 
     const auto reply = ask_for_vote(n, envelope{.from = 3, .to = 1, .msg = request_vote{.term = 42}});
@@ -191,7 +192,8 @@ TEST_CASE("already voted another node -> refused", "[election]") {
 
 TEST_CASE("same node asks again -> granted", "[election]") {
     // The candidate's first reply got lost, so it asks again.
-    memory_storage store{persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
     const envelope request{.from = 2, .to = 1, .msg = request_vote{.term = 42}};
 
@@ -205,7 +207,8 @@ TEST_CASE("same node asks again -> granted", "[election]") {
 }
 
 TEST_CASE("older term -> refused, and the reply carries our term", "[election]") {
-    memory_storage store{persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
 
     const auto reply = ask_for_vote(n, envelope{.from = 2, .to = 1, .msg = request_vote{.term = 41}});
@@ -216,7 +219,8 @@ TEST_CASE("older term -> refused, and the reply carries our term", "[election]")
 
 TEST_CASE("candidate refuses another candidate in the same term", "[election]") {
     // No special case per role: a candidate already voted for itself, so can_vote is false for everyone else.
-    memory_storage store{persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
 
     ticks_until_election(n);
@@ -233,7 +237,8 @@ TEST_CASE("candidate refuses another candidate in the same term", "[election]") 
 }
 
 TEST_CASE("newer term -> becomes follower and grants", "[election]") {
-    memory_storage store{persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
 
     ticks_until_election(n);
@@ -248,7 +253,8 @@ TEST_CASE("newer term -> becomes follower and grants", "[election]") {
 }
 
 TEST_CASE("after granting -> load() shows voted_for saved", "[election]") {
-    memory_storage store{persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 42, .voted_for = std::nullopt}, .snap = bootstrapped({1, 2, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
 
     n.receive(envelope{.from = 2, .to = 1, .msg = request_vote{.term = 43}});
@@ -279,6 +285,7 @@ TEST_CASE("vote only for a candidate whose log is at least as up to date", "[ele
     // Our last entry is (term 3, index 7).
     memory_storage store{persistent_state{
         .hard = hard_state{.term = 3, .voted_for = std::nullopt},
+        .snap = bootstrapped({1, 2, 3}),
         .log = {entry(1), entry(1), entry(1), entry(2), entry(2), entry(2), entry(3)},
     }};
     node n{make_config(1, {1, 2, 3}), &store};
@@ -297,7 +304,7 @@ TEST_CASE("vote only for a candidate whose log is at least as up to date", "[ele
 }
 
 TEST_CASE("leader refuses append_entries from an older term", "[election]") {
-    memory_storage store{persistent_state{.hard = hard_state{.term = 5}, .log = {}}};
+    memory_storage store{persistent_state{.hard = hard_state{.term = 5}, .snap = bootstrapped({1}), .log = {}}};
     node n{make_config(1, {1}), &store};
 
     ticks_until_election(n);
@@ -416,7 +423,7 @@ TEST_CASE("follower replicates leader's log", "[replication]") {
 }
 
 TEST_CASE("follower commits only as far as it has verified", "[replication]") {
-    memory_storage store{persistent_state{.log = log_of({1, 1, 1, 2, 2, 2})}};
+    memory_storage store{persistent_state{.snap = bootstrapped({1, 2, 3}), .log = log_of({1, 1, 1, 2, 2, 2})}};
     node n{make_config(1, {1, 2, 3}, 42), &store};
     n.receive(
         envelope{.from = 2,
@@ -471,7 +478,7 @@ TEST_CASE("follower accepts append_entries only if it has the entry at prev_log_
     }));
     INFO(r.why);
 
-    memory_storage store{persistent_state{.log = r.log}};
+    memory_storage store{persistent_state{.snap = bootstrapped({1, 2, 3}), .log = r.log}};
     node n{make_config(1, {1, 2, 3}, 42), &store};
     n.receive(envelope{.from = 2,
                        .to = n.id(),
@@ -515,7 +522,7 @@ TEST_CASE("follower ends up with the leader's log once prev_log_index matches (F
     }));
     INFO(r.why);
 
-    memory_storage store{persistent_state{.log = r.log}};
+    memory_storage store{persistent_state{.snap = bootstrapped({1, 2, 3}), .log = r.log}};
     node n{make_config(1, {1, 2, 3}, 42), &store};
     n.receive(envelope{.from = 2, .to = n.id(), .msg = r.request});
 
@@ -525,7 +532,8 @@ TEST_CASE("follower ends up with the leader's log once prev_log_index matches (F
 
 TEST_CASE("a late, older append_entries does not truncate matching entries", "[replication]") {
     // M2 (entries 10–11) arrived first; now the older M1 (entry 10 only) arrives.
-    memory_storage store{persistent_state{.log = log_of({1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 8})}};
+    memory_storage store{
+        persistent_state{.snap = bootstrapped({1, 2, 3}), .log = log_of({1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 8})}};
     node n{make_config(1, {1, 2, 3}), &store};
     n.receive(
         envelope{.from = 2,
@@ -625,14 +633,17 @@ TEST_CASE("a leader brings lagging and conflicting followers up to date in one h
     const auto log = log_of({1, 1, 2, 2, 5, 5, 5});
     memory_storage store1{persistent_state{
         .hard = hard_state{.term = 6},
+        .snap = bootstrapped({1, 2, 3}),
         .log = log,
     }};
     memory_storage store2{persistent_state{
         .hard = hard_state{.term = 3},
+        .snap = bootstrapped({1, 2, 3}),
         .log = log_of({1, 1, 2, 2, 3}),
     }};
     memory_storage store3{persistent_state{
         .hard = hard_state{.term = 4},
+        .snap = bootstrapped({1, 2, 3}),
         .log = log_of({1, 1, 2, 2, 3, 4}),
     }};
     std::vector<node> nodes = {
@@ -659,7 +670,8 @@ TEST_CASE("a leader brings lagging and conflicting followers up to date in one h
 }
 
 TEST_CASE("after a rejection, the leader jumps back to just past the follower's last entry", "[replication]") {
-    memory_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 2, 2, 3, 3, 3, 3})}};
+    memory_storage store{
+        persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3}), .log = log_of({1, 2, 2, 3, 3, 3, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
     elect(n);
 
@@ -682,7 +694,8 @@ TEST_CASE("after a rejection, the leader jumps back to just past the follower's 
 }
 
 TEST_CASE("duplicated and reordered replies leave next_index/match_index correct", "[replication]") {
-    memory_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 2, 2, 3, 3, 3, 3})}};
+    memory_storage store{
+        persistent_state{.hard = {.term = 3}, .snap = bootstrapped({1, 2, 3}), .log = log_of({1, 2, 2, 3, 3, 3, 3})}};
     node n{make_config(1, {1, 2, 3}), &store};
     elect(n);
 
@@ -757,7 +770,8 @@ TEST_CASE("1-node cluster commits immediately", "[replication]") {
 // Figure 8: prepare the logs of situation 3 with memory_storage. Assert that index 2 does not become committed while
 // only term-2 entries are on the majority, and that it does once the term-4 no-op is.
 TEST_CASE("figure 8, situation 3", "[replication]") {
-    memory_storage store{persistent_state{.hard = hard_state{.term = 3}, .log = log_of({1, 2})}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 3}, .snap = bootstrapped({1, 2, 3, 4, 5}), .log = log_of({1, 2})}};
     node S1{make_config(1, {1, 2, 3, 4, 5}), &store};
 
     REQUIRE(ticks_until_election(S1) != -1);
@@ -843,7 +857,8 @@ TEST_CASE("a proposal on a 3-node cluster is committed on all nodes and appears 
 }
 
 TEST_CASE("unknown sender does not change commit index and nothing is sent", "[replication]") {
-    memory_storage store{persistent_state{.hard = hard_state{.term = 3}, .log = log_of({1, 2})}};
+    memory_storage store{
+        persistent_state{.hard = hard_state{.term = 3}, .snap = bootstrapped({1, 2, 3}), .log = log_of({1, 2})}};
     node n{make_config(1, {1, 2, 3}), &store};
     elect(n); // log is now {1, 2, noop(4)}
 
@@ -933,7 +948,7 @@ TEST_CASE("propose rejects a command whose entry would exceed max_append_bytes",
 
 TEST_CASE("a success reply sends the next batch, any other reply sends nothing", "[replication]") {
     auto log = commands(10, 200); // 213 bytes per entry: 6 fit in a batch
-    memory_storage store{persistent_state{.hard = {.term = 1}, .log = log}};
+    memory_storage store{persistent_state{.hard = {.term = 1}, .snap = bootstrapped({1, 2, 3}), .log = log}};
     node n{make_config(1, {1, 2, 3}), &store};
     elect(n);
     log.push_back(noop_entry(n.current_term())); // index 11

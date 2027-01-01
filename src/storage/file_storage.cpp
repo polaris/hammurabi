@@ -32,8 +32,8 @@ constexpr std::size_t crc_size = 4;
 constexpr std::uint32_t hard_state_magic = 0x484D4853; // "HMHS": hammurabi hard state
 constexpr std::uint8_t hard_state_version = 1;
 constexpr std::uint32_t snapshot_magic = 0x484D534E; // "HMSN": hammurabi snapshot
-constexpr std::uint8_t snapshot_version = 1;
-constexpr std::uint32_t log_magic = 0x484D4C47; // "HMLG": hammurabi log
+constexpr std::uint8_t snapshot_version = 2;         // 2: with the configuration (step 11.1)
+constexpr std::uint32_t log_magic = 0x484D4C47;      // "HMLG": hammurabi log
 constexpr std::uint8_t log_version = 1;
 
 constexpr std::size_t snapshot_header_size = 4 + 1 + 8 + 8;   // magic, version, last index, last term
@@ -89,8 +89,8 @@ std::optional<raft::hard_state> decode_hard_state(std::span<const std::byte> byt
     return raft::hard_state{.term = term, .voted_for = has_vote ? std::optional{vote} : std::nullopt};
 }
 
-// [magic u32][version u8][last index u64][last term u64][data][crc32 u32 of everything before it]
-// The data are all the bytes between the last term and the CRC.
+// [magic u32][version u8][last index u64][last term u64][configuration][data][crc32 u32 of everything before it]
+// The configuration is encoded as in a configuration entry; the data are all the bytes between it and the CRC.
 std::vector<std::byte> encode_snapshot(const raft::snapshot& s) {
     wire::writer w;
     w.u32(snapshot_magic);
@@ -98,6 +98,8 @@ std::vector<std::byte> encode_snapshot(const raft::snapshot& s) {
     w.u64(s.last_index);
     w.u64(s.last_term);
     auto bytes = std::move(w).take();
+    const auto config = raft::encode(s.config);
+    bytes.insert(bytes.end(), config.begin(), config.end());
     bytes.insert(bytes.end(), s.data.begin(), s.data.end());
     return with_crc(std::move(bytes));
 }
@@ -112,11 +114,18 @@ std::optional<raft::snapshot> decode_snapshot(std::span<const std::byte> bytes) 
     const auto version = r.u8();
     const auto last_index = r.u64();
     const auto last_term = r.u64();
-    if (!r.finish() || magic != snapshot_magic || version != snapshot_version || last_index == 0) {
+    // Index 0 is the initial configuration (section 5.14): there is no entry before it, so no term either.
+    if (!r.finish() || magic != snapshot_magic || version != snapshot_version || (last_index == 0 && last_term != 0)) {
         return std::nullopt;
     }
-    const auto data = body->subspan(snapshot_header_size);
-    return raft::snapshot{.last_index = last_index, .last_term = last_term, .data = {data.begin(), data.end()}};
+    const auto payload = raft::decode_snapshot_payload(body->subspan(snapshot_header_size));
+    if (!payload) {
+        return std::nullopt;
+    }
+    return raft::snapshot{.last_index = last_index,
+                          .last_term = last_term,
+                          .config = payload->config,
+                          .data = {payload->state.begin(), payload->state.end()}};
 }
 
 // [magic u32][version u8][first index u64][crc32 u32 of everything before it]

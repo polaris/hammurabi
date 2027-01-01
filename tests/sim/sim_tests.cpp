@@ -941,10 +941,11 @@ TEST_CASE("persistence: a node that forgets its vote lets two leaders win the sa
 
     const std::vector<node_id> members{1, 2, 3}; // A, B, C
     const auto config_for = [&members](node_id self) {
-        return config{.self = self, .members = members, .random_seed = self};
+        return config{.self = self, .bootstrap = hammurabi::sim::voters(members), .random_seed = self};
     };
     // All three are in term 4, so the next election is in term 5.
-    const persistent_state term_4{.hard = {.term = 4, .voted_for = std::nullopt}, .log = {}};
+    const persistent_state term_4{
+        .hard = {.term = 4, .voted_for = std::nullopt}, .snap = {.config = hammurabi::sim::voters(members)}, .log = {}};
     memory_storage a_disk{term_4};
     memory_storage b_disk{term_4};
     memory_storage c_disk{term_4};

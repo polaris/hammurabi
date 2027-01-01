@@ -42,22 +42,24 @@ Drei Gewohnheiten ziehen sich durch den ganzen Code:
     columns: (1.3fr, 0.9fr, 3fr),
     table.header[Feld][Art][Bedeutung],
     [`hard_`], [persistent], [aktueller Term und Stimme; geschrieben über `save_hard_state`],
-    [`snapshot_`], [persistent], [der Snapshot: Index, Term und Bytes; geschrieben über `save_snapshot` (@kap-snapshots)],
-    [`snapshot_crc_`], [flüchtig], [CRC-32 der Bytes des Snapshots; geht mit jedem Stück hinaus (@kap-snapshots-senden)],
+    [`snapshot_`], [persistent], [der Snapshot: Index, Term, Konfiguration und Bytes; geschrieben über `save_snapshot` (@kap-snapshots)],
+    [`snapshot_config_`], [flüchtig], [die Konfiguration des Snapshots, kodiert; InstallSnapshot schickt sie vor dem Zustand (@kap-mitglieder-snapshots)],
+    [`snapshot_crc_`], [flüchtig], [CRC-32 dieser Nutzlast, Konfiguration und Zustand; geht mit jedem Stück hinaus (@kap-snapshots-senden)],
     [`log_`], [persistent], [die Einträge nach dem Snapshot; Eintrag _i_ an `log_[i - s - 1]`, _s_ der Index des Snapshots; geschrieben über `append` und `truncate`],
+    [`configuration_`, `configuration_index_`], [flüchtig], [die aktuelle Konfiguration und der Index, aus dem sie stammt; abgeleitet aus Log und Snapshot (@kap-mitglieder-kern)],
     [`commit_index_`], [flüchtig], [höchster bekannter committeter Index; wächst nur],
     [`handed_out_`], [flüchtig], [bis wohin `take_output` Einträge herausgegeben hat; im Papier `lastApplied`],
     [`incoming_`], [flüchtig], [die bisher gesammelten Stücke eines Snapshots vom Leader; übersteht einen Wechsel des Terms],
     [`role_`], [flüchtig], [Follower, Candidate oder Leader, jeweils mit eigenen Daten (@kap-wahl)],
     [`election_elapsed_`, `election_timeout_`], [flüchtig], [Ticks seit dem letzten Lebenszeichen und die gezogene Timeout],
     [`heartbeat_elapsed_`], [flüchtig], [Ticks seit dem letzten Heartbeat des Leaders],
-    [`rng_`], [flüchtig], [`std::mt19937_64`, Seed aus der Konfiguration],
+    [`rng_`], [flüchtig], [`std::mt19937_64`, Seed aus den Einstellungen (`cfg_`)],
     [`out_`], [flüchtig], [gesammelte Ausgabe bis zum nächsten `take_output`],
   ),
   caption: [Was ein Knoten im Speicher hält. Persistent ist nur, was Raft verlangt (@kap-sicherheit); alles andere baut ein Neustart neu auf.],
 ) <tab-knoten-zustand>
 
-Der Konstruktor lädt den persistenten Zustand und zieht die erste Election Timeout. Jeder Knoten beginnt als Follower, ohne bekannten Leader. Gibt es einen Snapshot, beginnen `commit_index_` und `handed_out_` bei seinem Index, und der Snapshot wartet in `out_` auf das erste `take_output` (@kap-snapshots-kern):
+Der Konstruktor lädt den persistenten Zustand und zieht die erste Election Timeout. Ist der Speicher völlig leer und hat der Knoten eine Bootstrap-Konfiguration, schreibt er sie zuerst als Snapshot bei Index 0 (@kap-mitglieder-start); dann sucht er seine aktuelle Konfiguration. Jeder Knoten beginnt als Follower, ohne bekannten Leader. Gibt es einen Snapshot, beginnen `commit_index_` und `handed_out_` bei seinem Index, und der Snapshot wartet in `out_` auf das erste `take_output` (@kap-snapshots-kern):
 
 #auszug("src/raft/node.cpp", "node::node(config cfg, storage* store)")
 
@@ -76,7 +78,8 @@ Jede öffentliche Eingabe läuft vollständig durch, ohne zu warten: Sie liest u
     [`handle(request_vote_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const request_vote_reply& m) {")], [Stimme zählen], [#knr(<kap-wahl>)],
     [`handle(append_entries)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries& m) {")], [Konsistenzprüfung, anhängen, Commit übernehmen], [#knr(<kap-log>)],
     [`handle(install_snapshot)`, `has_entry`, `install`], [#zeile(node-cpp, "void node::handle(node_id from, const install_snapshot& m) {")–#ende(node-cpp, "void node::install(snapshot s) {")], [Stücke sammeln und prüfen, Snapshot installieren], [#knr(<kap-snapshots>)],
-    [`truncate_log_from`, `append_to_log`], [#zeile(node-cpp, "void node::truncate_log_from(")–#ende(node-cpp, "void node::append_to_log(")], [Log ändern: erst über `storage_` auf die Platte, dann im Speicher], [#knr(<kap-log>)],
+    [`truncate_log_from`, `append_to_log`], [#zeile(node-cpp, "void node::truncate_log_from(")–#ende(node-cpp, "void node::append_to_log(")], [Log ändern: erst über `storage_` auf die Platte, dann im Speicher; die Konfiguration nachführen], [#knr(<kap-log>), #knr(<kap-mitglieder>)],
+    [`configuration_at`, `set_configuration`, `sync_peers`, `set_snapshot`], [#zeile(node-cpp, "node::configuration_at(log_index index) const {")–#ende(node-cpp, "void node::set_snapshot(snapshot s) {")], [Konfiguration suchen und setzen, Tabellen des Leaders anpassen, Snapshot mit kodierter Konfiguration und CRC], [#knr(<kap-mitglieder>)],
     [`advance_commit_index`], [#zeile(node-cpp, "void node::advance_commit_index(")], [Commit-Index übernehmen; er sinkt nie], [#knr(<kap-log>)],
     [`handle(append_entries_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const append_entries_reply& m) {")], [`match_index`, `next_index`, Runden], [#knr(<kap-log>), #knr(<kap-clients>)],
     [`handle(install_snapshot_reply)`], [#zeile(node-cpp, "void node::handle(node_id from, const install_snapshot_reply& m) {")], [Versatz merken, nächstes Stück oder die Einträge danach], [#knr(<kap-snapshots>)],
@@ -91,7 +94,7 @@ Jede öffentliche Eingabe läuft vollständig durch, ohne zu warten: Sie liest u
     [`send`], [#zeile(node-cpp, "void node::send(node_id to, message msg) {")], [Nachricht in `out_` legen], [#knr(<kap-kern>)],
     [`term_at`], [#zeile(node-cpp, "term_t node::term_at(log_index index) const {")], [Term an einem Index; an der Grenze der des Snapshots], [#knr(<kap-log>), #knr(<kap-snapshots>)],
   ),
-  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen #zeile(node-cpp, "role node::current_role() const {")–#ende(node-cpp, "std::span<const log_entry> node::log() const {")) und `memory_storage` (Zeilen #zeile(node-cpp, "memory_storage::memory_storage(")–#ende(node-cpp, "void memory_storage::save_snapshot(")).],
+  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen #zeile(node-cpp, "role node::current_role() const {")–#ende(node-cpp, "std::span<const log_entry> node::log() const {")), `memory_storage` (Zeilen #zeile(node-cpp, "memory_storage::memory_storage(")–#ende(node-cpp, "void memory_storage::save_snapshot(")) und die Hilfsfunktion `slice_of_two` (Zeilen #zeile(node-cpp, "std::vector<std::byte> slice_of_two(")–#ende(node-cpp, "std::vector<std::byte> slice_of_two(")), die Stücke aus Konfiguration und Zustand schneidet.],
 ) <tab-funktionen>
 
 Die Überladungen von `handle` und `reject_stale` gehören zum Muster von `receive` (@kap-wahl): `std::visit` packt die Nachricht aus, und der Compiler wählt die passende Überladung. Kommt eine weitere Nachrichtenart hinzu, übersetzt der Code erst, wenn es für sie ein `handle` und ein `reject_stale` gibt.

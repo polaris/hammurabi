@@ -44,6 +44,7 @@ public:
                                             net::host_config{.self = nodes_[i].id,
                                                              .data_dir = dirs_[i]->path(),
                                                              .nodes = nodes_,
+                                                             .bootstrap = true,
                                                              .tick_duration = std::chrono::milliseconds{5}},
                                             std::move(transports[i]), std::move(acceptors[i])));
         }

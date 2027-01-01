@@ -54,19 +54,27 @@ int main(int argc, char** argv) {
         };
 
         const raft::log_entry entry{.term = 3, .kind = raft::entry_kind::command, .data = data(5)};
+        const raft::configuration config{
+            .members = {
+                {.id = 1, .raft_address = "127.0.0.1:7001", .client_address = "127.0.0.1:8001"},
+                {.id = 2, .raft_address = "127.0.0.1:7002", .client_address = "127.0.0.1:8002"},
+                {.id = 4, .raft_address = "[::1]:7004", .client_address = "[::1]:8004", .voter = false},
+            }};
+        const raft::log_entry config_entry{
+            .term = 3, .kind = raft::entry_kind::configuration, .data = raft::encode(config)};
         save(raft::encode(raft::envelope{
             .from = 1, .to = 2, .msg = raft::request_vote{.term = 3, .last_log_index = 7, .last_log_term = 2}}));
         save(raft::encode(
             raft::envelope{.from = 2, .to = 1, .msg = raft::request_vote_reply{.term = 3, .granted = true}}));
-        save(raft::encode(
-            raft::envelope{.from = 1,
-                           .to = 2,
-                           .msg = raft::append_entries{.term = 3,
-                                                       .prev_log_index = 6,
-                                                       .prev_log_term = 2,
-                                                       .entries = {{.term = 3, .kind = raft::entry_kind::noop}, entry},
-                                                       .leader_commit = 5,
-                                                       .round = 4}}));
+        save(raft::encode(raft::envelope{
+            .from = 1,
+            .to = 2,
+            .msg = raft::append_entries{.term = 3,
+                                        .prev_log_index = 6,
+                                        .prev_log_term = 2,
+                                        .entries = {{.term = 3, .kind = raft::entry_kind::noop}, entry, config_entry},
+                                        .leader_commit = 5,
+                                        .round = 4}}));
         save(raft::encode(
             raft::envelope{.from = 2,
                            .to = 1,
@@ -87,6 +95,12 @@ int main(int argc, char** argv) {
                                          .msg = raft::install_snapshot_reply{
                                              .term = 3, .last_index = 90, .offset = 1305, .done = true, .round = 4}}));
         save(raft::encode(entry));
+        save(raft::encode(config_entry));
+        save(raft::encode(config));
+        auto payload = raft::encode(config); // a snapshot's payload: the configuration, then the state
+        const auto state = data(5);
+        payload.insert(payload.end(), state.begin(), state.end());
+        save(payload);
 
         const std::vector<kv::operation> ops{
             kv::get{.key = "k"},

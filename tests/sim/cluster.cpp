@@ -43,6 +43,16 @@ std::string_view role_name(raft::role r) {
 
 } // namespace
 
+raft::configuration voters(const std::vector<raft::node_id>& ids) {
+    raft::configuration config;
+    for (const auto id : ids) {
+        const auto address = std::format("{}", endpoint::node(id));
+        config.members.push_back(
+            raft::member{.id = id, .raft_address = address, .client_address = address, .voter = true});
+    }
+    return config;
+}
+
 cluster::cluster(std::size_t size, std::uint64_t seed, cluster_options options)
 : options_{options}
 , seeder_{seed}
@@ -59,12 +69,14 @@ cluster::cluster(std::size_t size, std::uint64_t seed, cluster_options options)
 }
 
 // A fresh seed on every start: a real server seeds from std::random_device, so a restarted node does not repeat
-// its election timeouts.
+// its election timeouts. Every start passes the bootstrap, as cluster.sh start does: only the first start, on an
+// empty storage, uses it.
 std::unique_ptr<replica> cluster::make_replica(raft::node_id id) {
-    return std::make_unique<replica>(
-        raft::config{
-            .self = id, .members = members_, .max_append_bytes = options_.max_append_bytes, .random_seed = seeder_()},
-        storages_.at(id).get(), addresses_, options_.snapshot_every);
+    return std::make_unique<replica>(raft::config{.self = id,
+                                                  .bootstrap = voters(members_),
+                                                  .max_append_bytes = options_.max_append_bytes,
+                                                  .random_seed = seeder_()},
+                                     storages_.at(id).get(), options_.snapshot_every);
 }
 
 void cluster::step() {

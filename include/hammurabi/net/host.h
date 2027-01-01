@@ -28,7 +28,10 @@ namespace hammurabi::net {
 struct host_config {
     raft::node_id self = 0;
     std::filesystem::path data_dir;
-    std::vector<node_address> nodes;             // every member, this node included
+    // This node's addresses, and with bootstrap the other members of the new cluster too. Without bootstrap only this
+    // node's entry counts: the members come from storage and the log (section 5.14).
+    std::vector<node_address> nodes;
+    bool bootstrap = false;                      // a new cluster: nodes is its first configuration
     std::chrono::milliseconds tick_duration{10}; // one Raft tick (section 5.2)
     std::uint64_t snapshot_every = 10'000;       // applied entries between two snapshots; 0: never (section 5.13)
 };
@@ -65,11 +68,13 @@ private:
     void spawn(asio::awaitable<void> loop);
     void flush(); // sends what the replica produced and completes the waiting submits
     [[nodiscard]] bool from_member(raft::node_id id, const asio::ip::udp::endpoint& sender) const;
+    void follow_configuration();                 // the members' addresses, whenever the node's configuration changes
     void log_changes(const replica_output& out); // role, term and snapshots
 
     asio::any_io_executor executor_;
     host_config cfg_;
-    std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints_;
+    raft::configuration members_;                                     // the node's configuration, as last seen
+    std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints_; // parsed from members_
     // Declared in this order on purpose: members are built top to bottom and destroyed bottom to top, and the
     // replica keeps a pointer to the storage.
     storage::file_storage storage_;
