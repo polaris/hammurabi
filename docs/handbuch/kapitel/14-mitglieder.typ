@@ -136,7 +136,7 @@ Vier Stellen zählen, und alle fragen `is_voter`:
 #auszug(node-cpp, "void node::maybe_advance_commit() {", bis: "std::ranges::sort(matched, std::greater{});")
 
 - *Lesezugriffe.* `confirmed` zählt für ReadIndex nur die Runden von Votern (@kap-clients-readindex), und den Leader selbst nur, wenn er Voter ist.
-- *Wahlen.* Nur ein Voter beginnt eine Wahl. Ein Learner, oder ein Server ohne Konfiguration, setzt seinen Timer zurück und wartet (Zeile #zeile(node-cpp, "if (is_voter()) {")). Ein Learner soll den Cluster nicht stören; er ist Mitglied, um aufzuholen, ohne dass sich eine Mehrheit ändert. Jede Wahl, die er begänne, erhöhte den Term und setzte den Leader ab, etwa weil der Learner eine Weile nichts gehört hat. Gewänne er, führte den Cluster ein Server, der in keiner seiner Mehrheiten zählt.
+- *Wahlen.* Nur ein Voter beginnt eine Wahl, mit einer Ausnahme: Ein früherer Voter wirbt um Stimmen, bis seine Entfernung committed ist (Regel 8 in PLAN.md, Abschnitt 5.14). Ein Learner, oder ein Server ohne Konfiguration, setzt seinen Timer zurück und wartet (Zeile #zeile(node-cpp, "if (may_campaign()) {")). Ein Learner soll den Cluster nicht stören; er ist Mitglied, um aufzuholen, ohne dass sich eine Mehrheit ändert. Jede Wahl, die er begänne, erhöhte den Term und setzte den Leader ab, etwa weil der Learner eine Weile nichts gehört hat. Gewänne er, führte den Cluster ein Server, der in keiner seiner Mehrheiten zählt.
 
 Gesendet wird an alle: `broadcast_append_entries` schickt jedem Mitglied außer sich selbst Einträge, Voter wie Learner (Zeile #zeile(node-cpp, "for (const auto& m : configuration_.members) { // voters and learners")).
 

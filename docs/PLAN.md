@@ -653,7 +653,15 @@ it may be gone.
    vote, no answer.
 7. *Messages are processed regardless of the configuration.* A node accepts entries from, and votes for, nodes
    that are not in its configuration (dissertation §4.1): a lagging node may not know the new leader yet. Only
-   counting uses the configuration (votes, commits, read confirmations), and only voters start elections.
+   counting uses the configuration (votes, commits, read confirmations), and only voters start elections, with
+   one exception, rule 8.
+8. *A former voter asks for votes until the change that took its vote away is committed* (dissertation §4.2.2,
+   Figure 4.6). Say leader 1 of {1, 2} appends {2} and restarts before the entry has left it. 2 still counts
+   with {1, 2} and needs 1's vote, which 1 refuses, because 2's log lacks the entry. If 1 waited as well, nobody
+   could ever win. So 1 asks the voters of its latest configuration, wins with 2's vote alone (its own no longer
+   counts), commits the entry and steps down (rule 5). Once it knows the change is committed, it waits like any
+   non-member. A learner's vote never counted, so a former learner never asks. (Found by the chaos test of step
+   11.4; the first version of phase 11 let only voters ask.)
 
 **Starting a cluster.** The first start with `--bootstrap` writes the initial configuration into storage, as a
 snapshot at index 0 that holds only the configuration. From then on storage wins over the command line. A new
@@ -680,7 +688,9 @@ term, different content. A forgotten `--bootstrap` only leaves a server that wai
   `add` and `remove`.
 
 **Limits.** No joint consensus. No leadership transfer: after the leader removes itself, the cluster waits an
-election timeout. A learner that never catches up stays a learner until it is removed.
+election timeout. A learner that never catches up stays a learner until it is removed. A former voter that
+never hears that its removal is committed asks for votes, in ever higher terms, until it is shut down; rule 6
+keeps it from disturbing a cluster that has a leader.
 
 ---
 

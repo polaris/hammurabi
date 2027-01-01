@@ -111,12 +111,22 @@ void node::tick() {
             broadcast_append_entries();
         }
     } else if (++election_elapsed_ >= election_timeout_) {
-        if (is_voter()) {
+        if (may_campaign()) {
             become_candidate();
         } else {
-            reset_election_timer(); // a learner, or a node without a configuration, waits for a leader
+            reset_election_timer(); // a learner, or a node outside its configuration, waits for a leader
         }
     }
+}
+
+// Rule 8: until the configuration that took our vote away is committed, we may be the only server that can be elected
+// (dissertation §4.2.2, Figure 4.6). Say leader 1 of voters {1, 2} appends {2}, then restarts before 2 has the entry.
+// 2 still counts on {1, 2} and needs 1's vote, which 1 refuses: 2's log lacks the entry. So 1 must campaign, win with
+// 2's vote alone (only voters' votes count, and 1 no longer is one), commit its removal and step down (rule 5). A
+// learner's vote never counted: it never campaigns.
+bool node::may_campaign() const {
+    return is_voter() || (configuration_index_ > commit_index_ &&
+                          configuration_at(configuration_index_ - 1).first.is_voter(cfg_.self));
 }
 
 void node::receive(const envelope& env) {

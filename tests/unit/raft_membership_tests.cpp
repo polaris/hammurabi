@@ -296,7 +296,7 @@ TEST_CASE("a learner's answer confirms no read", "[membership]") {
     CHECK(answer(3, true).reads_ready == std::vector<read_id>{7});
 }
 
-TEST_CASE("only a voter starts an election", "[membership]") {
+TEST_CASE("a learner, or a node that never was a member, starts no election", "[membership]") {
     const auto members = with_learner(voters({1, 2, 3}), 4);
     const auto self = GENERATE(node_id{4}, node_id{5}); // a learner, and a node outside its configuration
     CAPTURE(self);
@@ -306,6 +306,84 @@ TEST_CASE("only a voter starts an election", "[membership]") {
     CHECK(n.current_role() == role::follower);
     CHECK(n.current_term() == 0);
     CHECK(n.take_output().messages.empty());
+}
+
+TEST_CASE("a former voter campaigns until its removal is committed, a former learner never", "[membership]") {
+    // Rule 8. Node 3 has the entry that removes it, but has not heard that it is committed.
+    const auto [before, campaigns] = GENERATE(table<configuration, bool>({
+        {voters({1, 2, 3}), true},                // its vote counted before: it may be needed (dissertation Fig. 4.6)
+        {with_learner(voters({1, 2}), 3), false}, // its vote never counted
+    }));
+    CAPTURE(campaigns);
+    memory_storage store;
+    node n{config{.self = 3, .bootstrap = before}, &store};
+    n.receive(
+        envelope{.from = 1, .to = 3, .msg = append_entries{.term = 1, .entries = {config_entry(1, voters({1, 2}))}}});
+    REQUIRE(n.current_configuration() == voters({1, 2}));
+    REQUIRE(n.commit_index() == 0);
+    (void)n.take_output();
+
+    wait_long(n);
+    if (campaigns) {
+        // It asks the voters of its latest configuration. Its own vote no longer counts.
+        CHECK(n.current_role() == role::candidate);
+        CHECK(recipients(n.take_output()) == std::set<node_id>{1, 2});
+    } else {
+        CHECK(n.current_role() == role::follower);
+        CHECK(n.current_term() == 1);
+    }
+
+    // Once it hears that the change is committed, it waits, like any node outside its configuration.
+    const auto term = n.current_term();
+    n.receive(
+        envelope{.from = 1,
+                 .to = 3,
+                 .msg = append_entries{.term = term, .prev_log_index = 1, .prev_log_term = 1, .leader_commit = 1}});
+    REQUIRE(n.commit_index() == 1);
+    (void)n.take_output();
+    wait_long(n);
+    CHECK(n.current_role() == role::follower);
+    CHECK(n.current_term() == term);
+    CHECK(n.take_output().messages.empty());
+}
+
+TEST_CASE("a leader that removed itself and lost its leadership wins again, to commit its removal", "[membership]") {
+    // Rule 8, the example of the dissertation's Figure 4.6: leader 1 of voters {1, 2} removes itself, then restarts
+    // before the entry has left it.
+    std::vector<memory_storage> stores(2);
+    std::vector<node> nodes;
+    const auto start_all = [&] {
+        nodes.clear();
+        for (node_id id = 1; id <= 2; ++id) {
+            nodes.emplace_back(make_config(id, {1, 2}, std::uint64_t{id} * 13), &stores[id - 1]);
+        }
+    };
+    start_all();
+    REQUIRE(ticks_until_election(nodes[0]) != -1);
+    deliver_all(nodes);
+    REQUIRE(nodes[0].current_role() == role::leader);
+    REQUIRE(nodes[0].commit_index() == 1);
+    REQUIRE(nodes[0].propose_configuration(voters({2})) == log_index{2});
+    start_all();
+
+    // 2 still counts on {1, 2}: it needs 1's vote, which 1 refuses, because 2's log lacks entry 2. So 1 campaigns,
+    // wins with 2's vote alone, commits its removal and steps down (rule 5). Then 2 wins alone.
+    for (int i = 0; i < 10 * max_timeout && nodes[1].current_role() != role::leader; ++i) {
+        for (auto& n : nodes) {
+            n.tick();
+        }
+        deliver_all(nodes);
+    }
+    CHECK(nodes[1].current_role() == role::leader);
+    CHECK(nodes[1].current_configuration() == voters({2}));
+    CHECK(nodes[0].current_role() == role::follower);
+    CHECK(nodes[0].commit_index() >= 2); // it led again: nobody else tells it about commits now
+
+    // It never campaigns again, and nobody sends it anything: it waits to be shut down.
+    const auto term = nodes[0].current_term();
+    wait_long(nodes[0]);
+    CHECK(nodes[0].current_role() == role::follower);
+    CHECK(nodes[0].current_term() == term);
 }
 
 TEST_CASE("a snapshot carries the configuration as of its last index", "[membership][snapshot]") {

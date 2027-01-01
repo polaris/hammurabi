@@ -202,6 +202,9 @@ private:
     // Only voters count (section 5.14): for elections, commits and read confirmations.
     [[nodiscard]] std::size_t majority() const { return configuration_.voter_count() / 2 + 1; }
     [[nodiscard]] bool is_voter() const { return configuration_.is_voter(cfg_.self); }
+    // Who starts an election when its timer fires: a voter, and a former voter while the configuration that took its
+    // vote away is not committed (section 5.14, rule 8).
+    [[nodiscard]] bool may_campaign() const;
     [[nodiscard]] std::optional<change_refused> change_blocked() const; // rules 2 and 3
     void maybe_change_members(); // after a match index grew: step down (rule 5) or promote a learner (rule 4)
     // Rule 6: we lead, or have heard from a leader within the minimum election timeout. Then RequestVote is ignored.
