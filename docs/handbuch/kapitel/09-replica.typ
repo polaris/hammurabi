@@ -138,8 +138,10 @@ Die Replica besitzt einen Knoten und eine Zustandsmaschine und merkt sich, wer w
 
 Hier steckt die meiste Sorgfalt der Replica:
 
+- *Erst der Snapshot (Zeilen #zeilen(replica-cpp, "if (raft_out.restore) {")).* Bringt die Ausgabe einen Snapshot mit, nach einem Neustart oder von einem Leader, baut die Replica ihre Zustandsmaschine daraus neu, bevor sie irgendetwas anwendet. Clients, deren Einträge er abdeckt, bekommen eine Umleitung (@kap-snapshots-replica).
 - *Erst anwenden, dann antworten (Zeilen #zeilen(replica-cpp, "for (const auto& [index, entry] : raft_out.committed) {")).* Jeder committete Befehl wird angewendet, auf jedem Server, ob Leader oder Follower. Wartet ein Client auf diesen Index, bekommt er das Ergebnis.
 - *Der Term entscheidet (Zeile #zeile(replica-cpp, "if (waiting->second.term == entry.term) {")).* Ein Index allein sagt nicht, *welcher* Eintrag dort steht. Hat ein neuer Leader den Eintrag überschrieben, steht an diesem Index etwas anderes, vielleicht sein No-op. Weil in jedem Term nur ein Leader jeden Index höchstens einmal beschreibt, beweist derselbe Term: Das ist der Eintrag, den `submit` vorgeschlagen hat. Sonst bekommt der Client eine Umleitung und versucht es beim neuen Leader, was dank Session sicher ist. Deshalb sucht die Schleife auch bei No-ops nach Wartenden.
+- *Dann vielleicht kompaktieren (Zeilen #zeilen(replica-cpp, "if (snapshot_every_ > 0 && !raft_out.committed.empty()) {")).* Sind seit dem letzten Snapshot `snapshot_every` Einträge angewendet, übergibt die Replica dem Knoten ihren Zustand als neuen Snapshot (@kap-snapshots-replica).
 - *Lesezugriffe nach den Einträgen (Zeilen #zeile(replica-cpp, "for (const auto read : raft_out.reads_ready) {")–#ende(replica-cpp, "for (const auto read : raft_out.reads_failed) {")).* Der Knoten meldet einen Lesezugriff als fertig, sobald die Einträge bis zu seinem Read-Index herausgegeben sind, und die wurden eben angewendet.
 - *Wer nicht mehr Leader ist, gibt ab (Zeilen #zeilen(replica-cpp, "if (node_.current_role() != raft::role::leader) {")).* Ob ein offener Vorschlag noch committed wird, entscheidet jetzt ein anderer Leader, und vielleicht wird sein Index nie erreicht. Die Replica schickt die Clients sofort weiter. Diese Prüfung steht bewusst nach der Schleife: Ein Eintrag kann in derselben Runde committed werden, in der der Knoten zurücktritt, und sein Client verdient dann das echte Ergebnis.
 
@@ -150,6 +152,7 @@ Hier steckt die meiste Sorgfalt der Replica:
     [committed, gleicher Term], [das Ergebnis der Zustandsmaschine], [es ist der vorgeschlagene Eintrag],
     [committed, anderer Term], [`not_leader` mit Hinweis], [ein anderer Leader hat den Index überschrieben],
     [Knoten ist nicht mehr Leader], [`not_leader` mit Hinweis], [ob der Eintrag noch committed wird, ist offen; eine Wiederholung ist sicher],
+    [vom Snapshot abgedeckt], [`not_leader` mit Hinweis], [welcher Eintrag am Index stand, erfährt die Replica nicht; eine Wiederholung ist sicher],
     [Lesezugriff bestätigt], [Wert aus der Zustandsmaschine], [ReadIndex hat die Aktualität bewiesen],
     [Lesezugriff gescheitert], [`not_leader` mit Hinweis], [der Knoten trat zurück, bevor er bestätigen konnte],
     [nicht Leader beim Eingang], [`not_leader` mit Hinweis], [`propose` und `request_read` lehnen sofort ab],

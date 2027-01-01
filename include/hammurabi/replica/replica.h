@@ -35,7 +35,9 @@ struct replica_output {
 
 class replica {
 public:
-    replica(raft::config cfg, raft::storage* store, std::map<raft::node_id, std::string> client_addresses);
+    // snapshot_every: after how many applied entries the replica takes its next snapshot; 0: never (step 10.4).
+    replica(raft::config cfg, raft::storage* store, std::map<raft::node_id, std::string> client_addresses,
+            std::uint64_t snapshot_every = 0);
     void tick();
     void receive(const raft::envelope& env);
     void submit(request_id id, const kv::request& req);
@@ -60,6 +62,7 @@ private:
     std::map<raft::read_id, waiting_read> reads_; // gets waiting for ReadIndex (step 8.2)
     raft::read_id next_read_id_ = 1;
     std::map<raft::node_id, std::string> client_addresses_;
+    std::uint64_t snapshot_every_;
     replica_output out_;
 
     kv::response to_response(const std::variant<raft::not_leader, raft::command_too_large>& error) const;

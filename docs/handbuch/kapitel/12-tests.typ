@@ -12,13 +12,13 @@ Fehler in einem verteilten System brauchen meist eine seltene Reihenfolge von Er
   table(
     columns: (1.1fr, 0.6fr, 3.2fr, 1.4fr),
     table.header[Ebene][Tests][Was sie prüft][Wo],
-    [Unit], [162], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
-    [Simulation], [59], [Ein ganzer Cluster in einem Prozess, mit Netzfehlern und Abstürzen: Invarianten, Clients, Linearisierbarkeit.], [`tests/sim/`],
+    [Unit], [197], [Einzelne Teile: Kodierung, CRC, Dateispeicher, Zustandsmaschine, Protokoll, Raft-Knoten, Snapshots, Replica. Ohne Zeit und ohne Netz; jeder Test braucht Millisekunden.], [`tests/unit/`],
+    [Simulation], [63], [Ein ganzer Cluster in einem Prozess, mit Netzfehlern, Abstürzen und Snapshots: Invarianten, Clients, Linearisierbarkeit.], [`tests/sim/`],
     [Integration], [16], [Echte Sockets auf `localhost`: UDP-Transport, Frames, Host und Client.], [`tests/integration/`],
     [Smoke-Test], [Skript], [Echte Prozesse, echte Signale, die echte Kommandozeile (@kap-netz).], [`scripts/`],
     [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten, Log-Einträge und Snapshots mit Millionen zufälliger Eingaben.], [`fuzz/`],
   ),
-  caption: [Die Testebenen. Die 237 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
+  caption: [Die Testebenen. Die 276 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
 ) <tab-testebenen>
 
 Die Unit-Tests des Raft-Knotens bedienen ihn von Hand: Nachrichten hinein, `take_output()`, Ergebnis prüfen. @kap-kern zeigt als Beispiel den Test zu Abbildung 8 des Papers. Dieses Kapitel konzentriert sich auf die Simulation, weil sie das meiste Vertrauen stiftet, und auf die Werkzeuge drumherum.
@@ -81,10 +81,12 @@ Zugestellt wird nach Fälligkeit und bei Gleichstand nach Sendereihenfolge (`seq
 - *Zeilen #zeilen(cluster-cpp, "for (const auto& packet : client_net_.deliver(now_)) {"):* Fällige Client-Pakete: Anfragen gehen an Replicas, Antworten an Clients. Der Cluster merkt sich zu jeder Anfrage, wer auf die Antwort wartet, wie der Host in `waiting_`.
 - *Zeilen #zeilen(cluster-cpp, "for (const auto& [id, r] : replicas_) {", nach: "void cluster::step() {"):* Jede Replica tickt; ihre Ausgabe wird verteilt. Nachrichten gehen ins Raft-Netz, committete Einträge an den Invariantenprüfer, Antworten ins Client-Netz.
 - *Zeilen #zeilen(cluster-cpp, "for (auto& c : clients_) {", nach: "void cluster::step() {"):* Jeder Client tickt und schickt, was er zu schicken hat.
-- *Zeilen #zeile(cluster-cpp, "for (const auto& [id, r] : replicas_) {", nach: "for (auto& c : clients_) {")–#ende(cluster-cpp, "for (auto a = replicas_.begin(); a != replicas_.end(); ++a) {"):* Der Invariantenprüfer sieht sich alle Leader und alle Paare von Logs an.
+- *Zeilen #zeile(cluster-cpp, "for (const auto& [id, r] : replicas_) {", nach: "for (auto& c : clients_) {")–#ende(cluster-cpp, "for (auto a = replicas_.begin(); a != replicas_.end(); ++a) {"):* Der Invariantenprüfer sieht sich alle Leader und alle Paare von Logs an, jedes Log als `log_view`: Snapshot und Einträge danach (@kap-snapshots-sim).
 - *Zeilen #zeilen(cluster-cpp, "} catch (const invariant_violation& e) {"):* Ein Verstoß bekommt die letzten 200 Ereignisse angehängt: wer wann was geschickt, zugestellt und committet hat.
 
 Da jede Verzögerung mindestens einen Tick beträgt, kommt nichts, was in Schritt $t$ gesendet wird, noch in Schritt $t$ an. Die Reihenfolge der Knoten innerhalb eines Schritts spielt deshalb keine Rolle.
+
+*Einstellungen.* Was der Cluster seinen Replicas mitgibt, steht in `cluster_options`: wie oft sie Snapshots nehmen (`snapshot_every`, voreingestellt nie) und wie viele Bytes eine Nachricht an Einträgen oder Snapshot tragen darf (`max_append_bytes`, voreingestellt 1300 wie im Server). Die Chaos-Tests würfeln beides aus dem Seed (@kap-snapshots-sim).
 
 *Abstürze.* `crash(id)` zerstört die Replica: Rolle, Commit-Index, Zustandsmaschine und wartende Anfragen sind weg. Ihr `memory_storage` bleibt, wie eine Platte. `restart(id)` baut eine neue Replica, die aus demselben Speicher lädt (@kap-sicherheit). Sie bekommt einen neuen Seed, so wie ein echter Server nach dem Neustart neue Zufallszahlen aus `std::random_device` zieht.
 
@@ -97,7 +99,7 @@ Der Prüfer beobachtet den Cluster von außen und vergleicht, was er sieht, mit 
     columns: (1.5fr, 1.5fr, 3fr),
     table.header[Eigenschaft][Wann][Wie],
     [Election Safety], [in jedem Schritt, für jeden Knoten in der Leader-Rolle], [Der Prüfer merkt sich zu jedem Term den ersten Leader. Ein anderer Leader im selben Term ist ein Verstoß.],
-    [Leader Completeness], [wenn der Leader eines Terms zum ersten Mal erscheint], [Sein Log muss jeden Eintrag enthalten, den je ein Knoten als committet ausgegeben hat, am selben Index.],
+    [Leader Completeness], [wenn der Leader eines Terms zum ersten Mal erscheint], [Sein Log muss jeden Eintrag enthalten, den je ein Knoten als committet ausgegeben hat, am selben Index. Unter seinem Snapshot sind die Einträge weg; am Index des Snapshots zählt dessen Term.],
     [State Machine Safety], [bei jeder Ausgabe committeter Einträge], [Der Prüfer merkt sich zu jedem Index den ausgegebenen Eintrag. Ein anderer Eintrag am selben Index ist ein Verstoß.],
     [Log Matching], [in jedem Schritt, für jedes Paar laufender Knoten], [Über den Anker, siehe unten.],
     [Leader Append-Only], [nicht in der Simulation], [Folgt aus dem Aufbau des Codes (@kap-sicherheit).],
@@ -111,9 +113,11 @@ Log Matching sagt: Haben zwei Logs am selben Index einen Eintrag desselben Terms
 
 Sind die Logs bis zum Anker gleich, sind sie auch bis zu jedem kleineren Index gleich, an dem die Terme übereinstimmen. Oberhalb des Ankers dürfen sich die Logs beliebig unterscheiden.
 
+Seit Phase 10 können Logs kompaktiert sein. Der Prüfer vergleicht deshalb erst ab `first`, dem ersten Index, den beide Logs noch haben. Was darunter liegt, steckt in einem Snapshot; es war committed, und das prüft State Machine Safety. `log_view::at` rechnet den Index in eine Stelle von `entries` um, wie `term_at` im Kern (@kap-snapshots-kern).
+
 Der Test `cluster: chaos with proposals keeps every safety invariant` füttert den Prüfer mit schwierigem Material: Jeder Knoten in der Leader-Rolle schlägt zufällig Befehle vor, etwa alle 50 Ticks einen, auch ein veralteter Leader in einer Minderheit, dessen Einträge später überschrieben werden müssen. Jeder Befehl ist ein `put` auf einen neuen Schlüssel und damit einmalig; verwechselte Raft zwei Einträge, wäre der Unterschied sichtbar. Die Session der Befehle wurde nie angemeldet, also antwortet jede Zustandsmaschine `session_expired`. Das ist gleich, denn hier zählt nur der Eintrag im Log.
 
-#achtung[Nach Schritt 8.2 replizierte dieser Test nur noch No-ops. Er schlug damals `get`s ohne Session vor, und die beantwortet seit ReadIndex der Leader, ohne einen Log-Eintrag zu schreiben. Der Test bestand trotzdem, denn er prüfte nur, dass er etwas vorgeschlagen hatte. Aufgefallen ist es erst beim Schreiben dieses Handbuchs. Seitdem prüft er am Ende, dass das Log des Leaders Befehle enthält. Ein Test sollte prüfen, was er bewirken soll, nicht, was er selbst getan hat.]
+#achtung[Nach Schritt 8.2 replizierte dieser Test nur noch No-ops. Er schlug damals `get`s ohne Session vor, und die beantwortet seit ReadIndex der Leader, ohne einen Log-Eintrag zu schreiben. Der Test bestand trotzdem, denn er prüfte nur, dass er etwas vorgeschlagen hatte. Aufgefallen ist es erst beim Schreiben dieses Handbuchs. Seitdem prüft er am Ende, dass Befehle committet wurden. Die zählt inzwischen der Invariantenprüfer (`committed_count`), denn nach einem Snapshot steht im Log des Leaders vielleicht keiner mehr. Ein Test sollte prüfen, was er bewirken soll, nicht, was er selbst getan hat.]
 
 === Simulierte Clients
 
@@ -214,10 +218,10 @@ Drei Tests werfen alles zusammen, was schiefgehen kann:
     columns: (2.6fr, 0.8fr, 0.8fr, 0.7fr, 2.6fr),
     table.header[Test][Knoten][Ticks][Seeds][Danach geprüft],
     [`cluster: chaos, then heal → a stable leader`], [5], [5000], [50], [Nach dem Heilen gibt es binnen 500 Ticks genau einen Leader, und alle anderen folgen ihm im selben Term.],
-    [`cluster: chaos with proposals keeps every safety invariant`], [5], [5000], [20], [Die Invarianten in jedem Schritt, danach wie oben; im Log des Leaders stehen Befehle.],
+    [`cluster: chaos with proposals keeps every safety invariant`], [5], [5000], [20], [Die Invarianten in jedem Schritt, danach wie oben; Befehle wurden committet.],
     [`cluster: under chaos, the clients' history stays linearizable`], [5], [3000], [20], [Vier Clients mit je 25 Operationen auf zwei Schlüsseln werden fertig, und ihre Historie ist linearisierbar.],
   ),
-  caption: [Die Chaos-Tests in `tests/sim/sim_tests.cpp`.],
+  caption: [Die Chaos-Tests in `tests/sim/sim_tests.cpp`. Alle drei würfeln aus dem Seed auch, ob und wie oft die Replicas Snapshots nehmen (@kap-snapshots-sim).],
 ) <tab-chaos>
 
 Ein Chaos-Lauf besteht aus *Epochen* von 50 bis 300 Ticks. Eine Epoche ist lang genug für Wahlen; ein Fehler, der nur einen Tick dauerte, würde Raft kaum stören. Zu Beginn jeder Epoche würfelt der Test eine neue Lage aus:
@@ -275,16 +279,18 @@ HAMMURABI_SEED=17 ./build/Debug/tests/sim/sim_tests "[chaos]"
 HAMMURABI_SEEDS=1000 ./build/Debug/tests/sim/sim_tests "[chaos]"
 ```
 
-Schlägt ein Lauf fehl, nennt Catch2 den Seed (`CAPTURE(seed)`), dazu Rolle und Term jedes Knotens und die letzten 200 Ereignisse. Derselbe Seed wiederholt den Fehler genau, auch im Debugger. Der lange Lauf mit 1000 Seeds, also 3000 Läufen, besteht in einem Debug-Build in gut zehn Minuten.
+Schlägt ein Lauf fehl, nennt Catch2 den Seed und die Einstellungen, die aus ihm folgen (`CAPTURE`), dazu Rolle und Term jedes Knotens und die letzten 200 Ereignisse. Derselbe Seed wiederholt den Fehler genau, auch im Debugger. Der lange Lauf mit 1000 Seeds, also 3000 Läufen, besteht in einem Debug-Build in knapp sieben Minuten.
 
-Der Zufallsgenerator für das Chaos wird mit `seed ^ 0x9E3779B97F4A7C15` gestartet, nicht mit dem Seed selbst. Der Cluster leitet seine eigenen Generatoren schon aus dem Seed ab; mit demselben Startwert lieferte der Chaos-Generator dieselbe Zahlenfolge, und Fehler und Wahl-Timeouts hingen auf unerwünschte Weise zusammen.
+Der Zufallsgenerator für das Chaos wird mit `seed ^ 0x9E3779B97F4A7C15` gestartet, nicht mit dem Seed selbst. Der Cluster leitet seine eigenen Generatoren schon aus dem Seed ab; mit demselben Startwert lieferte der Chaos-Generator dieselbe Zahlenfolge, und Fehler und Wahl-Timeouts hingen auf unerwünschte Weise zusammen. Die Einstellungen für Snapshots kommen aus einem dritten Generator. So behielt jeder Seed seine Fehler, als sie in Schritt 10.4 dazukamen.
 
 === Finden die Tests wirklich Fehler?
 
-Ein Test, der nie fehlschlägt, beweist nichts; vielleicht prüft er nichts. Deshalb wurden drei Fehler absichtlich eingebaut, und jeder fiel auf:
+Ein Test, der nie fehlschlägt, beweist nichts; vielleicht prüft er nichts. Deshalb wurden fünf Fehler absichtlich eingebaut, und jeder fiel auf:
 
 - *Vergessene Stimme* (@kap-sicherheit): Ein Knoten startet mit leerer Platte und stimmt im selben Term ein zweites Mal ab. Der Invariantenprüfer meldet zwei Leader in Term 5. Dieser Fall ist als Test dauerhaft im Repository.
 - *Lesen ohne ReadIndex* (@kap-clients-readindex): Der Leader beantwortet `get` sofort aus seinem Zustand. Bei 2 von 40 Seeds liefert ein abgeschnittener alter Leader einen veralteten Wert, und der Linearisierbarkeitsprüfer schlägt an.
+- *Ein Snapshot, den niemand einspielt* (@kap-snapshots-sim): Ignoriert die Replica `restore`, schlagen die beiden gezielten Snapshot-Tests bei jedem Seed fehl. Der Linearisierbarkeits-Test schlägt bei 5 von 20 Seeds an: Meist bekommt ein Client `malformed`, weil die Sessions der Server auseinanderlaufen, einmal ist die Historie nicht linearisierbar.
+- *Ein Snapshot mit dem falschen Zustand*: Bekommt `compact` den Zustand von vor den eben angewendeten Einträgen, fallen dieselben beiden Tests bei jedem Seed durch und der Linearisierbarkeits-Test bei 6 von 20.
 - *Ein Fehler im Decoder*: Der Fuzzer findet ihn in etwa einer Sekunde (siehe unten).
 
 == Integration

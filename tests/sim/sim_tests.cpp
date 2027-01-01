@@ -31,6 +31,7 @@
 #include <random>
 #include <ranges>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -70,6 +71,24 @@ std::vector<std::uint64_t> chaos_seeds(std::uint64_t count = 50) {
     }
     const auto last = number_from_environment("HAMMURABI_SEEDS").value_or(count);
     return std::views::iota(std::uint64_t{1}, last + 1) | std::ranges::to<std::vector>();
+}
+
+// The options of a chaos run, from its seed:
+// - snapshot_every: 0 for one seed in four, so the path without snapshots keeps running;
+//   otherwise 5 to 50, so most runs compact their logs and send snapshots.
+// - max_append_bytes: 100 instead of 1300 for half the seeds. The states of these tests are
+//   small; only so do their snapshots go in several pieces. Entries go in small batches too.
+// From a generator of their own: the faults of a seed stay what they were before step 10.4.
+hammurabi::sim::cluster_options chaos_options(std::uint64_t seed) {
+    std::mt19937_64 rng{seed ^ 0xD1B54A32D192ED03};
+    hammurabi::sim::cluster_options options;
+    if (rng() % 4 != 0) {
+        options.snapshot_every = hammurabi::sim::random_between(rng, 5, 50);
+    }
+    if (rng() % 2 == 0) {
+        options.max_append_bytes = 100;
+    }
+    return options;
 }
 
 // A new fault configuration for one epoch: maybe a partition, plus some loss, duplication and delay.
@@ -376,11 +395,14 @@ TEST_CASE("invariant_checker: log matching accepts logs that differ only above t
     const auto diverged = make_log({1, 1, 3, 3});
     const auto other_terms = make_log({2, 2}, std::byte{1});
 
-    CHECK_NOTHROW(invariant_checker::check_log_matching(1, equal, 2, equal));
-    CHECK_NOTHROW(invariant_checker::check_log_matching(1, equal, 2, longer));      // a follower that lags behind
-    CHECK_NOTHROW(invariant_checker::check_log_matching(1, longer, 2, diverged));   // uncommitted tail from term 3
-    CHECK_NOTHROW(invariant_checker::check_log_matching(1, equal, 2, other_terms)); // no common (index, term) pair
-    CHECK_NOTHROW(invariant_checker::check_log_matching(1, {}, 2, equal));
+    const auto check = [](const auto& a, const auto& b) {
+        invariant_checker::check_log_matching(1, {.entries = a}, 2, {.entries = b});
+    };
+    CHECK_NOTHROW(check(equal, equal));
+    CHECK_NOTHROW(check(equal, longer));      // a follower that lags behind
+    CHECK_NOTHROW(check(longer, diverged));   // uncommitted tail from term 3
+    CHECK_NOTHROW(check(equal, other_terms)); // no common (index, term) pair
+    CHECK_NOTHROW(check(std::vector<hammurabi::raft::log_entry>{}, equal));
 }
 
 TEST_CASE("invariant_checker: log matching catches a differing prefix", "[sim]") {
@@ -403,7 +425,30 @@ TEST_CASE("invariant_checker: log matching catches a differing prefix", "[sim]")
         a = make_log({1, 1, 2, 2});
         b[0].data = {std::byte{1}};
     }
-    CHECK_THROWS_AS(invariant_checker::check_log_matching(1, a, 2, b), invariant_violation);
+    CHECK_THROWS_AS(invariant_checker::check_log_matching(1, {.entries = a}, 2, {.entries = b}), invariant_violation);
+}
+
+TEST_CASE("invariant_checker: log matching compares only the indexes both logs still hold", "[sim][snapshot]") {
+    using namespace hammurabi::sim;
+
+    const auto whole = make_log({1, 1, 2, 2});
+    // The same log, compacted up to index 2: indexes 3 and 4 are left.
+    const std::span<const hammurabi::raft::log_entry> rest{whole.begin() + 2, whole.end()};
+    const log_view compacted{.snapshot_index = 2, .snapshot_term = 1, .entries = rest};
+
+    CHECK_NOTHROW(invariant_checker::check_log_matching(1, compacted, 2, {.entries = whole}));
+    CHECK_NOTHROW(invariant_checker::check_log_matching(1, compacted, 2, compacted));
+    // Index 1 differs, but the compacted log no longer holds it: nothing left to compare there.
+    auto other_start = whole;
+    other_start[0].data = {std::byte{1}};
+    CHECK_NOTHROW(invariant_checker::check_log_matching(1, compacted, 2, {.entries = other_start}));
+    // A log that ends before the snapshot does: no index in common.
+    CHECK_NOTHROW(invariant_checker::check_log_matching(1, compacted, 2, {.entries = make_log({1})}));
+
+    auto other_rest = whole;
+    other_rest[2].data = {std::byte{1}}; // index 3 differs, and both logs hold it; index 4 is the anchor
+    CHECK_THROWS_AS(invariant_checker::check_log_matching(1, compacted, 2, {.entries = other_rest}),
+                    invariant_violation);
 }
 
 TEST_CASE("invariant_checker: the same index handed out twice must be the same entry", "[sim]") {
@@ -425,9 +470,27 @@ TEST_CASE("invariant_checker: a new leader must hold every committed entry", "[s
     const auto log = make_log({1, 1, 2});
     check.observe_committed(1, {{1, log[0]}, {2, log[1]}});
 
-    CHECK_NOTHROW(check.observe_leader(1, 3, log, 100));
-    CHECK_THROWS_AS(check.observe_leader(2, 4, make_log({1}), 200), invariant_violation); // index 2 missing
-    CHECK_THROWS_AS(check.observe_leader(3, 5, make_log({1, 1}, std::byte{1}), 300), invariant_violation);
+    CHECK_NOTHROW(check.observe_leader(1, 3, {.entries = log}, 100));
+    // Index 2 missing, then index 2 different.
+    CHECK_THROWS_AS(check.observe_leader(2, 4, {.entries = make_log({1})}, 200), invariant_violation);
+    CHECK_THROWS_AS(check.observe_leader(3, 5, {.entries = make_log({1, 1}, std::byte{1})}, 300), invariant_violation);
+}
+
+TEST_CASE("invariant_checker: a new leader's snapshot counts for the indexes it covers", "[sim][snapshot]") {
+    using namespace hammurabi::sim;
+
+    invariant_checker check;
+    const auto log = make_log({1, 1, 2});
+    check.observe_committed(1, {{1, log[0]}, {2, log[1]}, {3, log[2]}});
+    const std::span<const hammurabi::raft::log_entry> after_2{log.begin() + 2, log.end()};
+
+    // Compacted up to index 2, of term 1: the entries below are gone, index 2 is checked by its term.
+    CHECK_NOTHROW(check.observe_leader(1, 3, {.snapshot_index = 2, .snapshot_term = 1, .entries = after_2}, 100));
+    CHECK_NOTHROW(check.observe_leader(2, 4, {.snapshot_index = 3, .snapshot_term = 2}, 200));
+    // A snapshot of another term at a committed index.
+    CHECK_THROWS_AS(check.observe_leader(3, 5, {.snapshot_index = 3, .snapshot_term = 1}, 300), invariant_violation);
+    // A snapshot whose log ends before the last committed index.
+    CHECK_THROWS_AS(check.observe_leader(1, 6, {.snapshot_index = 2, .snapshot_term = 1}, 400), invariant_violation);
 }
 
 TEST_CASE("invariant_checker: leader completeness is checked only when a term's leader is first seen", "[sim]") {
@@ -582,9 +645,10 @@ TEST_CASE("cluster: chaos, then heal → a stable leader", "[sim][chaos]") {
     constexpr tick_t chaos_ticks = 5000;
 
     const auto seed = GENERATE(from_range(chaos_seeds()));
-    CAPTURE(seed);
+    const auto options = chaos_options(seed);
+    CAPTURE(seed, options.snapshot_every, options.max_append_bytes);
 
-    cluster c{size, seed};
+    cluster c{size, seed, options};
     // Not seeded with seed itself: the cluster's seeder would then produce the same stream.
     std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
 
@@ -612,9 +676,10 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     // Fewer seeds than the election chaos test, to keep the suite fast: with Log Matching checked after every step, a
     // seed takes about 0.3 s in a Debug build and 0.9 s with sanitizers. HAMMURABI_SEEDS runs more (step 9.3).
     const auto seed = GENERATE(from_range(chaos_seeds(20)));
-    CAPTURE(seed);
+    const auto options = chaos_options(seed);
+    CAPTURE(seed, options.snapshot_every, options.max_append_bytes);
 
-    cluster c{size, seed};
+    cluster c{size, seed, options};
     std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
     // Every command is distinct, so two entries of the same term at the same index differ if Raft mixes them up.
     std::uint64_t next_key = 0;
@@ -646,10 +711,10 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     const bool stable = c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 500);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(stable);
-    // Commands, not only no-ops, reached the log. This test once went on passing with no-ops alone, after step 8.2
-    // had turned the gets it submitted into ReadIndex reads.
-    const auto entries = c.node(require_leader(c)).log();
-    CHECK(std::ranges::count(entries, hammurabi::raft::entry_kind::command, &hammurabi::raft::log_entry::kind) > 0);
+    // Commands, not only no-ops, were committed. This test once went on passing with no-ops alone, after step 8.2
+    // had turned the gets it submitted into ReadIndex reads. The checker counts them: with snapshots, the log itself
+    // may hold none of them any more.
+    CHECK(c.checker().committed_count(hammurabi::raft::entry_kind::command) > 0);
 }
 
 TEST_CASE("cluster: three clients without faults complete every operation", "[sim]") {
@@ -698,9 +763,10 @@ TEST_CASE("cluster: under chaos, the clients' history stays linearizable", "[sim
     constexpr tick_t chaos_ticks = 3000;
 
     const auto seed = GENERATE(from_range(chaos_seeds(20)));
-    CAPTURE(seed);
+    const auto options = chaos_options(seed);
+    CAPTURE(seed, options.snapshot_every, options.max_append_bytes);
 
-    cluster c{size, seed};
+    cluster c{size, seed, options};
     std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
     // The think time spreads each client's operations over the whole chaos phase. Clients give up sooner than by
     // default, so faults leave operations with unknown outcomes, which the checker must handle. Two keys and 100
@@ -793,6 +859,51 @@ TEST_CASE("cluster: after all nodes restart, the committed data is still there",
     CHECK(c.machines_agree());
 }
 
+TEST_CASE("cluster: a follower that missed compacted entries catches up through InstallSnapshot", "[sim][snapshot]") {
+    using namespace hammurabi::sim;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed, {.snapshot_every = 5}};
+    REQUIRE(c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 300));
+    const hammurabi::raft::node_id follower = require_leader(c) % 3 + 1;
+
+    run_clients(c, 1);
+    const auto follower_last = c.node(follower).last_log_index();
+    c.crash(follower);
+    c.add_client({});
+    REQUIRE(c.run_until([&c]() -> bool { return c.clients_done(); }, 5000)); // two of three nodes still commit
+    // The leader no longer holds the entry the follower needs next: only its snapshot can bring it up to date.
+    REQUIRE(c.node(require_leader(c)).snapshot_index() > follower_last);
+
+    c.restart(follower);
+    REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 500));
+    CHECK(c.machines_agree());
+}
+
+TEST_CASE("cluster: after all nodes restart from their snapshots, the committed data is still there",
+          "[sim][snapshot]") {
+    using namespace hammurabi::sim;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed, {.snapshot_every = 5}};
+    run_clients(c, 2);
+    const auto before = c.machine(1);
+
+    for (hammurabi::raft::node_id id = 1; id <= 3; ++id) {
+        REQUIRE(c.node(id).snapshot_index() > 0);
+        c.crash(id);
+    }
+    restart_all(c, 3);
+    // Each state machine starts from its snapshot and replays the entries after it, once a new leader commits.
+    REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 500));
+    CHECK(c.machine(1) == before);
+    CHECK(c.machines_agree());
+}
+
 namespace {
 
 // Ticks n until its election timer fires, and returns the RequestVote it sends to peer.
@@ -826,6 +937,7 @@ TEST_CASE("persistence: a node that forgets its vote lets two leaders win the sa
     using namespace hammurabi::raft;
     using hammurabi::sim::invariant_checker;
     using hammurabi::sim::invariant_violation;
+    using hammurabi::sim::view_of;
 
     const std::vector<node_id> members{1, 2, 3}; // A, B, C
     const auto config_for = [&members](node_id self) {
@@ -846,7 +958,7 @@ TEST_CASE("persistence: a node that forgets its vote lets two leaders win the sa
         b.receive(answer_of(a, campaign(b, 1)));
         REQUIRE(b.current_role() == role::leader);
         REQUIRE(b.current_term() == 5);
-        check.observe_leader(2, 5, b.log(), 1);
+        check.observe_leader(2, 5, view_of(b), 1);
     } // 2. A crashes.
 
     SECTION("A restarts from its disk: it remembers its vote and refuses C") {
@@ -860,6 +972,6 @@ TEST_CASE("persistence: a node that forgets its vote lets two leaders win the sa
         c.receive(answer_of(a, campaign(c, 1))); // 3. C asks A for a vote in term 5
         REQUIRE(c.current_role() == role::leader);
         REQUIRE(c.current_term() == 5);
-        CHECK_THROWS_AS(check.observe_leader(3, 5, c.log(), 2), invariant_violation);
+        CHECK_THROWS_AS(check.observe_leader(3, 5, view_of(c), 2), invariant_violation);
     }
 }

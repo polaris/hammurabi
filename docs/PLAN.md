@@ -3167,6 +3167,27 @@ lossy datagrams.
   `caught_up` compares `last_log_index()`.
 - The chaos tests take `snapshot_every` from the seed: sometimes 0, mostly between 5 and 50, so both paths run.
 
+**Changes while building it:**
+- The cluster takes `cluster_options` with `snapshot_every` and `max_append_bytes`. The chaos tests draw both from
+  the seed, from a generator of their own, so every seed keeps the faults it had: `snapshot_every` is 0 for one
+  seed in four, else 5 to 50; `max_append_bytes` is 100 instead of 1300 for half the seeds. The states of the
+  chaos tests are a few hundred bytes, so with 1300-byte pieces every snapshot went in one piece, and collecting
+  pieces never ran under chaos. Counted for the default seeds: 57 of 90 chaos runs take snapshots, 34 send at
+  least one, and 5 send one in several pieces.
+- The invariant checker sees each log as a `log_view`: the snapshot's index and term, then the entries after it.
+  The node gets `snapshot_term()` for it.
+- The chaos test with proposals checked that the leader's log holds commands; after compaction it may hold none.
+  The checker now counts committed entries by kind (`committed_count`), and the test checks that commands were
+  committed.
+- A restore also answers every pending request whose index the snapshot covers, with `not_leader`: the node never
+  hands those entries out one by one. In practice the node is a follower by then, and the check at the end of
+  `take_output` would redirect them anyway; the loop keeps the replica right whatever the host's call pattern.
+- Two deliberately injected bugs were caught: a replica that ignores `restore`, and a snapshot that gets the state
+  from before the batch just applied. Both targeted tests failed for every seed, the linearizability test for 5
+  and 6 of 20 seeds.
+- The long run: 1000 seeds of all three chaos tests pass in a Debug build in under seven minutes; the two
+  targeted tests pass for 200 seeds.
+
 **Check:**
 - A follower that was down while the leader compacted catches up through InstallSnapshot, and its state machine
   equals the others'.

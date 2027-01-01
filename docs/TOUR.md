@@ -163,9 +163,9 @@ und 8.*
   [`memory_storage`](../include/hammurabi/raft/node.h#L60-L73).
 - [`output`](../include/hammurabi/raft/node.h#L85-L97): Nachrichten, ein Snapshot zum Neuaufsetzen, committete
   Einträge, fertige und gescheiterte Leseanfragen.
-- [`class node`](../include/hammurabi/raft/node.h#L99-L206): öffentliche Funktionen, die drei Rollen
-  ([Zeilen 127–150](../include/hammurabi/raft/node.h#L127-L150)) und die Member
-  ([Zeilen 191–205](../include/hammurabi/raft/node.h#L191-L205)).
+- [`class node`](../include/hammurabi/raft/node.h#L99-L207): öffentliche Funktionen, die drei Rollen
+  ([Zeilen 128–151](../include/hammurabi/raft/node.h#L128-L151)) und die Member
+  ([Zeilen 192–206](../include/hammurabi/raft/node.h#L192-L206)).
 
 **Achte auf:** Der Knoten hat keine Sockets, keine Uhr, keine Threads. Die einzige Wirkung nach außen sind Aufrufe
 von `storage`.
@@ -343,13 +343,14 @@ Index. [Zeile 126](../src/raft/node.cpp#L126) speichert die Stimme, bevor die An
 
 **Lesen**
 
-- [`class replica`](../include/hammurabi/replica/replica.h#L36-L66).
-- [`follows_session_rules`](../src/replica/replica.cpp#L41-L50): offensichtlich falsche Anfragen kommen gar nicht
+- [`class replica`](../include/hammurabi/replica/replica.h#L36-L69).
+- [`follows_session_rules`](../src/replica/replica.cpp#L42-L51): offensichtlich falsche Anfragen kommen gar nicht
   erst ins Log.
-- [`submit`](../src/replica/replica.cpp#L84-L115): Leseanfragen über ReadIndex, Schreibzugriffe über `propose`.
-- [`take_output`](../src/replica/replica.cpp#L117-L185): erst anwenden, dann Leseanfragen beantworten, dann
-  aufräumen.
-- [`to_response`](../src/replica/replica.cpp#L195-L206): aus dem Leader-Hinweis wird mit `std::optional::transform`
+- [`submit`](../src/replica/replica.cpp#L87-L118): Leseanfragen über ReadIndex, Schreibzugriffe über `propose`.
+- [`take_output`](../src/replica/replica.cpp#L120-L214): erst einen Snapshot einspielen, falls einer kommt, dann
+  anwenden, vielleicht kompaktieren, Leseanfragen beantworten und aufräumen. Die Snapshots kommen in Station 16
+  dran.
+- [`to_response`](../src/replica/replica.cpp#L224-L235): aus dem Leader-Hinweis wird mit `std::optional::transform`
   eine Client-Adresse.
 
 **Test dazu:** [eine wartende Leseanfrage nach Verlust der Mehrheit](../tests/unit/replica_tests.cpp#L570-L590).
@@ -379,20 +380,20 @@ werden. *Handbuch, Kapitel 12.*
 **Lesen**
 
 - Das Netz: [`send`](../tests/sim/network.h#L121-L137) und [`deliver`](../tests/sim/network.h#L140-L150).
-- Der Cluster: [`step`](../tests/sim/cluster.cpp#L67-L107), [`distribute`](../tests/sim/cluster.cpp#L129-L153),
-  [`crash` und `restart`](../tests/sim/cluster.cpp#L225-L237).
-- Der Invariantenprüfer: [`observe_leader`](../tests/sim/invariant_checker.cpp#L10-L21),
-  [`check_log_matching`](../tests/sim/invariant_checker.cpp#L35-L50),
-  [`check_leader_completeness`](../tests/sim/invariant_checker.cpp#L52-L66).
+- Der Cluster: [`step`](../tests/sim/cluster.cpp#L70-L110), [`distribute`](../tests/sim/cluster.cpp#L132-L156),
+  [`crash` und `restart`](../tests/sim/cluster.cpp#L228-L240).
+- Der Invariantenprüfer: [`observe_leader`](../tests/sim/invariant_checker.cpp#L17-L27),
+  [`check_log_matching`](../tests/sim/invariant_checker.cpp#L41-L59),
+  [`check_leader_completeness`](../tests/sim/invariant_checker.cpp#L66-L91).
 - Der simulierte Client: [`tick`](../tests/sim/client.cpp#L39-L53), [`receive`](../tests/sim/client.cpp#L55-L89),
   [`abandon`](../tests/sim/client.cpp#L146-L161).
 - Der Linearisierbarkeitsprüfer: [die Spezifikation](../tests/sim/linearizability.cpp#L35-L65),
   [die Suche](../tests/sim/linearizability.cpp#L100-L134),
   [pro Schlüssel](../tests/sim/linearizability.cpp#L158-L173).
-- Chaos: [Fehlerlagen](../tests/sim/sim_tests.cpp#L76-L99), [Abstürze](../tests/sim/sim_tests.cpp#L118-L133),
-  [Invarianten unter Chaos](../tests/sim/sim_tests.cpp#L605-L653),
-  [Linearisierbarkeit unter Chaos](../tests/sim/sim_tests.cpp#L694-L733),
-  [die vergessene Stimme](../tests/sim/sim_tests.cpp#L824-L865).
+- Chaos: [Fehlerlagen](../tests/sim/sim_tests.cpp#L95-L118), [Abstürze](../tests/sim/sim_tests.cpp#L137-L152),
+  [Invarianten unter Chaos](../tests/sim/sim_tests.cpp#L669-L718),
+  [Linearisierbarkeit unter Chaos](../tests/sim/sim_tests.cpp#L759-L799),
+  [die vergessene Stimme](../tests/sim/sim_tests.cpp#L935-L977).
 
 **Ausprobieren**
 
@@ -601,8 +602,9 @@ Byte lesen.
 
 ## Station 16: Snapshots
 
-**Ziel:** Verstehen, wie hammurabi das Log begrenzt: der Zustand als Bytes, ein Snapshot vor dem Log und
-InstallSnapshot in Stücken für Follower, die zu weit zurückliegen. *Handbuch, Kapitel 13.*
+**Ziel:** Verstehen, wie hammurabi das Log begrenzt: der Zustand als Bytes, ein Snapshot vor dem Log,
+InstallSnapshot in Stücken für Follower, die zu weit zurückliegen, und die Replica, die entscheidet, wann ein
+Snapshot entsteht. *Handbuch, Kapitel 13.*
 
 **Lesen**
 
@@ -623,14 +625,23 @@ InstallSnapshot in Stücken für Follower, die zu weit zurückliegen. *Handbuch,
 - Die Tests in [`raft_snapshot_tests.cpp`](../tests/unit/raft_snapshot_tests.cpp), zuletzt
   [`lagging_cluster`](../tests/unit/raft_snapshot_tests.cpp#L165-L267) und
   [der Test mit der verlustbehafteten Verbindung](../tests/unit/raft_snapshot_tests.cpp#L770-L808).
+- Die Replica: [wann sie kompaktiert](../src/replica/replica.cpp#L175-L180) und
+  [wie sie einen Snapshot einspielt](../src/replica/replica.cpp#L128-L142).
+- Die Simulation: [`log_view`](../tests/sim/invariant_checker.h#L24-L32), wie der Invariantenprüfer ein
+  kompaktiertes Log sieht; [`chaos_options`](../tests/sim/sim_tests.cpp#L82-L92), wie oft die Chaos-Läufe
+  Snapshots nehmen; und die gezielten Tests [InstallSnapshot nach einem
+  Absturz](../tests/sim/sim_tests.cpp#L862-L883) und [Neustart aller Knoten aus ihren
+  Snapshots](../tests/sim/sim_tests.cpp#L885-L905).
 
 **Achte auf:** die Reihenfolge der Speicheraufrufe in `compact` und in `install`; sie ist verschieden, und beide
-Reihenfolgen haben ihren Grund. Und darauf, dass `restore` in `output` vor `committed` steht.
+Reihenfolgen haben ihren Grund. Und darauf, dass `restore` in `output` vor `committed` steht und die Replica ihn
+deshalb vor der Schleife über die Einträge einspielt.
 
 **Ausprobieren**
 
 ```sh
 ./build/Debug/tests/unit/unit_tests "[install]"
+./build/Debug/tests/sim/sim_tests "[snapshot]"
 ```
 
 **Fragen**
@@ -639,6 +650,8 @@ Reihenfolgen haben ihren Grund. Und darauf, dass `restore` in `output` vor `comm
 2. Ein Stück kommt an, dessen Versatz nicht zu dem passt, was der Follower hat. Was antwortet er, und was macht
    der Leader damit?
 3. Warum zählt eine `install_snapshot_reply` für ReadIndex?
+4. Warum ruft die Replica `compact` direkt nach der Schleife über die committeten Einträge und mit dem Index des
+   letzten davon?
 
 <details><summary>Antworten</summary>
 
@@ -651,6 +664,9 @@ Reihenfolgen haben ihren Grund. Und darauf, dass `restore` in `output` vor `comm
 3. Jede Antwort im aktuellen Term beweist, dass der Follower diesen Leader anerkannte, als er sie schickte; die
    Runde darin sagt, wann. Ohne sie fehlte während einer Übertragung die Bestätigung dieses Followers, und
    Lesezugriffe warteten länger oder scheiterten.
+4. Die Bytes müssen zu genau einem Index passen. Nach der Schleife hat die Zustandsmaschine alles bis zum letzten
+   herausgegebenen Eintrag angewendet und nichts darüber hinaus; genau das ist dieser Index. An einer anderen
+   Stelle gehörte der Zustand zu einem anderen Index, und Einträge gingen verloren oder wirkten doppelt.
 
 </details>
 
@@ -669,7 +685,7 @@ Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
    [`send`](../src/net/client.cpp#L106-L152) und [`try_server`](../src/net/client.cpp#L154-L183).
 3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L195-L223) den Frame, dekodiert die Anfrage und wartet
    in [`async_submit`](../src/net/host.cpp#L181-L193).
-4. [`replica::submit`](../src/replica/replica.cpp#L84-L115) kodiert den Befehl und ruft
+4. [`replica::submit`](../src/replica/replica.cpp#L87-L118) kodiert den Befehl und ruft
    [`node::propose`](../src/raft/node.cpp#L389-L401).
 5. `propose` hängt den Eintrag über [`append_to_log`](../src/raft/node.cpp#L258-L261) an; das landet in
    [`file_storage::append`](../src/storage/file_storage.cpp#L177-L188) mit einem `fsync`.
@@ -680,7 +696,7 @@ Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
    [`handle(append_entries)`](../src/raft/node.cpp#L139-L185) speichert den Eintrag und antwortet.
 8. Zurück auf Knoten 1: [`handle(append_entries_reply)`](../src/raft/node.cpp#L269-L299) erhöht `match_index`,
    [`maybe_advance_commit`](../src/raft/node.cpp#L331-L345) erkennt die Mehrheit.
-9. [`replica::take_output`](../src/replica/replica.cpp#L117-L185) wendet den Eintrag mit
+9. [`replica::take_output`](../src/replica/replica.cpp#L120-L214) wendet den Eintrag mit
    [`state_machine::apply`](../src/kv/state_machine.cpp#L90-L135) an und findet den wartenden Client in `pending_`.
 10. [`flush`](../src/net/host.cpp#L230-L250) postet den Handler, `serve_client` schreibt die Antwort, und
     [`report`](../apps/cli/main.cpp#L56-L81) druckt „ok“.
