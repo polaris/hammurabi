@@ -27,6 +27,7 @@ Die Kapitel davor begründen jede Entscheidung dort, wo sie wirkt. Dieses Kapite
     [Wie ändern sich die Mitglieder?], [um einen Voter auf einmal, ohne Joint Consensus], [alte und neue Mehrheiten überschneiden sich von selbst; jede Änderung ist ein gewöhnlicher Eintrag], [@kap-mitglieder-aendern],
     [Wie kommt ein neuer Server dazu?], [als Learner; der Leader befördert ihn, sobald er aufgeholt hat], [ein leerer Voter hielte Commits auf], [@kap-mitglieder-befoerdern],
     [Was hält entfernte Server ab?], [RequestVote ignorieren, solange ein Leader lebt], [eine Bedingung an einer Stelle; der Leader schickt ihnen nichts mehr], [@kap-mitglieder-regel6],
+    [Wer darf um Stimmen werben?], [jeder Voter, und ein früherer Voter, bis seine Entfernung committed ist], [vielleicht kann nur er gewählt werden; einen früheren Learner braucht keine Mehrheit], [@kap-mitglieder-regel8],
     [Wie ändert ein Betreiber die Mitglieder?], [Admin-Anfragen im Client-Protokoll, ohne Session], [jede nennt den Zustand, den sie will, also ändert eine Wiederholung nichts; Leader-Suche und Wiederholen kommen vom Client], [@kap-mitglieder-admin],
     [Wann ist eine Änderung fertig?], [wenn ihr Eintrag committed ist], [wie bei einem Befehl; Voter wird ein neuer Server danach von selbst], [@kap-mitglieder-replica],
     [Was fehlt bewusst?], [Joint Consensus, PreVote, Leadership Transfer], [für das Ziel nicht nötig; jedes wäre ein eigenes Projekt], [@kap-grenzen],
@@ -48,6 +49,9 @@ Die Kapitel davor begründen jede Entscheidung dort, wo sie wirkt. Dieses Kapite
     [Wie werden seltene Abläufe getestet?], [deterministische Simulation], [jeder Lauf wiederholbar aus einem Seed], [@kap-tests],
     [Woran erkennt der Test Fehler?], [Invarianten und Linearisierbarkeit], [prüft die Eigenschaften selbst, nicht einzelne Abläufe], [@kap-tests],
     [Wie wird Eingabe von außen geprüft?], [libFuzzer mit Sanitizern], [findet Abstürze und mehrdeutige Kodierungen in Sekunden], [@kap-tests],
+    [Wie prüft der Test Änderungen der Mitglieder?], [in jedem Log: aufeinanderfolgende Konfigurationen um höchstens einen Voter verschieden], [eine Konfiguration gilt ab dem Anhängen, also schon vor dem Commit; geprüfte Einträge merkt sich der Prüfer nach Index und Term], [@kap-tests],
+    [Wann gibt der simulierte Admin auf?], [nie], [Admin-Anfragen sind idempotent, und der Chaos-Test braucht ein festes Ende, um die Konfiguration zu vergleichen], [@kap-tests-mitglieder],
+    [Wie ändert der Chaos-Test die Mitglieder?], [wie ein ungeduldiger Betreiber: eins bis fünf Mitglieder, ohne auf Beförderungen zu warten, aber nie den letzten Voter], [Änderungen überschneiden sich mit Beförderungen (Regel 2), und mit zwei Votern fällt das Fehlen von Regel 8 auf], [@kap-tests-chaos-mitglieder],
   ),
   caption: [Die wichtigsten Entscheidungen. Die Begründungen in voller Länge stehen in den genannten Kapiteln, meist in einem Kasten „Entscheidung“.],
 ) <tab-entscheidungen>

@@ -6,6 +6,7 @@
 #include <hammurabi/kv/command.h>
 #include <hammurabi/kv/protocol.h>
 #include <hammurabi/overloaded.h>
+#include <hammurabi/raft/codec.h>
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
@@ -91,9 +92,10 @@ hammurabi::sim::cluster_options chaos_options(std::uint64_t seed) {
     return options;
 }
 
-// A new fault configuration for one epoch: maybe a partition, plus some loss, duplication and delay.
+// A new fault configuration for one epoch: maybe a partition, plus some loss, duplication and delay. ids are the
+// nodes of the cluster (cluster::node_ids), which change when members do.
 void apply_random_faults(hammurabi::sim::network<hammurabi::raft::envelope>& net, std::mt19937_64& rng,
-                         std::size_t size) {
+                         const std::vector<hammurabi::raft::node_id>& ids) {
     using namespace hammurabi::sim;
     using hammurabi::raft::node_id;
 
@@ -102,14 +104,14 @@ void apply_random_faults(hammurabi::sim::network<hammurabi::raft::envelope>& net
     if (layout == 1) {
         // Random 2-way split: a coin flip per node. Not std::shuffle, whose result differs between standard libraries.
         std::set<node_id> side;
-        for (node_id id = 1; id <= size; ++id) {
+        for (const auto id : ids) {
             if (rng() % 2 == 0) {
                 side.insert(id);
             }
         }
         net.partition({side}); // the nodes not in side form the other half
     } else if (layout == 2) {
-        net.isolate(static_cast<node_id>(random_between(rng, 1, size)));
+        net.isolate(ids[random_between(rng, 0, ids.size() - 1)]);
     } // layout == 0: no partition, so leaders can get elected before the next fault
 
     net.set_loss(static_cast<int>(random_between(rng, 0, 200)));
@@ -119,40 +121,42 @@ void apply_random_faults(hammurabi::sim::network<hammurabi::raft::envelope>& net
 
 // Loss, duplication and delay between clients and nodes, and sometimes one node unreachable for every client.
 void apply_random_client_faults(hammurabi::sim::network<hammurabi::sim::client_packet>& net, std::mt19937_64& rng,
-                                std::size_t size) {
+                                const std::vector<hammurabi::raft::node_id>& ids) {
     using namespace hammurabi::sim;
-    using hammurabi::raft::node_id;
 
     net.heal();
     if (rng() % 4 == 0) {
-        net.isolate(endpoint::node(static_cast<node_id>(random_between(rng, 1, size))));
+        net.isolate(endpoint::node(ids[random_between(rng, 0, ids.size() - 1)]));
     }
     net.set_loss(static_cast<int>(random_between(rng, 0, 200)));
     net.set_duplication(static_cast<int>(random_between(rng, 0, 200)));
     net.set_delay(1, random_between(rng, 1, 5));
 }
 
-// Sometimes crashes a node or restarts a crashed one. At most a minority is down at any time, so the others can
-// still elect a leader and commit.
-void apply_random_crashes(hammurabi::sim::cluster& c, std::mt19937_64& rng, std::size_t size) {
+// Sometimes crashes a node or restarts a crashed one. At most a minority of the nodes is down at any time, so the
+// others can still elect a leader and commit. With members changing, that is a minority of ids, which may hold a
+// node not yet added or one removed: the voters' majority may be down for a while, until a restart.
+void apply_random_crashes(hammurabi::sim::cluster& c, std::mt19937_64& rng,
+                          const std::vector<hammurabi::raft::node_id>& ids) {
     using hammurabi::raft::node_id;
     using hammurabi::sim::random_between;
 
     std::vector<node_id> up;
     std::vector<node_id> down;
-    for (node_id id = 1; id <= size; ++id) {
+    for (const auto id : ids) {
         (c.is_up(id) ? up : down).push_back(id);
     }
     const auto roll = rng() % 4;
     if (roll == 0 && !down.empty()) {
         c.restart(down[random_between(rng, 0, down.size() - 1)]);
-    } else if (roll == 1 && down.size() < (size - 1) / 2) {
+    } else if (roll == 1 && down.size() < (ids.size() - 1) / 2) {
         c.crash(up[random_between(rng, 0, up.size() - 1)]);
     }
 }
 
-void restart_all(hammurabi::sim::cluster& c, std::size_t size) {
-    for (hammurabi::raft::node_id id = 1; id <= size; ++id) {
+// Every node that is down, except those stopped for good.
+void restart_all(hammurabi::sim::cluster& c) {
+    for (const auto id : c.node_ids()) {
         if (!c.is_up(id)) {
             c.restart(id);
         }
@@ -216,6 +220,42 @@ hammurabi::raft::node_id require_leader(const hammurabi::sim::cluster& c) {
     }
     FAIL("no leader");
     return {}; // unreachable: FAIL throws, but the compiler can't see that either
+}
+
+// Everyone has caught up with a stable leader, and the leader's configuration holds exactly these members, all of
+// them voters: every change went through, and every node added was promoted.
+bool configured(const hammurabi::sim::cluster& c, const std::vector<hammurabi::raft::node_id>& members) {
+    const auto l = c.leader();
+    return l && c.caught_up() && c.node(*l).current_configuration() == hammurabi::sim::voters(members);
+}
+
+// How many voters the leader's configuration has; 0 without a leader.
+std::size_t leader_voters(const hammurabi::sim::cluster& c) {
+    const auto l = c.leader();
+    return l ? c.node(*l).current_configuration().voter_count() : 0;
+}
+
+// One change, as cluster.sh add and remove make it: start a node and add it, or remove a member. Keeps one to five
+// members: removing the leader of two is where rule 8 matters. Like an impatient operator, it does not wait until a
+// node it added is a voter, so its changes overlap with promotions (rule 2). But it removes nobody while the leader's
+// configuration has fewer than two voters: removing the last one is refused. Returns whether it made a change.
+// members is what the configuration holds once the admin is done.
+bool change_random_member(hammurabi::sim::cluster& c, std::mt19937_64& rng,
+                          std::vector<hammurabi::raft::node_id>& members) {
+    if (members.size() <= 1 || (members.size() < 5 && rng() % 2 == 0)) {
+        const auto id = c.start_node();
+        c.add_member(id);
+        members.push_back(id); // a new id is the highest: members stays sorted
+        return true;
+    }
+    if (leader_voters(c) < 2) {
+        return false; // the learners do not count yet
+    }
+    const auto gone =
+        members.begin() + static_cast<std::ptrdiff_t>(hammurabi::sim::random_between(rng, 0, members.size() - 1));
+    c.remove_member(*gone); // the leader too, sometimes (rule 5)
+    members.erase(gone);
+    return true;
 }
 
 } // namespace
@@ -451,6 +491,42 @@ TEST_CASE("invariant_checker: log matching compares only the indexes both logs s
                     invariant_violation);
 }
 
+TEST_CASE("invariant_checker: consecutive configurations in a log differ in at most one voter", "[sim][membership]") {
+    using namespace hammurabi::sim;
+    using hammurabi::raft::configuration;
+    using hammurabi::raft::entry_kind;
+    using hammurabi::raft::log_entry;
+
+    const auto entry_of = [](const configuration& config, hammurabi::raft::term_t term) {
+        return log_entry{.term = term, .kind = entry_kind::configuration, .data = hammurabi::raft::encode(config)};
+    };
+    const auto three = voters({1, 2, 3});
+    auto learner = voters({1, 2, 3, 4});
+    learner.members.back().voter = false;
+    const std::vector<log_entry> log{
+        entry_of(learner, 1), entry_of(voters({1, 2, 3, 4}), 1), {.term = 1}, entry_of(voters({2, 3, 4}), 1)};
+
+    invariant_checker check;
+    // Snapshot {1, 2, 3}, then a learner, its promotion, a command, and a removal: one voter at a time.
+    CHECK_NOTHROW(check.check_configurations(1, {.snapshot_config = &three, .entries = log}));
+
+    // The logs below hold other entries at the same indexes, so they carry term 2: an entry with the same index and
+    // term counts as checked already, by Log Matching.
+    SECTION("two voters at once are caught, right after the snapshot too") {
+        const std::vector<log_entry> jump{entry_of(voters({1, 2, 3, 4, 5}), 2)};
+        CHECK_THROWS_AS(check.check_configurations(2, {.snapshot_config = &three, .entries = jump}),
+                        invariant_violation);
+    }
+    SECTION("a node that joined has nothing to compare its first configuration with") {
+        const configuration none;
+        const std::vector<log_entry> joined{entry_of(voters({1, 2, 3, 4, 5}), 2)};
+        CHECK_NOTHROW(check.check_configurations(4, {.snapshot_config = &none, .entries = joined}));
+        const std::vector<log_entry> jump{entry_of(voters({1, 2, 3, 4, 5}), 2), entry_of(voters({1, 2}), 2)};
+        CHECK_THROWS_AS(check.check_configurations(5, {.snapshot_config = &none, .entries = jump}),
+                        invariant_violation); // the second one is compared with the first
+    }
+}
+
 TEST_CASE("invariant_checker: the same index handed out twice must be the same entry", "[sim]") {
     using namespace hammurabi::sim;
     using hammurabi::raft::log_entry;
@@ -653,14 +729,14 @@ TEST_CASE("cluster: chaos, then heal → a stable leader", "[sim][chaos]") {
     std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
 
     while (c.now() < chaos_ticks) {
-        apply_random_faults(c.net(), chaos, size);
-        apply_random_crashes(c, chaos, size);
+        apply_random_faults(c.net(), chaos, c.node_ids());
+        apply_random_crashes(c, chaos, c.node_ids());
         // Epochs, not single ticks: a fault must last long enough for elections to happen.
         c.run_for(std::min(random_between(chaos, 50, 300), chaos_ticks - c.now()));
     }
 
     calm(c.net());
-    restart_all(c, size);
+    restart_all(c);
     const bool stable = c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 500);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(stable);
@@ -686,8 +762,8 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
 
     // The cluster checks the invariants after every step and throws on a violation, with the history attached.
     while (c.now() < chaos_ticks) {
-        apply_random_faults(c.net(), chaos, size);
-        apply_random_crashes(c, chaos, size);
+        apply_random_faults(c.net(), chaos, c.node_ids());
+        apply_random_crashes(c, chaos, c.node_ids());
         const auto epoch_end = std::min(c.now() + random_between(chaos, 50, 300), chaos_ticks);
         while (c.now() < epoch_end) {
             // Every node in the leader role, so stale leaders in a minority also append entries that must be
@@ -707,7 +783,7 @@ TEST_CASE("cluster: chaos with proposals keeps every safety invariant", "[sim][c
     }
 
     calm(c.net());
-    restart_all(c, size);
+    restart_all(c);
     const bool stable = c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 500);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(stable);
@@ -777,15 +853,15 @@ TEST_CASE("cluster: under chaos, the clients' history stays linearizable", "[sim
     }
 
     while (c.now() < chaos_ticks) {
-        apply_random_faults(c.net(), chaos, size);
-        apply_random_client_faults(c.client_net(), chaos, size);
-        apply_random_crashes(c, chaos, size);
+        apply_random_faults(c.net(), chaos, c.node_ids());
+        apply_random_client_faults(c.client_net(), chaos, c.node_ids());
+        apply_random_crashes(c, chaos, c.node_ids());
         c.run_for(std::min(random_between(chaos, 50, 300), chaos_ticks - c.now()));
     }
 
     calm(c.net());
     calm(c.client_net());
-    restart_all(c, size);
+    restart_all(c);
     const bool done = c.run_until([&c]() -> bool { return c.clients_done(); }, 10'000);
     UNSCOPED_INFO(c.describe() << c.history());
     REQUIRE(done);
@@ -852,7 +928,7 @@ TEST_CASE("cluster: after all nodes restart, the committed data is still there",
     for (hammurabi::raft::node_id id = 1; id <= 3; ++id) {
         c.crash(id);
     }
-    restart_all(c, 3);
+    restart_all(c);
     // Commit index and state machines start from zero; a new leader commits its no-op, and everyone replays.
     REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 500));
     CHECK(c.machine(1) == before); // data and sessions
@@ -897,11 +973,165 @@ TEST_CASE("cluster: after all nodes restart from their snapshots, the committed 
         REQUIRE(c.node(id).snapshot_index() > 0);
         c.crash(id);
     }
-    restart_all(c, 3);
+    restart_all(c);
     // Each state machine starts from its snapshot and replays the entries after it, once a new leader commits.
     REQUIRE(c.run_until([&c]() -> bool { return c.caught_up(); }, 500));
     CHECK(c.machine(1) == before);
     CHECK(c.machines_agree());
+}
+
+TEST_CASE("cluster: a node started later is added, catches up through a snapshot and becomes a voter",
+          "[sim][membership]") {
+    using namespace hammurabi::sim;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed, {.snapshot_every = 5}};
+    run_clients(c, 1); // the leader has compacted its log: the new node can only start from the snapshot
+    const auto added = c.start_node();
+    CHECK(added == 4);
+    c.add_member(added);
+    // ok comes once node 4 is in a committed configuration, as a learner; the leader promotes it when it has caught
+    // up (rule 4).
+    REQUIRE(c.run_until([&c]() -> bool { return c.admin_done(); }, 500));
+    REQUIRE(c.run_until([&c]() -> bool { return configured(c, {1, 2, 3, 4}); }, 500));
+    CHECK(c.node(added).snapshot_index() > 0);
+    CHECK(c.machines_agree());
+
+    c.add_client({});
+    REQUIRE(c.run_until([&c]() -> bool { return c.clients_done(); }, 5000)); // now four voters commit
+    check_all_completed(c.operations());
+}
+
+TEST_CASE("cluster: a removed follower is stopped, and the others go on", "[sim][membership]") {
+    using namespace hammurabi::sim;
+    using hammurabi::raft::node_id;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    REQUIRE(c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 300));
+    const node_id follower = require_leader(c) % 3 + 1;
+    c.remove_member(follower);
+    REQUIRE(c.run_until([&c]() -> bool { return c.admin_done(); }, 500));
+    c.stop_removed();
+    CHECK_FALSE(c.is_up(follower));
+
+    std::vector<node_id> rest{1, 2, 3};
+    std::erase(rest, follower);
+    CHECK(c.node_ids() == rest);
+    check_all_completed(run_clients(c, 1)); // two voters of two commit
+    CHECK(configured(c, rest));
+}
+
+TEST_CASE("cluster: a removed leader steps down, and the others elect a new one", "[sim][membership]") {
+    using namespace hammurabi::sim;
+    using hammurabi::raft::node_id;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    REQUIRE(c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 300));
+    const auto old_leader = require_leader(c);
+    c.remove_member(old_leader);
+    REQUIRE(c.run_until([&c]() -> bool { return c.admin_done(); }, 500));
+    // Rule 5: it led until the removal was committed, then stepped down. The answer came after that.
+    CHECK(c.node(old_leader).current_role() == hammurabi::raft::role::follower);
+
+    c.stop_removed();
+    std::vector<node_id> rest{1, 2, 3};
+    std::erase(rest, old_leader);
+    REQUIRE(c.run_until([&]() -> bool { return configured(c, rest); }, 500));
+    CHECK(require_leader(c) != old_leader);
+}
+
+TEST_CASE("cluster: a removed node that missed its removal cannot depose the leader", "[sim][membership]") {
+    using namespace hammurabi::sim;
+    using hammurabi::raft::node_id;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(5)));
+    CAPTURE(seed);
+
+    cluster c{3, seed};
+    REQUIRE(c.run_until([&c]() -> bool { return c.has_stable_leader(); }, 300));
+    const auto leader = require_leader(c);
+    const node_id removed = leader % 3 + 1;
+    c.net().isolate(removed); // it never hears of its removal, and the leader stops sending to it once it is out
+    c.remove_member(removed);
+    REQUIRE(c.run_until([&c]() -> bool { return c.admin_done(); }, 500));
+    c.net().heal();
+
+    // Not stopped: it times out again and again and asks for votes in ever higher terms. Rule 6: the leader and the
+    // follower that hears from it ignore those requests, so nobody takes up the higher terms.
+    const auto term = c.node(leader).current_term();
+    c.run_for(500);
+    CHECK(c.node(removed).current_term() > term);
+    CHECK(require_leader(c) == leader);
+    CHECK(c.node(leader).current_term() == term);
+}
+
+TEST_CASE("cluster: members change under chaos, and the history stays linearizable", "[sim][chaos][membership]") {
+    using namespace hammurabi::sim;
+    using hammurabi::raft::node_id;
+
+    constexpr tick_t chaos_ticks = 3000;
+
+    const auto seed = GENERATE(from_range(chaos_seeds(20)));
+    auto options = chaos_options(seed);
+    // A configuration entry must fit into one message, or propose_configuration refuses it and the admin gets
+    // invalid_change. Five members with addresses like "n12" take 112 bytes: 13 for the entry, 4 for the count and
+    // 19 per member. With 150, snapshots, which start with the configuration, still go in several pieces.
+    options.max_append_bytes = std::max<std::size_t>(options.max_append_bytes, 150);
+    CAPTURE(seed, options.snapshot_every, options.max_append_bytes);
+
+    cluster c{3, seed, options};
+    std::mt19937_64 chaos{seed ^ 0x9E3779B97F4A7C15};
+    const client_config cfg{.retry_after = 20, .give_up_after = 150, .max_think = 150, .operations = 25, .keys = 2};
+    for (int i = 0; i < 3; ++i) {
+        c.add_client(cfg);
+    }
+    std::vector<node_id> members = c.node_ids(); // what the configuration holds once the admin is done
+    std::size_t changes = 0;
+
+    // The cluster checks every invariant after every step, the configurations in every log included.
+    while (c.now() < chaos_ticks) {
+        // A removed node runs on until the next epoch: long enough to miss its removal and ask for votes.
+        c.stop_removed();
+        apply_random_faults(c.net(), chaos, c.node_ids());
+        apply_random_client_faults(c.client_net(), chaos, c.node_ids());
+        apply_random_crashes(c, chaos, c.node_ids());
+        const auto epoch_end = std::min(c.now() + random_between(chaos, 50, 300), chaos_ticks);
+        while (c.now() < epoch_end) {
+            // One change at a time, as an operator makes them: about every 100 ticks once the last one is done.
+            if (c.admin_done() && random_between(chaos, 0, 99) == 0 && change_random_member(c, chaos, members)) {
+                ++changes;
+            }
+            c.step();
+        }
+    }
+
+    c.stop_removed();
+    calm(c.net());
+    calm(c.client_net());
+    restart_all(c);
+    const bool done = c.run_until([&c]() -> bool { return c.clients_done() && c.admin_done(); }, 10'000);
+    UNSCOPED_INFO(c.describe() << c.history());
+    REQUIRE(done);
+    c.stop_removed();
+    REQUIRE(c.run_until([&]() -> bool { return configured(c, members); }, 1000));
+    CHECK(c.machines_agree());
+    // Every change ended as a committed configuration entry at least; an added node's promotion is one more.
+    CHECK(c.checker().committed_count(hammurabi::raft::entry_kind::configuration) >= changes);
+
+    const auto ops = c.operations();
+    const auto bad = non_linearizable_key(ops);
+    if (bad) {
+        UNSCOPED_INFO("not linearizable on key " << *bad << ":\n" << operations_on(ops, *bad));
+    }
+    CHECK_FALSE(bad.has_value());
 }
 
 namespace {

@@ -166,6 +166,18 @@ TEST_CASE("client: follows a leader hint at once", "[sim]") {
     CHECK(request_in(redirected) == request_in(first));
 }
 
+TEST_CASE("client: learns a node started later, follows a hint to it and tries it in turn", "[sim][membership]") {
+    auto c = make_client();
+    c.learn("n4", 4);
+    const auto first = register_as_7(c);
+    c.receive(answer(first, kv::not_leader{.leader_address = "n4"}), 3);
+    const auto redirected = sent(c);
+    CHECK(redirected.to == endpoint::node(4));
+    c.receive(answer(redirected, kv::not_leader{}), 4); // no_leader_backoff = 3
+    c.tick(7);
+    CHECK(sent(c).to == endpoint::node(1)); // after 4 comes 1 again
+}
+
 TEST_CASE("client: without a hint, waits, then tries the next node", "[sim]") {
     auto c = make_client();
     const auto first = register_as_7(c);

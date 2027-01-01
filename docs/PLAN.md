@@ -690,7 +690,9 @@ term, different content. A forgotten `--bootstrap` only leaves a server that wai
 **Limits.** No joint consensus. No leadership transfer: after the leader removes itself, the cluster waits an
 election timeout. A learner that never catches up stays a learner until it is removed. A former voter that
 never hears that its removal is committed asks for votes, in ever higher terms, until it is shut down; rule 6
-keeps it from disturbing a cluster that has a leader.
+keeps it from disturbing a cluster that has a leader. After adding a server, an operator should wait until
+`members` lists it as a voter before removing another: a learner does not count yet, and removing voters while
+the new ones are still learners can leave too few voters, or none, which the leader refuses.
 
 ---
 
@@ -3509,6 +3511,65 @@ linearizability hold. The handbook explains all of phase 11.
 
 **Check:** the new chaos test and the long run pass, and so do the sanitizer build, clang-tidy and the fuzzer.
 
+**Changes while building it:**
+- The cluster got `start_node`, `add_member`, `remove_member` and `stop_removed`, and a simulated admin
+  (`tests/sim/admin.h`) that works like `hammurabi-cli add-node`: one request at a time, at the node that last
+  looked like the leader; it follows a hint at once, asks the same node again after `change_in_progress`, and
+  never gives up. That is safe because admin requests are idempotent, and the chaos test needs a fixed end to
+  compare the configuration with. Any other rejection throws: it means a broken test. The simulated clients
+  learned to `learn` a node started later.
+- The invariant checker checks the configurations in every log, not only the leader's: a configuration is in
+  effect when appended, on every node. Each configuration entry after the snapshot is compared with the one
+  before it; entries already checked are remembered by index and term, which Log Matching makes safe. A node that
+  joined has a snapshot without members, so its first configuration is compared with nothing and not remembered.
+  The node got `snapshot_configuration()` for this.
+- A configuration entry must fit into one message: five members with addresses like `n12` take 112 bytes. The
+  chaos seeds that set `max_append_bytes` to 100 failed with `invalid_change`, so the membership chaos test
+  raises it to at least 150.
+- **Rule 8, found by the chaos test.** In the first run of 1000 seeds, seed 960 ended stuck: a leader had
+  appended its own removal and lost its leadership before the entry was committed. The only voter of the new
+  configuration lacked the entry and still counted with the old one, so it needed the old leader's vote, which
+  the old leader refused because the voter's log was behind; and the old leader, no longer a voter, never asked
+  for votes. This is Figure 4.6 of the dissertation, whose §4.2.2 says that a server outside its own latest
+  configuration should still start elections until that configuration is committed. `node::may_campaign` now lets
+  a former voter do so (section 5.14, rule 8); a former learner still never asks, as nobody needs its vote. Two
+  unit tests cover it, one with the two servers of Figure 4.6; both fail without the rule.
+- **The test model, in three versions.** The first kept three to five members and removed any of them. Besides
+  seed 960, seed 910 failed with `invalid_change`: the test had removed voters while the nodes it added were still
+  learners (down or behind) until one voter with three learners was left, and removing the last voter is refused.
+  The system was right. The second version waited, like a careful operator, until every added node was a voter.
+  All 1000 seeds passed, but mutation runs showed that the test had gone blind: without rule 2 it no longer failed,
+  because changes hardly ever overlapped with promotions, and without rule 8 neither, because with at least three
+  voters the deadlock above ends once every node is up. The third version, the one kept, acts like an impatient
+  operator: one to five members, no waiting for promotions, but no removal while the leader's configuration has
+  fewer than two voters (`leader_voters`).
+- Mutation runs: each rule switched off with `false &&` in front of its condition, against the unit tests and
+  the simulation tests tagged `[membership]` and 1000 seeds of the membership chaos test.
+
+  | Rule switched off | Unit tests | Simulation, targeted | Chaos, 1000 seeds |
+  |---|---|---|---|
+  | 2: one change at a time | 3 fail | pass | 7 fail: 6 break safety (State Machine Safety, Leader Completeness), 1 `invalid_change` |
+  | 3: first an entry of the leader's term | 2 fail | pass | pass |
+  | 5: a leader that removes itself leads until the commit | 3 fail | "a removed leader steps down" fails | pass |
+  | 6: ignore RequestVote while a leader is heard | 2 fail | "a removed node that missed its removal" fails | pass |
+  | 8: a former voter asks for votes | 2 fail | pass | 127 stuck, among them seeds 8, 14 and 20 |
+
+  Rule 3 needs an exact sequence of events across two leaders that chance does not hit in 1000 runs; its unit
+  test replays it message by message. Rules 5 and 6 concern availability, and the chaos test stops removed nodes
+  at the next epoch anyway. Without rule 2 the per-log check "one voter per change" stays silent: every step in a
+  log still differs in one voter; the danger is two open steps that different nodes have taken to different
+  extents, and it shows in its consequences.
+- With seeds 1 to 20, a run makes 3 to 20 changes; 18 runs remove the leader at least once, 7 a node that had just
+  crashed, and 13 shrink the cluster to a single server for a while.
+- 335 tests pass (15 new in the simulation: 8 admin, 1 client, 1 checker, 4 cluster and 1 chaos test; 2 new unit
+  tests for rule 8), also with ASan and UBSan (`halt_on_error=1`); clang-tidy is clean. 1000 seeds of every
+  chaos test, 4000 runs, pass in just over nine minutes (555 s) in a Debug build. The fuzzer ran 60 s on a new
+  corpus (1.8 million inputs, no finding), and the smoke test passed three times.
+- Handbook: chapter 14 gets rule 8 with two figures and a decision box, the operator's wait after `add-node`, and
+  two questions; chapter 12 the simulation of members, the checker's configurations, the membership chaos test
+  with its three versions and the mutation table. Chapters 1, 15, 16 and the answers follow; so do README,
+  ARCHITECTURE.md, Appendix A and TOUR.md.
+
 ---
 
 ## Appendix A: Raft rules and where they live
@@ -3539,9 +3600,27 @@ Test names are quoted from `tests/unit/raft_node_tests.cpp` unless a file is nam
 | Client sessions / at-most-once execution (§8, dissertation §6.3) | 5.2 | `state_machine::apply` | `kv_tests.cpp`: "a retry executes once and answers the same result twice", "a retried put does not undo another client's later write", "eviction removes the least recently used session"; `replica_tests.cpp`: "a retried cas at the new leader answers ok, not cas_failed" |
 | Linearizable reads (§8, dissertation §6.4) | 5.1, 8.1, 8.2 | `request_read`, `replica::submit` | all `[read_index]` tests, e.g. "read_index: a leader cut off from the majority never confirms a read"; `sim_tests.cpp`: "cluster: under chaos, the clients' history stays linearizable" |
 | No-op entry at the start of each term (§8) | 4.3 | `become_leader` | "figure 8, situation 3"; "read_index: a new leader's read waits until an entry of its term is committed" |
+| Each server compacts its own committed entries into a snapshot; the snapshot keeps the last index and term (§7) | 10.2, 10.4 | `node::compact`, `replica::take_output` | `raft_snapshot_tests.cpp`: "compact replaces the handed-out prefix with a snapshot and persists both", "a node whose log is all snapshot still compares logs by the snapshot's last term"; `replica_tests.cpp`: "a replica takes a snapshot every snapshot_every applied entries" |
+| Leader: send InstallSnapshot to a follower whose next entry is compacted (§7) | 10.3 | `send_append_entries`, `send_snapshot_piece` | `raft_snapshot_tests.cpp`: "a leader sends its snapshot in pieces, one at a time, then the entries after it"; "the heartbeat sends again the piece a follower has not confirmed"; "a new snapshot in the middle of a transfer starts it over" |
+| InstallSnapshot: reply immediately if term < currentTerm (Figure 13) | 10.3 | `node::receive` → `reject_stale` | `raft_snapshot_tests.cpp`: "an install_snapshot from an older term is answered with the current term and dropped" |
+| InstallSnapshot: write the chunk at its offset, wait for more until done (Figure 13) | 10.3 | `handle(install_snapshot)` | `raft_snapshot_tests.cpp`: "a follower collects a snapshot piece by piece and installs it after the last one"; "a piece that does not continue the collected bytes is answered with where to go on"; "pieces that do not add up to the announced CRC are dropped" |
+| InstallSnapshot: keep the log after a matching last entry, else discard it; reset the state machine (Figure 13) | 10.3, 10.4 | `handle(install_snapshot)`, `install`, `replica::take_output` | `raft_snapshot_tests.cpp`: "a follower that has the snapshot's last entry needs no snapshot"; "installing a snapshot drops a conflicting suffix first, then replaces the whole log"; `replica_tests.cpp`: "a follower behind the leader's snapshot gets the leader's state from it" |
+| Membership rule 1: a configuration takes effect when appended, the previous one when it is truncated (dissertation §4.1) | 11.1 | `append_to_log`, `truncate_log_from`, `configuration_at` | `raft_membership_tests.cpp`: "a configuration entry takes effect when appended, and the one before when it is truncated away"; "of several configuration entries the latest counts, and truncation goes back to the one before" |
+| Only voters count: votes, commits, read confirmations (§4) | 11.1 | `become_leader_if_won`, `maybe_advance_commit`, `confirmed` | `raft_membership_tests.cpp`: "a learner is sent entries, but counts for neither votes nor commits"; "a learner's answer confirms no read"; "a learner, or a node that never was a member, starts no election" |
+| A snapshot carries the configuration at its last index (§4, §5) | 11.1 | `compact`, `install` | `raft_membership_tests.cpp`: "a snapshot carries the configuration as of its last index"; "a follower takes the configuration from the leader's snapshot" |
+| Rules 2 and 3: one change at a time, and only after an entry of the leader's term is committed (§4.1; the 2015 bug) | 11.2 | `propose_configuration`, `change_blocked` | `raft_membership_tests.cpp`: "a leader refuses a configuration change, and says why"; "a new leader changes the configuration only after an entry of its term is committed" |
+| Rule 4: new servers join as learners and are promoted once caught up (§4.2.1) | 11.2, 11.3 | `maybe_change_members`, `replica::submit(admin_request)` | `raft_membership_tests.cpp`: "a learner is promoted once it has caught up, and not before"; `replica_tests.cpp`: `[replica][membership]`; `sim_tests.cpp`: "cluster: a node started later is added, catches up through a snapshot and becomes a voter" |
+| Rule 5: a leader that removes itself leads until the change is committed, then steps down (§4.2.2) | 11.2 | `maybe_change_members` | `raft_membership_tests.cpp`: "a leader that removes itself leads until the change is committed, then steps down"; `sim_tests.cpp`: "cluster: a removed leader steps down, and the others elect a new one" |
+| Rule 6: ignore RequestVote while a leader is heard (§4.2.3) | 11.2 | `node::receive`, `hears_from_leader` | `raft_membership_tests.cpp`: "a node that hears from a leader ignores request_vote (rule 6)"; "a removed server cannot depose the leader"; `sim_tests.cpp`: "cluster: a removed node that missed its removal cannot depose the leader" |
+| Rule 7: messages count regardless of the configuration (§4) | 11.1 | `node::receive` | `raft_membership_tests.cpp`: "a node without bootstrap has no members, and waits for a leader"; `integration/membership_tests.cpp` |
+| Rule 8: a former voter asks for votes until the change that took its vote away is committed (§4.2.2, Figure 4.6) | 11.4 | `node::tick`, `may_campaign` | `raft_membership_tests.cpp`: "a former voter campaigns until its removal is committed, a former learner never"; "a leader that removed itself and lost its leadership wins again, to commit its removal"; `sim_tests.cpp`: "cluster: members change under chaos, and the history stays linearizable" |
 
 The four safety properties of Figure 3 are checked continuously by `tests/sim/invariant_checker.cpp`
-(Election Safety, Log Matching, Leader Completeness, State Machine Safety; tests "invariant_checker: …").
+(Election Safety, Log Matching, Leader Completeness, State Machine Safety; tests "invariant_checker: …"), and so,
+since step 11.4, is the rule behind single-server changes: consecutive configurations in every log differ in at
+most one voter ("invariant_checker: consecutive configurations in a log differ in at most one voter"). The chaos
+test "cluster: members change under chaos, and the history stays linearizable" runs all of them while servers
+join and leave.
 Leader Append-Only holds by construction: only `handle(append_entries)` truncates the log, and it asserts that
 this node is not the leader.
 

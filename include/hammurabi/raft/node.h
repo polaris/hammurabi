@@ -136,6 +136,8 @@ public:
     [[nodiscard]] log_index commit_index() const;
     [[nodiscard]] log_index snapshot_index() const { return snapshot_.last_index; } // 0: no snapshot
     [[nodiscard]] term_t snapshot_term() const { return snapshot_.last_term; }      // of the entry at snapshot_index()
+    // The configuration at snapshot_index(): empty on a node that joined and has no snapshot yet.
+    [[nodiscard]] const configuration& snapshot_configuration() const { return snapshot_.config; }
     [[nodiscard]] log_index last_log_index() const { return snapshot_.last_index + log_.size(); }
     // The entries after the snapshot: log()[k] has index snapshot_index() + 1 + k.
     [[nodiscard]] std::span<const log_entry> log() const;
