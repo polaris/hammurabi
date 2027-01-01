@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# End-to-end test with real processes, real signals and the real CLI (PLAN.md, steps 7.5 and 10.5):
+# End-to-end test with real processes, real signals and the real CLI (PLAN.md, steps 7.5, 10.5 and 11.3):
 # three nodes, writes, a crashed leader, its restart, a follower that catches up through the leader's snapshot,
-# and a restart of the whole cluster. The servers take a snapshot every 5 entries, so all of it runs with snapshots.
+# a node that joins and one that is removed, and a restart of the whole cluster. The servers take a snapshot every
+# 5 entries, so all of it runs with snapshots.
 # Uses its own run directory and ports, so it does not disturb a cluster started by hand.
 set -euo pipefail
 
@@ -123,9 +124,32 @@ tail -n +"$((lines_before + 1))" "$HAMMURABI_RUN_DIR/$follower.log" | grep -q "i
 echo "ok: node $follower caught up through the leader's snapshot"
 "$cluster" restart "$third"
 
-echo "== stop the whole cluster and start it again: snapshots and logs were on disk"
+echo "== add node 4: it catches up (through a snapshot: the log is compacted), then the leader makes it a voter"
+"$cluster" add 4
+voter=""
+for _ in $(seq 1 50); do
+    if kv members 2>/dev/null | grep -q '^4 .* voter$'; then
+        voter=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$voter" ] || fail "node 4 did not become a voter"
+grep -q "installed the leader's snapshot" "$HAMMURABI_RUN_DIR/4.log" || fail "node 4 did not get the leader's snapshot"
+echo "ok: node 4 got the leader's snapshot and is a voter"
+
+echo "== remove node 1, whatever its role; the others go on without it"
+"$cluster" remove 1
+members="$(kv members)" || fail "members after node 1 was removed"
+echo "$members" | grep -q '^1 ' && fail "node 1 is still a member: $members"
+kv put code "282 laws" >/dev/null || fail "put after node 1 was removed"
+expect_value code "282 laws"
+expect_value seal cylinder
+
+echo "== stop the whole cluster and start it again: snapshots, logs and the members were on disk"
 "$cluster" stop
-"$cluster" start 3 >/dev/null
+"$cluster" start >/dev/null
+expect_value code "282 laws"
 expect_value city Ur
 expect_value king Hammurabi
 expect_value law 282

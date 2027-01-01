@@ -43,9 +43,24 @@ client_error to_error(const kv::response& answer) {
                 return client_error::outcome_unknown;
             case kv::rejection::malformed:
                 return client_error::protocol_error;
+            case kv::rejection::change_in_progress:
+                return client_error::change_in_progress;
+            case kv::rejection::invalid_change:
+                return client_error::invalid_change;
         }
     }
     return client_error::protocol_error; // a result where we expected registered, or the other way round
+}
+
+// What an add_member or remove_member answers when it worked: ok.
+std::expected<void, client_error> expect_ok(const std::expected<kv::response, client_error>& answer) {
+    if (!answer) {
+        return std::unexpected(answer.error());
+    }
+    if (*answer != kv::response{kv::result{}}) {
+        return std::unexpected(to_error(*answer));
+    }
+    return {};
 }
 
 } // namespace
@@ -60,6 +75,11 @@ std::string_view describe(client_error error) {
             return "key and value are too large";
         case client_error::protocol_error:
             return "the server did not understand the request (different versions?)";
+        case client_error::change_in_progress:
+            return "another change of the members is not committed yet; nothing was changed";
+        case client_error::invalid_change:
+            return "the cluster refused the change: no voter would be left, the id belongs to a member with other "
+                   "addresses, or an address is invalid";
     }
     return "unknown error";
 }
@@ -103,7 +123,48 @@ asio::awaitable<std::expected<kv::result, client_error>> client::execute(kv::ope
     co_return std::unexpected(to_error(*attempt.answer));
 }
 
-asio::awaitable<client::send_result> client::send(kv::request request, std::chrono::steady_clock::time_point deadline) {
+asio::awaitable<std::expected<void, client_error>> client::add_member(kv::add_member request) {
+    co_return expect_ok(co_await administer(std::move(request)));
+}
+
+asio::awaitable<std::expected<void, client_error>> client::remove_member(kv::remove_member request) {
+    co_return expect_ok(co_await administer(request));
+}
+
+asio::awaitable<std::expected<kv::members, client_error>> client::members() {
+    const auto answer = co_await administer(kv::get_members{});
+    if (!answer) {
+        co_return std::unexpected(answer.error());
+    }
+    if (const auto* list = std::get_if<kv::members>(&*answer)) {
+        co_return *list;
+    }
+    co_return std::unexpected(to_error(*answer));
+}
+
+asio::awaitable<std::expected<kv::response, client_error>> client::administer(kv::admin_request request) {
+    const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+    const bool changes = !std::holds_alternative<kv::get_members>(request);
+    bool lost = false; // an earlier attempt may have made the change without our hearing of it
+    bool busy = false; // the last answer said that another change is in progress
+    for (;;) {
+        const auto attempt = co_await send(request, deadline);
+        lost = lost || attempt.unanswered;
+        if (!attempt.answer) {
+            co_return std::unexpected(changes && lost ? client_error::outcome_unknown
+                                      : busy          ? client_error::change_in_progress
+                                                      : client_error::unavailable);
+        }
+        if (*attempt.answer != kv::response{kv::rejection::change_in_progress}) {
+            co_return *attempt.answer;
+        }
+        busy = true;
+        co_await pause(deadline); // the other change commits within milliseconds, unless the cluster has no majority
+    }
+}
+
+asio::awaitable<client::send_result> client::send(kv::client_request request,
+                                                  std::chrono::steady_clock::time_point deadline) {
     const auto bytes = kv::encode(request);
     send_result result;
     for (;;) {
@@ -122,6 +183,7 @@ asio::awaitable<client::send_result> client::send(kv::request request, std::chro
             std::rethrow_exception(error); // not a network problem: try_server turns those into values
         }
         result.sent = result.sent || attempt.sent;
+        result.unanswered = result.unanswered || (attempt.sent && !attempt.response);
 
         bool sent_to_leader = false;
         if (attempt.response) {
@@ -142,13 +204,16 @@ asio::awaitable<client::send_result> client::send(kv::request request, std::chro
             preferred_.reset();
             // No leader known (an election may be running), or the server did not answer: wait a little rather
             // than hammer the next one.
-            asio::steady_timer pause{
-                executor_,
-                std::min(std::chrono::duration_cast<std::chrono::steady_clock::duration>(options_.retry_pause),
-                         deadline - std::chrono::steady_clock::now())};
-            co_await pause.async_wait(asio::as_tuple(asio::use_awaitable));
+            co_await pause(deadline);
         }
     }
+}
+
+asio::awaitable<void> client::pause(std::chrono::steady_clock::time_point deadline) {
+    asio::steady_timer timer{
+        executor_, std::min(std::chrono::duration_cast<std::chrono::steady_clock::duration>(options_.retry_pause),
+                            deadline - std::chrono::steady_clock::now())};
+    co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
 }
 
 asio::awaitable<client::attempt_result> client::try_server(asio::ip::tcp::endpoint server,

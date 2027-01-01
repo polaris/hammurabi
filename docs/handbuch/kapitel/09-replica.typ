@@ -84,7 +84,9 @@ Der Decoder für den Umschlag nutzt den klebrigen Fehler auch für die Meldung: 
 
 Die Zustandsmaschine kennt fünf Operationen. Ein `command` ist das, was im Log steht: die Operation plus die Felder der Session.
 
-#auszug("include/hammurabi/kv/command.h", "struct get {", bis: "enum class rejection : std::uint8_t { too_large = 1, malformed = 2, session_expired = 3 };")
+#auszug("include/hammurabi/kv/command.h", "struct get {", bis: ("enum class rejection : std::uint8_t {", "}"))
+
+Die letzten beiden Gründe einer Ablehnung gehören zu den Admin-Anfragen, die die Mitglieder ändern (@kap-mitglieder-admin).
 
 `cas` vergleicht mit einem *optionalen* Wert: Fehlt `expected`, gelingt `cas` nur, wenn der Schlüssel noch nicht existiert. So lässt sich „anlegen, falls neu“ ausdrücken. Schlägt `cas` fehl, liefert es den aktuellen Wert mit, damit der Client nicht noch einmal lesen muss:
 
@@ -99,16 +101,18 @@ Ein Befehl kommt in zwei Formaten vor: als Anfrage eines Clients über TCP und a
     row-gutter: 0.9em,
     align(left)[#text(size: 8.5pt)[*Log-Format* (`kv::encode(command)`)]],
     feldbild((([client_id], 8), ([seq], 8), ([Typ], 1), ([Felder der Operation], "n"))),
-    align(left)[#text(size: 8.5pt)[*Client-Format* (`kv::encode(request)`)]],
-    feldbild((([Version], 1), ([client_id], 8), ([seq], 8), ([Typ], 1), ([Felder der Operation], "n"))),
+    align(left)[#text(size: 8.5pt)[*Client-Format* (`kv::encode(client_request)` mit einem `request`)]],
+    feldbild((([Version], 1), ([Art 1], 1), ([client_id], 8), ([seq], 8), ([Typ], 1), ([Felder der Operation], "n"))),
+    align(left)[#text(size: 8.5pt)[*Admin-Anfrage* (`kv::encode(client_request)` mit einer `admin_request`)]],
+    feldbild((([Version], 1), ([Art 2], 1), ([Typ], 1), ([Felder], "n"))),
     align(left)[#text(size: 8.5pt)[*Antwort* (`kv::encode(response)`)]],
     feldbild((([Version], 1), ([Typ], 1), ([Inhalt], "n"))),
   ),
   kind: image,
-  caption: [Die Formate der Key-Value-Schicht; die Version ist 1. Typen der Operation: 1 `get`, 2 `put`, 3 `remove`, 4 `cas`, 5 `register`. Typen der Antwort: 1 Ergebnis, 2 nicht Leader, 3 abgelehnt, 4 angemeldet.],
+  caption: [Die Formate der Key-Value-Schicht; die Version ist 2. Typen der Operation: 1 `get`, 2 `put`, 3 `remove`, 4 `cas`, 5 `register`. Typen einer Admin-Anfrage: 1 `add_member`, 2 `remove_member`, 3 `get_members`. Typen der Antwort: 1 Ergebnis, 2 nicht Leader, 3 abgelehnt, 4 angemeldet, 5 Mitglieder. Alle Bytes in @anh-formate.],
 ) <abb-kv-formate>
 
-Das Client-Format hat eine eigene Version, weil Clients und Server unabhängig voneinander aktualisiert werden. Das Log-Format bleibt im Server; es ändert sich nur zusammen mit ihm. Getrennte Typen (`request` und `command`) machen die Grenze im Code sichtbar: Die Replica übersetzt ausdrücklich das eine in das andere.
+Das Client-Format hat eine eigene Version, weil Clients und Server unabhängig voneinander aktualisiert werden. Version 2 brachte die Admin-Anfragen und mit ihnen das Byte für die Art (@kap-mitglieder-protokoll). Das Log-Format bleibt im Server; es ändert sich nur zusammen mit ihm. Getrennte Typen (`request` und `command`) machen die Grenze im Code sichtbar: Die Replica übersetzt ausdrücklich das eine in das andere.
 
 Ein drittes Format schreibt die Zustandsmaschine selbst: ihren ganzen Zustand, als Inhalt eines Snapshots (@kap-snapshots-zustand). Das Ergebnis einer Operation steht darin genauso wie in der Antwort an den Client; beide schreibt dieselbe Funktion, `write_result`.
 
@@ -131,7 +135,7 @@ Die Replica besitzt einen Knoten und eine Zustandsmaschine und merkt sich, wer w
 #auszug("src/replica/replica.cpp", "void replica::submit(request_id id, const kv::request& req) {")
 
 + *Zeilen #zeile(replica-cpp, "if (!follows_session_rules(req)) {")–#ende(replica-cpp, "if (payload_bytes(req.op) > max_payload_bytes) {"):* Regeln und Größe prüfen. Schlüssel und Werte einer Anfrage dürfen zusammen höchstens 1 KiB groß sein, damit jeder Befehl in ein Datagramm passt.
-+ *Zeilen #zeilen(replica-cpp, "if (const auto* get = std::get_if<kv::get>(&req.op);"):* Ein `get` ohne Session geht als Lesezugriff an den Knoten (@kap-clients-readindex). Die Replica vergibt eine eigene `read_id` und merkt sich, wem die Antwort gehört.
++ *Zeilen #zeilen(replica-cpp, "if (const auto* get = std::get_if<kv::get>(&req.op);"):* Ein `get` ohne Session geht als Lesezugriff an den Knoten (@kap-clients-readindex). `read_then_answer` vergibt eine eigene `read_id` und merkt sich, wem die Antwort gehört und was sie beantwortet: hier einen Wert aus der Zustandsmaschine, bei den Admin-Anfragen die Liste der Mitglieder (@kap-mitglieder-replica).
 + *Zeilen #zeilen(replica-cpp, "const auto index =", bis: "assert(inserted);", nach: "void replica::submit("):* Alles andere wird im Log-Format kodiert und vorgeschlagen. Die Replica merkt sich unter dem Log-Index den Term des Vorschlags und die `request_id`.
 
 === Die Ausgabe verarbeiten
@@ -159,6 +163,7 @@ Hier steckt die meiste Sorgfalt der Replica:
     [Lesezugriff gescheitert], [`not_leader` mit Hinweis], [der Knoten trat zurück, bevor er bestätigen konnte],
     [nicht Leader beim Eingang], [`not_leader` mit Hinweis], [`propose` und `request_read` lehnen sofort ab],
     [Regel verletzt, zu groß], [`malformed`, `too_large`], [nie ins Log gelangt],
+    [Admin-Anfrage], [siehe @tab-admin-antworten], [eine Änderung ist ein Eintrag wie ein Befehl, `get_members` ein Lesezugriff],
   ),
   caption: [Alle Antworten der Replica. Jede Anfrage bekommt genau eine.],
 ) <tab-replica-antworten>

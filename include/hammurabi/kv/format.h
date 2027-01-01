@@ -75,6 +75,42 @@ struct std::formatter<hammurabi::kv::request> : hammurabi::kv::detail::no_spec_f
 };
 
 template<>
+struct std::formatter<hammurabi::kv::add_member> : hammurabi::kv::detail::no_spec_formatter {
+    auto format(const hammurabi::kv::add_member& req, std::format_context& ctx) const {
+        return std::format_to(ctx.out(), "AddMember{{{}, raft {}, clients {}}}", req.id, req.raft_address,
+                              req.client_address);
+    }
+};
+
+template<>
+struct std::formatter<hammurabi::kv::remove_member> : hammurabi::kv::detail::no_spec_formatter {
+    auto format(const hammurabi::kv::remove_member& req, std::format_context& ctx) const {
+        return std::format_to(ctx.out(), "RemoveMember{{{}}}", req.id);
+    }
+};
+
+template<>
+struct std::formatter<hammurabi::kv::get_members> : hammurabi::kv::detail::no_spec_formatter {
+    auto format(const hammurabi::kv::get_members& /*req*/, std::format_context& ctx) const {
+        return std::format_to(ctx.out(), "GetMembers");
+    }
+};
+
+template<>
+struct std::formatter<hammurabi::kv::admin_request> : hammurabi::kv::detail::no_spec_formatter {
+    auto format(const hammurabi::kv::admin_request& req, std::format_context& ctx) const {
+        return std::visit([&ctx](const auto& r) { return std::format_to(ctx.out(), "{}", r); }, req);
+    }
+};
+
+template<>
+struct std::formatter<hammurabi::kv::client_request> : hammurabi::kv::detail::no_spec_formatter {
+    auto format(const hammurabi::kv::client_request& req, std::format_context& ctx) const {
+        return std::visit([&ctx](const auto& r) { return std::format_to(ctx.out(), "{}", r); }, req);
+    }
+};
+
+template<>
 struct std::formatter<hammurabi::kv::command> : hammurabi::kv::detail::no_spec_formatter {
     auto format(const hammurabi::kv::command& cmd, std::format_context& ctx) const {
         return std::format_to(ctx.out(), "Command{{client {}, seq {}, {}}}", cmd.client_id, cmd.sequence, cmd.op);
@@ -136,8 +172,32 @@ struct std::formatter<hammurabi::kv::rejection> : hammurabi::kv::detail::no_spec
                 return std::format_to(ctx.out(), "Rejected{{malformed}}");
             case session_expired:
                 return std::format_to(ctx.out(), "Rejected{{session_expired}}");
+            case change_in_progress:
+                return std::format_to(ctx.out(), "Rejected{{change_in_progress}}");
+            case invalid_change:
+                return std::format_to(ctx.out(), "Rejected{{invalid_change}}");
         }
         return std::format_to(ctx.out(), "Rejected{{{}}}", std::to_underlying(r)); // a value outside the enum
+    }
+};
+
+template<>
+struct std::formatter<hammurabi::kv::member> : hammurabi::kv::detail::no_spec_formatter {
+    auto format(const hammurabi::kv::member& m, std::format_context& ctx) const {
+        return std::format_to(ctx.out(), "{}{{raft {}, clients {}}}{}", m.id, m.raft_address, m.client_address,
+                              m.voter ? "" : " (learner)");
+    }
+};
+
+template<>
+struct std::formatter<hammurabi::kv::members> : hammurabi::kv::detail::no_spec_formatter {
+    auto format(const hammurabi::kv::members& m, std::format_context& ctx) const {
+        auto out = std::format_to(ctx.out(), "Members{{");
+        for (bool first = true; const auto& x : m.list) {
+            out = std::format_to(out, "{}{}", first ? "" : ", ", x);
+            first = false;
+        }
+        return std::format_to(out, "}}{}", m.change_pending ? " (change pending)" : "");
     }
 };
 

@@ -84,6 +84,9 @@ void client::receive(const client_packet& packet, tick_t now) {
                        }
                        abandon(op, now); // an earlier attempt may have run before the session was evicted
                    },
+                   [&](const kv::members& m) {
+                       throw std::logic_error(std::format("client {} got members it never asked for: {}", id_, m));
+                   },
                },
                std::get<kv::response>(packet.body));
 }

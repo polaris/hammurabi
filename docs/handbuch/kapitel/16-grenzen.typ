@@ -13,7 +13,7 @@ hammurabi soll richtig und erklärbar sein, nicht vollständig und nicht schnell
     columns: (2.4fr, 3fr, 1.6fr),
     table.header[Grenze][Folge][Abhilfe],
     gruppe[Betrieb],
-    [Die Mitglieder stehen beim Start fest.], [Ein Server lässt sich nur ersetzen, indem man den Cluster anhält und neu konfiguriert.], [Mitgliedschafts-änderungen],
+    [Keine Kennung des Clusters.], [Ein Server eines anderen Clusters, dessen Id hier kein Mitglied ist, wird als Fremder gehört. Schickt er, falsch eingerichtet, hierher, kann er die Logs dieses Clusters durcheinanderbringen (@kap-mitglieder-fremde).], [Cluster-Id im Umschlag],
     [Höchstens 10~000 Sessions.], [Der Client mit der am längsten unbenutzten Session bekommt `session_expired`, also `outcome_unknown`.], [größere Grenze],
     [Höchstens 1 KiB pro Anfrage.], [Größere Werte werden abgewiesen, weil ein Eintrag in ein Datagramm passen muss.], [Raft über TCP],
     gruppe[Snapshots],
@@ -31,7 +31,7 @@ hammurabi soll richtig und erklärbar sein, nicht vollständig und nicht schnell
     [Kein Pipelining.], [Jede AppendEntries beginnt bei `next_index`. Bis eine Antwort kommt, tragen alle Nachrichten an einen Follower dieselben Einträge: höchstens etwa 1300 Byte Neues pro Hin und Zurück.], [Pipelining],
     [Lesen braucht eine Bestätigung der Mehrheit.], [Jedes `get` wartet auf eine Nachrichtenrunde zu einer Mehrheit.], [Leases],
     gruppe[Sicherheit gegen Angriffe],
-    [Keine Authentifizierung, keine Verschlüsselung.], [Wer Datagramme mit gefälschter Absenderadresse schicken kann, kann sich als Server ausgeben. Jeder Client darf alles lesen und schreiben.], [TLS, signierte Nachrichten],
+    [Keine Authentifizierung, keine Verschlüsselung.], [Wer Datagramme mit gefälschter Absenderadresse schicken kann, kann sich als Server ausgeben. Jeder Client darf alles lesen und schreiben und die Mitglieder ändern.], [TLS, signierte Nachrichten],
     gruppe[Platte],
     [Bitfäule mitten im Log wird wie ein abgerissenes Ende behandelt.], [Bestätigte Einträge können auf einem Knoten verschwinden; das kann die Garantien verletzen (@kap-persistenz).], [beim Start anhalten],
     [Laufwerke, die bei `fsync` lügen.], [Dagegen hilft keine Software.], [verlässliche Hardware],
@@ -47,9 +47,13 @@ Keine dieser Grenzen ist ein Fehler im Sinne von @kap-sicherheit, bis auf eine: 
 
 == Ausblick
 
-=== Mitglieder ändern
+=== Mehr für die Mitglieder
 
-Server hinzuzufügen oder zu entfernen ist gefährlich, weil zwei Konfigurationen sich überlappen: Während des Übergangs könnten eine alte und eine neue Mehrheit je einen Leader wählen. Raft löst das entweder mit *Joint Consensus*, bei dem eine Zwischenkonfiguration Mehrheiten in beiden verlangt @ongaro2014[§6], oder einfacher, indem man immer nur *einen* Server auf einmal ändert; dann überlappen sich alte und neue Mehrheit zwangsläufig @ongaro2014diss[§4]. In hammurabi würde die Konfiguration ein eigener Eintragstyp im Log, `majority()` rechnete mit der jeweils gültigen Konfiguration, und ein neuer Server holte erst als stiller Zuhörer auf, bevor er mitzählt.
+*Joint Consensus* @ongaro2014[§6] erlaubte, mehrere Server in einer Änderung auszutauschen. Die Konfiguration bekäme eine zweite Liste von Votern, und solange beide gelten, bräuchte jede der drei Stellen, die zählen (Stimmen, Commits und Lesezugriffe, @kap-mitglieder-zaehlen), eine Mehrheit in jeder Liste. Der Leader hinge erst die gemeinsame Konfiguration an und, sobald sie committed ist, die neue.
+
+*Leadership Transfer* @ongaro2014diss[§3.10] schlösse die Lücke, die ein Leader hinterlässt, wenn er sich entfernt (@kap-mitglieder-selbst) oder angehalten wird. Er nähme keine neuen Anfragen mehr an, brächte einen Follower auf den neuesten Stand und schickte ihm eine neue Nachricht, TimeoutNow. Der Follower begänne sofort eine Wahl. Sein RequestVote bräuchte ein Flag, das Regel 6 aufhebt, denn die anderen Follower haben eben noch vom Leader gehört @ongaro2014diss[§4.2.3].
+
+Eine *Kennung des Clusters* machte Fremde ungefährlich (@kap-mitglieder-fremde). Beim Bootstrap zöge der Host eine Zufallszahl und schriebe sie mit der ersten Konfiguration in den Snapshot bei Index 0. Jeder Umschlag trüge sie, und der Host verwürfe Datagramme mit einer anderen. Ein neuer Server bekäme sie beim Start auf der Kommandozeile, etwa aus der Ausgabe von `hammurabi-cli members`.
 
 === PreVote und CheckQuorum
 
@@ -90,4 +94,5 @@ Zwei Werkzeuge fehlen noch: ein Bericht über die Testabdeckung, der zeigt, welc
   [Warum gefährdet Bitfäule mitten im Log die Sicherheit, obwohl die anderen Knoten den verlorenen Eintrag noch haben?],
   [Wie verhindert PreVote die Störung aus @abb-stoerer, und warum ändert es nichts an der Sicherheit?],
   [Warum schickt ein Leader ohne Pipelining einem Follower pro Hin und Zurück höchstens etwa 1300 Byte neue Einträge?],
+  [Bei Leadership Transfer beginnt der Nachfolger sofort eine Wahl. Warum bräuchte sein RequestVote eine Ausnahme von Regel 6?],
 )

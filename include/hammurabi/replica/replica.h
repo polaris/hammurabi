@@ -45,6 +45,10 @@ public:
     void tick();
     void receive(const raft::envelope& env);
     void submit(request_id id, const kv::request& req);
+    // Admin requests (section 5.14). add_member and remove_member become a configuration entry and are answered when it
+    // commits. get_members, and a change that finds nothing to change, are answered once a heartbeat round has
+    // confirmed that this node still leads, as a get is (step 8.2).
+    void submit(request_id id, const kv::admin_request& req);
     [[nodiscard]] replica_output take_output();
     [[nodiscard]] const raft::node& node() const;
     [[nodiscard]] const kv::state_machine& machine() const;
@@ -54,19 +58,28 @@ private:
         raft::term_t term;
         request_id id;
     };
+    // What a confirmed read answers: a get from the state machine, the members, or the answer to a change that found
+    // nothing to change.
+    using read_answer = std::variant<kv::get, kv::get_members, kv::result>;
     struct waiting_read {
         request_id id = 0;
-        kv::get op;
+        read_answer what;
     };
     raft::node node_;
     kv::state_machine machine_;
     std::map<raft::log_index, pending> pending_;
-    std::map<raft::read_id, waiting_read> reads_; // gets waiting for ReadIndex (step 8.2)
+    std::map<raft::read_id, waiting_read> reads_; // waiting for ReadIndex (step 8.2)
     raft::read_id next_read_id_ = 1;
     std::uint64_t snapshot_every_;
     replica_output out_;
 
-    kv::response to_response(const std::variant<raft::not_leader, raft::command_too_large>& error) const;
+    void read_then_answer(request_id id, read_answer what);
+    void change_members(request_id id, const std::optional<raft::configuration>& next);
+    [[nodiscard]] kv::response answer(const read_answer& what) const;
+    [[nodiscard]] kv::members members() const;
+    [[nodiscard]] kv::response to_response(const raft::not_leader& error) const;
+    [[nodiscard]] kv::response to_response(const std::variant<raft::not_leader, raft::command_too_large>& error) const;
+    [[nodiscard]] kv::response to_response(const raft::change_error& error) const;
 };
 
 } // namespace hammurabi

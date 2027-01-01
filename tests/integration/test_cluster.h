@@ -105,6 +105,28 @@ public:
         stopped_[id - 1] = true;
     }
 
+    // Starts one more host, with the next id and without bootstrap: a new server that waits until a leader adds it
+    // (section 5.14). Only its own address goes into its host_config.
+    net::node_address add_host() {
+        net::udp_transport transport{io_.get_executor(), asio::ip::udp::endpoint{asio::ip::address_v4::loopback(), 0}};
+        asio::ip::tcp::acceptor acceptor{io_, asio::ip::tcp::endpoint{asio::ip::address_v4::loopback(), 0}};
+        const net::node_address node{.id = static_cast<raft::node_id>(nodes_.size() + 1),
+                                     .host = asio::ip::address_v4::loopback(),
+                                     .raft_port = transport.local_endpoint().port(),
+                                     .client_port = acceptor.local_endpoint().port()};
+        nodes_.push_back(node);
+        stopped_.push_back(false);
+        dirs_.push_back(std::make_unique<temp_dir>());
+        hosts_.push_back(std::make_unique<net::host>(io_.get_executor(),
+                                                     net::host_config{.self = node.id,
+                                                                      .data_dir = dirs_.back()->path(),
+                                                                      .nodes = {node},
+                                                                      .tick_duration = std::chrono::milliseconds{5}},
+                                                     std::move(transport), std::move(acceptor)));
+        hosts_.back()->start();
+        return node;
+    }
+
     [[nodiscard]] const net::host& host(raft::node_id id) const { return *hosts_.at(id - 1); }
     [[nodiscard]] const std::vector<net::node_address>& nodes() const { return nodes_; }
     [[nodiscard]] asio::ip::tcp::endpoint client_endpoint(raft::node_id id) const {

@@ -99,6 +99,9 @@ struct test_cluster {
     }
 
     [[nodiscard]] bool dropped(const raft::envelope& env) const {
+        if (env.to < 1 || env.to > replicas.size()) {
+            return true; // a member the test has no replica for, such as one just added
+        }
         return isolated.contains(env.from) || isolated.contains(env.to) || blocked.contains({env.from, env.to});
     }
 
@@ -167,6 +170,12 @@ struct test_cluster {
         return submit(r, session.next(std::move(op)));
     }
 
+    request_id submit(replica& r, const kv::admin_request& req) {
+        const auto id = next_id++;
+        r.submit(id, req);
+        return id;
+    }
+
     // Submits, delivers everything, and returns the answer.
     kv::response request(replica& r, const kv::request& req) {
         const auto id = submit(r, req);
@@ -177,6 +186,13 @@ struct test_cluster {
 
     kv::response request(replica& r, client_session& session, kv::operation op) {
         return request(r, session.next(std::move(op)));
+    }
+
+    kv::response request(replica& r, const kv::admin_request& req) {
+        const auto id = submit(r, req);
+        deliver_all();
+        REQUIRE(responses.contains(id));
+        return responses.at(id);
     }
 
     // Registers a new client at the leader and waits until it is committed.
@@ -221,6 +237,9 @@ client_session single_replica_register(replica& r) {
 }
 
 const kv::response ok{kv::result{.code = kv::status::ok}};
+const kv::response change_in_progress{kv::rejection::change_in_progress};
+const kv::response invalid_change{kv::rejection::invalid_change};
+const kv::add_member add_4{.id = 4, .raft_address = "node-4:7000", .client_address = "c4"};
 
 } // namespace
 
@@ -774,4 +793,124 @@ TEST_CASE("a pending request whose entry a snapshot replaces answers not_leader"
     REQUIRE(c.responses.contains(id));
     CHECK(c.responses.at(id) == kv::response{kv::not_leader{.leader_address = c.addresses.at(new_leader.node().id())}});
     CHECK(old_leader.machine() == new_leader.machine()); // without x: the put never happened
+}
+
+TEST_CASE("an admin request at a follower is sent to the leader", "[replica][membership]") {
+    test_cluster c;
+    const auto s = c.elect_leader();
+    auto& follower = c.replicas.at(s.followers.front());
+    const kv::response redirect{kv::not_leader{.leader_address = c.addresses.at(c.replicas.at(s.leader).node().id())}};
+
+    CHECK(c.request(follower, kv::get_members{}) == redirect);
+    CHECK(c.request(follower, add_4) == redirect);
+    CHECK(c.request(follower, kv::remove_member{.id = 1}) == redirect);
+    CHECK(follower.node().current_configuration() == c.configuration());
+}
+
+TEST_CASE("add_member adds a learner, and is answered once its entry is committed", "[replica][membership]") {
+    test_cluster c;
+    const auto s = c.elect_leader();
+    auto& leader = c.replicas.at(s.leader);
+
+    const auto id = c.submit(leader, add_4);
+    const auto* added = leader.node().current_configuration().find(4);
+    REQUIRE(added != nullptr); // in effect at once (rule 1)
+    CHECK_FALSE(added->voter);
+    CHECK(added->raft_address == "node-4:7000");
+    CHECK(added->client_address == "c4");
+    CHECK_FALSE(c.responses.contains(id));
+
+    c.deliver_all(); // the followers store the entry; the messages to node 4 go nowhere in this test
+    CHECK(c.responses.at(id) == ok);
+    CHECK(leader.node().commit_index() >= leader.node().configuration_index());
+}
+
+TEST_CASE("get_members answers once a heartbeat round has confirmed the leader", "[replica][membership]") {
+    test_cluster c;
+    const auto s = c.elect_leader();
+    auto& leader = c.replicas.at(s.leader);
+    kv::members expected;
+    for (const auto& m : c.configuration().members) {
+        expected.list.push_back(kv::member{
+            .id = m.id, .raft_address = m.raft_address, .client_address = m.client_address, .voter = m.voter});
+    }
+
+    CHECK(c.request(leader, kv::get_members{}) == kv::response{expected});
+
+    // Cut off from its followers, the leader cannot know whether another one has changed the members since.
+    for (const auto f : s.followers) {
+        c.isolated.insert(c.replicas.at(f).node().id());
+    }
+    const auto id = c.submit(leader, kv::get_members{});
+    c.run_one_for(s.leader, 5);
+    CHECK_FALSE(c.responses.contains(id));
+    c.heal();
+    c.run_one_for(s.leader, 5); // the next heartbeat confirms it
+    CHECK(c.responses.at(id) == kv::response{expected});
+}
+
+TEST_CASE("a change that finds nothing to change answers ok without an entry", "[replica][membership]") {
+    test_cluster c;
+    const auto s = c.elect_leader();
+    auto& leader = c.replicas.at(s.leader);
+    const auto last = leader.node().last_log_index();
+
+    CHECK(c.request(leader, kv::add_member{.id = 2, .raft_address = "node-2:7000", .client_address = "c2"}) == ok);
+    CHECK(c.request(leader, kv::remove_member{.id = 9}) == ok);
+    CHECK(leader.node().last_log_index() == last);
+
+    // Another server under a member's id: the old one must be removed first.
+    CHECK(c.request(leader, kv::add_member{.id = 2, .raft_address = "elsewhere:7000", .client_address = "c2"}) ==
+          invalid_change);
+    CHECK(leader.node().last_log_index() == last);
+}
+
+TEST_CASE("while a change is not committed, the next one is refused with change_in_progress", "[replica][membership]") {
+    test_cluster c;
+    const auto s = c.elect_leader();
+    auto& leader = c.replicas.at(s.leader);
+    for (const auto f : s.followers) {
+        c.isolated.insert(c.replicas.at(f).node().id());
+    }
+
+    const auto first = c.submit(leader, add_4);
+    c.deliver_all();
+    CHECK_FALSE(c.responses.contains(first));
+    // A retry would change nothing, but the entry it finds may still be cut off.
+    CHECK(c.request(leader, add_4) == change_in_progress);
+    // Another change: rule 2.
+    CHECK(c.request(leader, kv::remove_member{.id = 4}) == change_in_progress);
+
+    c.heal();
+    c.run_one_for(s.leader, 5); // the next heartbeat carries the entry
+    CHECK(c.responses.at(first) == ok);
+    CHECK(c.request(leader, add_4) == ok); // committed now: nothing to change
+}
+
+TEST_CASE("removing the last voter is an invalid change", "[replica][membership]") {
+    test_cluster c;
+    const auto s = c.elect_leader();
+    auto& leader = c.replicas.at(s.leader);
+
+    for (const auto f : s.followers) {
+        CHECK(c.request(leader, kv::remove_member{.id = c.replicas.at(f).node().id()}) == ok);
+    }
+    CHECK(leader.node().current_configuration().voter_count() == 1);
+    CHECK(c.request(leader, kv::remove_member{.id = leader.node().id()}) == invalid_change);
+    CHECK(leader.node().current_role() == raft::role::leader);
+}
+
+TEST_CASE("a leader that removes itself answers ok, then steps down", "[replica][membership]") {
+    test_cluster c;
+    const auto s = c.elect_leader();
+    auto& leader = c.replicas.at(s.leader);
+    const auto self = leader.node().id();
+
+    CHECK(c.request(leader, kv::remove_member{.id = self}) == ok);
+    CHECK(leader.node().current_role() == raft::role::follower);
+    CHECK(leader.node().current_configuration().find(self) == nullptr);
+
+    const auto next = c.elect_leader(); // the other two; the removed node never starts an election
+    CHECK(c.replicas.at(next.leader).node().id() != self);
+    CHECK(c.replicas.at(next.leader).node().current_configuration().find(self) == nullptr);
 }

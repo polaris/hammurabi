@@ -64,10 +64,11 @@ private:
     // Our own asynchronous operation: hands the request to the replica and completes when flush() finds the answer,
     // possibly many ticks later. The token says how to wait (asio::use_awaitable in serve_client).
     template<typename CompletionToken>
-    auto async_submit(kv::request request, CompletionToken&& token);
+    auto async_submit(kv::client_request request, CompletionToken&& token);
     void spawn(asio::awaitable<void> loop);
     void flush(); // sends what the replica produced and completes the waiting submits
-    [[nodiscard]] bool from_member(raft::node_id id, const asio::ip::udp::endpoint& sender) const;
+    [[nodiscard]] bool accept_from(raft::node_id id, const asio::ip::udp::endpoint& sender); // remembers strangers
+    [[nodiscard]] const asio::ip::udp::endpoint* endpoint_of(raft::node_id id) const;
     void follow_configuration();                 // the members' addresses, whenever the node's configuration changes
     void log_changes(const replica_output& out); // role, term and snapshots
 
@@ -75,6 +76,9 @@ private:
     host_config cfg_;
     raft::configuration members_;                                     // the node's configuration, as last seen
     std::map<raft::node_id, asio::ip::udp::endpoint> raft_endpoints_; // parsed from members_
+    // Where nodes outside the configuration last sent from: a leader this node does not know as a member yet, or a
+    // removed server. Their answers go there (section 5.14).
+    std::map<raft::node_id, asio::ip::udp::endpoint> strangers_;
     // Declared in this order on purpose: members are built top to bottom and destroyed bottom to top, and the
     // replica keeps a pointer to the storage.
     storage::file_storage storage_;

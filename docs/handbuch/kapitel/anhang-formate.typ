@@ -159,24 +159,31 @@ Auf der TCP-Verbindung steht vor jeder Nachricht ihre Länge als `u32`, höchste
 
 #figure(
   feldtabelle(
-    table.cell(colspan: 4, fill: hell(farbe.client))[*Anfrage* (`kv::request`)],
-    [0], [1], [Version], [`u8`, immer 1],
-    [1], [8], [`client_id`], [`u64`, 0 ohne Session],
-    [9], [8], [`sequence`], [`u64`, 0 ohne Session],
-    [17], [–], [Operation], [siehe @tab-fmt-op],
+    table.cell(colspan: 4, fill: hell(farbe.client))[*Anfrage an den Speicher* (`kv::request`)],
+    [0], [1], [Version], [`u8`, immer 2. Version 2 brachte die Art und die Admin-Anfragen (Schritt 11.3).],
+    [1], [1], [Art], [`u8`, 1: Key-Value],
+    [2], [8], [`client_id`], [`u64`, 0 ohne Session],
+    [10], [8], [`sequence`], [`u64`, 0 ohne Session],
+    [18], [–], [Operation], [siehe @tab-fmt-op],
+    table.cell(colspan: 4, fill: hell(farbe.client))[*Admin-Anfrage* (`kv::admin_request`)],
+    [0], [1], [Version], [`u8`, immer 2],
+    [1], [1], [Art], [`u8`, 2: Admin],
+    [2], [1], [Typ], [`u8`: 1 `add_member`, 2 `remove_member`, 3 `get_members`],
+    [3], [–], [Felder], [`add_member`: `u32` Id, `string` Raft-Adresse, `string` Client-Adresse, beide `HOST:PORT` in der Schreibweise des Hosts (@kap-mitglieder-fremde). `remove_member`: `u32` Id. `get_members`: keine.],
     table.cell(colspan: 4, fill: hell(farbe.client))[*Antwort* (`kv::response`)],
-    [0], [1], [Version], [`u8`, immer 1],
-    [1], [1], [Art], [`u8`: 1 Ergebnis, 2 nicht Leader, 3 Ablehnung, 4 angemeldet],
-    [2], [–], [Inhalt], [Ergebnis: `u8` Status (1 ok, 2 nicht gefunden, 3 `cas` gescheitert), dann `opt string` Wert. Nicht Leader: `opt string` Client-Adresse des Leaders. Ablehnung: `u8` Grund (1 zu groß, 2 fehlerhaft, 3 Session abgelaufen). Angemeldet: `u64` Client-ID.],
+    [0], [1], [Version], [`u8`, immer 2],
+    [1], [1], [Art], [`u8`: 1 Ergebnis, 2 nicht Leader, 3 Ablehnung, 4 angemeldet, 5 Mitglieder],
+    [2], [–], [Inhalt], [Ergebnis: `u8` Status (1 ok, 2 nicht gefunden, 3 `cas` gescheitert), dann `opt string` Wert. Nicht Leader: `opt string` Client-Adresse des Leaders. Ablehnung: `u8` Grund (1 zu groß, 2 fehlerhaft, 3 Session abgelaufen, 4 Änderung läuft, 5 ungültige Änderung). Angemeldet: `u64` Client-ID. Mitglieder: `u32` Anzahl, je Mitglied `u32` Id, `string` Raft-Adresse, `string` Client-Adresse und `bool` Voter, aufsteigend nach Id; zuletzt `bool`, ob der Eintrag der Konfiguration noch nicht committed ist.],
   ),
-  caption: [Anfragen und Antworten. Ein gescheitertes `cas` liefert im Wert, was tatsächlich unter dem Schlüssel steht.],
+  caption: [Anfragen und Antworten. Ein gescheitertes `cas` liefert im Wert, was tatsächlich unter dem Schlüssel steht. Die Anzahl der Mitglieder prüft der Decoder gegen die Bytes, die folgen, bevor er Speicher reserviert: Jedes Mitglied braucht mindestens 13.],
 ) <tab-fmt-client>
 
-*Beispiel.* Client 7 schickt als dritten Schreibzugriff seiner Session `put k v`. Auf der Leitung stehen 4 + 28 Byte:
+*Beispiel.* Client 7 schickt als dritten Schreibzugriff seiner Session `put k v`. Auf der Leitung stehen 4 + 29 Byte:
 
 ```
-00 00 00 1c                      Länge des Frames: 28
-01                               Version 1
+00 00 00 1d                      Länge des Frames: 29
+02                               Version 2
+01                               Art: Key-Value
 00 00 00 00 00 00 00 07          client_id 7
 00 00 00 00 00 00 00 03          sequence 3
 02                               put
@@ -184,7 +191,16 @@ Auf der TCP-Verbindung steht vor jeder Nachricht ihre Länge als `u32`, höchste
 00 00 00 01 76                   Wert "v"
 ```
 
-Im Log steht derselbe Befehl ohne das Versionsbyte, also mit 27 Byte, als Daten eines Eintrags der Art 2. Die Antwort „ok“ ohne Wert ist `01 01 01 00`: Version, Ergebnis, Status ok, kein Wert.
+Im Log steht derselbe Befehl ohne Version und Art, also mit 27 Byte, als Daten eines Eintrags der Art 2. Die Antwort „ok“ ohne Wert ist `02 01 01 00`: Version, Ergebnis, Status ok, kein Wert.
+
+*Beispiel.* `hammurabi-cli remove-node 1` schickt 4 + 7 Byte, und `members` danach 4 + 3:
+
+```
+00 00 00 07  02 02 02  00 00 00 01      Version 2, Admin, remove_member, Id 1
+00 00 00 03  02 02 03                   Version 2, Admin, get_members
+```
+
+Die Antwort auf `remove_member` ist „ok“ wie oben, `02 01 01 00`. Die Liste mit einem einzigen Mitglied 4, Raft-Adresse „r“ und Client-Adresse „c“, noch Learner und noch nicht committed, wäre `02 05 00 00 00 01 00 00 00 04 00 00 00 01 72 00 00 00 01 63 00 01`.
 
 == Dateien
 

@@ -36,7 +36,7 @@ Ein Sendefehler wird nur protokolliert. Für Raft ist er dasselbe wie eine verlo
 
 Der Puffer fasst 65 507 Byte, die größte mögliche UDP-Nutzlast. So schneidet er nie ein Datagramm ab, und eines, das sich nicht dekodieren lässt, ist wirklich kaputt; es wird verworfen. Manche Fehler eines UDP-Sockets betreffen nur ein einzelnes früheres Paket, etwa eine ICMP-Meldung „Port nicht erreichbar“, weil ein anderer Server gerade nicht läuft. Diese überspringt `receive`. Jeder andere Fehler heißt, dass der Socket selbst kaputt ist; er wird geworfen und beendet den Server (@kap-architektur).
 
-Die `receive_loop` des Hosts nimmt nur Datagramme an, die an diesen Knoten gerichtet sind und von der Adresse kommen, die die Konfiguration für den Absender nennt (`from_member`). Die Adressen liest der Host aus der Konfiguration des Knotens, nicht von der Kommandozeile (@kap-mitglieder-host). Das schützt vor Fehlkonfiguration, etwa einem Server aus einem anderen Cluster auf demselben Port, nicht vor Angreifern.
+Die `receive_loop` des Hosts nimmt nur Datagramme an, die an diesen Knoten gerichtet sind. Ein Mitglied muss von der Adresse senden, die die Konfiguration für es nennt; die Adressen liest der Host aus der Konfiguration des Knotens, nicht von der Kommandozeile (@kap-mitglieder-host). Ein Server außerhalb der Konfiguration darf von überall senden, und der Host antwortet an seine Absenderadresse (`accept_from`, @kap-mitglieder-fremde). Das schützt vor falsch eingerichteten Mitgliedern, etwa einem Server aus einem anderen Cluster unter einer Id, die es hier auch gibt, nicht vor Angreifern.
 
 == TCP für Clients: Frames
 
@@ -77,13 +77,13 @@ C++ baut Member in der Reihenfolge ihrer Deklaration und zerstört sie in umgeke
 
 #auszug("src/net/host.cpp", "template<typename CompletionToken>", nach: "void host::spawn")
 
-Die Lambda startet die Operation: Sie gibt der Anfrage eine `request_id`, übergibt sie der Replica und legt den Handler in `waiting_` ab. `asio::any_completion_handler` verpackt den Handler typgelöscht, damit Handler verschiedener Herkunft in derselben `std::map` liegen können. Zuerst kommt `submit`, dann das Ablegen: Wirft `submit` wegen eines Plattenfehlers, bleibt kein Handler zurück, der nie aufgerufen würde. Das abschließende `flush()` liefert Antworten, die sofort feststehen, etwa „nicht Leader“.
+Die Lambda startet die Operation: Sie gibt der Anfrage eine `request_id`, übergibt sie der Replica und legt den Handler in `waiting_` ab. `std::visit` wählt dabei das passende `submit`, für eine Anfrage an den Speicher oder für eine Admin-Anfrage. `asio::any_completion_handler` verpackt den Handler typgelöscht, damit Handler verschiedener Herkunft in derselben `std::map` liegen können. Zuerst kommt `submit`, dann das Ablegen: Wirft `submit` wegen eines Plattenfehlers, bleibt kein Handler zurück, der nie aufgerufen würde. Das abschließende `flush()` liefert Antworten, die sofort feststehen, etwa „nicht Leader“.
 
 #auszug("src/net/host.cpp", "asio::awaitable<void> host::serve_client(asio::ip::tcp::socket socket) {")
 
 - *Zeilen #zeilen(host-cpp, "if (stopped_) {", nach: "asio::awaitable<void> host::serve_client("):* Nach jedem `co_await` prüft die Koroutine `stopped_`. Ein angehaltener Server antwortet nicht mehr, wie ein abgestürzter.
 - *Zeilen #zeilen(host-cpp, "if (!frame) {"):* Ein zu großer Frame bekommt `too_large`, dann wird aufgelegt: Der Rest des Frames steht noch im Strom, und niemand liest ihn.
-- *Zeilen #zeilen(host-cpp, "const auto request = kv::decode_request(*frame);", bis: "kv::rejection::malformed}"):* Eine Anfrage, die sich nicht dekodieren lässt, bekommt `malformed`, aber die Verbindung bleibt offen, denn der Frame drumherum war gültig.
+- *Zeilen #zeilen(host-cpp, "const auto request = kv::decode_request(*frame);", bis: "co_await async_submit(*request, asio::use_awaitable);"):* Eine Anfrage, die sich nicht dekodieren lässt, bekommt `malformed`, aber die Verbindung bleibt offen, denn der Frame drumherum war gültig. Eine Admin-Anfrage, die einen Server mit Adressen aufnehmen soll, die der Host nicht in seiner Schreibweise lesen kann, bekommt `invalid_change` (@kap-mitglieder-fremde). Alles andere geht an die Replica.
 
 === `flush` und die Reentranz
 
@@ -113,11 +113,11 @@ Vor dem Senden gleicht `follow_configuration` die Adressen mit der Konfiguration
 
 == Der Client
 
-`net::client` führt eine Operation aus, findet dabei den Leader und wiederholt, bis er eine Antwort hat oder die Zeit abgelaufen ist:
+`net::client` führt eine Operation aus, findet dabei den Leader und wiederholt, bis er eine Antwort hat oder die Zeit abgelaufen ist. Für die Admin-Anfragen hat er drei weitere Methoden, beschrieben in @kap-mitglieder-werkzeuge.
 
 #auszug("src/net/client.cpp", "asio::awaitable<std::expected<kv::result, client_error>> client::execute(kv::operation op) {")
 
-Ein Schreibzugriff meldet zuerst eine Session an und schickt dann die Anfrage mit Nummer 1, so oft wie nötig mit derselben Nummer. Ein `get` geht ohne Session. Das Ergebnis ist entweder ein `kv::result` oder einer von vier Fehlern:
+Ein Schreibzugriff meldet zuerst eine Session an und schickt dann die Anfrage mit Nummer 1, so oft wie nötig mit derselben Nummer. Ein `get` geht ohne Session. Das Ergebnis ist entweder ein `kv::result` oder einer von sechs Fehlern; die letzten beiden kommen nur bei Admin-Anfragen vor:
 
 #figure(
   table(
@@ -127,13 +127,15 @@ Ein Schreibzugriff meldet zuerst eine Session an und schickt dann die Anfrage mi
     [`outcome_unknown`], [Kein Server hat rechtzeitig geantwortet, aber ein Schreibzugriff *könnte* gewirkt haben. Ebenso nach `session_expired` (@kap-clients).],
     [`too_large`], [Schlüssel und Werte sind zusammen größer als 1 KiB; nichts wurde ausgeführt.],
     [`protocol_error`], [Der Server verstand die Anfrage nicht, oder die Antwort ergab keinen Sinn; vermutlich verschiedene Versionen.],
+    [`change_in_progress`], [Bis zum Ende der Frist lief noch eine andere Änderung der Mitglieder; diese wurde nicht ausgeführt.],
+    [`invalid_change`], [Der Cluster lehnt die Änderung ab, jetzt und später: Kein Voter bliebe übrig, die Id gehört einem Mitglied mit anderen Adressen, oder eine Adresse ist ungültig.],
   ),
   caption: [Die Fehler des Clients. Der Unterschied zwischen den ersten beiden ist für den Aufrufer entscheidend: Nach `unavailable` darf er dieselbe Operation einfach noch einmal versuchen, nach `outcome_unknown` muss er erst nachsehen.],
 ) <tab-client-fehler>
 
 Die Schleife über die Server steckt in `send`:
 
-#auszug("src/net/client.cpp", "asio::awaitable<client::send_result> client::send(kv::request request, std::chrono::steady_clock::time_point deadline) {")
+#auszug("src/net/client.cpp", "asio::awaitable<client::send_result> client::send(")
 
 Jeder Versuch läuft als eigene Koroutine, gestartet mit `co_spawn` und dem Token `asio::cancel_after(timeout, …)`. So deckt *eine* Frist von 500 ms den ganzen Versuch ab: Verbindungsaufbau, Schreiben und Warten auf die Antwort. Läuft sie ab, bricht Asio genau die Operation ab, auf die der Versuch gerade wartet. Antwortet ein Follower mit einem Hinweis auf den Leader, geht der Client sofort dorthin; ohne Hinweis, etwa während einer Wahl, wartet er 50 ms und versucht den nächsten Server. Ein Server, der geantwortet hat, wird beim nächsten Mal zuerst gefragt.
 
@@ -174,13 +176,13 @@ hammurabi-server --id 1 --data-dir run/data/1 --bootstrap \
 
 Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. Die eigene sagt, wo der Server lauscht; die übrigen zählen nur mit `--bootstrap`. Danach gilt die Konfiguration aus dem Datenverzeichnis, und ein Neustart braucht nur noch den eigenen Eintrag (@kap-mitglieder-start). `--tick-ms` ändert die Länge eines Ticks (Standard 10). `--snapshot-every` sagt, nach wie vielen angewendeten Einträgen der Server den nächsten Snapshot nimmt (Standard 10~000, 0 heißt nie; @kap-snapshots-server). `--verbose` schaltet Debug-Meldungen ein. `SIGINT` und `SIGTERM` halten den Server geordnet an. Jede Exception aus dem Host, etwa ein Plattenfehler oder ein belegter Port, landet in `main`, wird ausgegeben und beendet den Prozess mit Code 1.
 
-*`hammurabi-cli`* führt eine Operation aus: `get KEY`, `put KEY VALUE`, `delete KEY` oder `cas KEY NEW` mit `--expect VALUE` oder `--expect-absent`. `--servers` nennt die Client-Adressen (Standard: der Cluster von `cluster.sh`), `--timeout-ms` die Gesamtfrist. Der Exit-Code sagt Skripten, was geschah:
+*`hammurabi-cli`* führt eine Operation aus: `get KEY`, `put KEY VALUE`, `delete KEY` oder `cas KEY NEW` mit `--expect VALUE` oder `--expect-absent`. Dazu kommen die Admin-Befehle `add-node ID=HOST:RAFT_PORT:CLIENT_PORT`, `remove-node ID` und `members` (@kap-mitglieder-werkzeuge). `--servers` nennt die Client-Adressen (Standard: der Cluster von `cluster.sh`), `--timeout-ms` die Gesamtfrist. Der Exit-Code sagt Skripten, was geschah:
 
 #figure(
   table(
     columns: (0.6fr, 3fr),
     table.header[Code][Bedeutung],
-    [0], [ausgeführt; `get` druckt den Wert, die anderen „ok“],
+    [0], [ausgeführt; `get` druckt den Wert, `members` die Liste, die anderen „ok“],
     [1], [ausgeführt, aber die Antwort ist „nein“: Schlüssel nicht gefunden, oder `cas` passte nicht],
     [2], [nicht ausgeführt, oder niemand weiß es: kein Server antwortete, oder die Antwort ging verloren],
     [≥ 100], [Fehler in der Bedienung, gemeldet von CLI11, etwa 105 für einen ungültigen Wert (auch für Schlüssel und Werte über 1 KiB, die die Kommandozeile schon vor dem Senden ablehnt) und 106 für eine fehlende Option],
@@ -190,26 +192,29 @@ Eine `--node`-Angabe hat die Form `ID=HOST:RAFT_PORT:CLIENT_PORT`. Die eigene sa
 
 == Skripte
 
-`scripts/cluster.sh` betreibt einen lokalen Cluster, ein Prozess pro Knoten, mit Daten unter `run/data/<id>`:
+`scripts/cluster.sh` betreibt einen lokalen Cluster, ein Prozess pro Knoten, mit Daten unter `run/data/<id>`. Welche Knoten dazugehören, steht in `run/nodes`:
 
 #figure(
   table(
     columns: (1.4fr, 3fr),
     table.header[Befehl][Wirkung],
-    [`start N`], [N Knoten; Raft-Ports 7001 …, Client-Ports 8001 …; ein neuer Cluster beginnt mit allen N als Mitgliedern (`--bootstrap`)],
+    [`start N`], [ein neuer Cluster aus den Knoten 1 bis N; Raft-Ports 7001 …, Client-Ports 8001 …; alle N sind die ersten Mitglieder (`--bootstrap`)],
+    [`start`], [die Knoten des bestehenden Clusters wieder starten, auch nach `add` und `remove`],
     [`stop`], [alle Knoten mit `SIGTERM` anhalten],
     [`status`], [welche Knoten laufen, mit ihren Ports],
     [`kill ID`], [einen Knoten mit `SIGKILL` töten: ein Absturz],
     [`restart ID`], [ihn mit demselben Datenverzeichnis neu starten, ohne `--bootstrap`],
+    [`add ID`], [Knoten ID ohne `--bootstrap` starten und mit `hammurabi-cli add-node` aufnehmen lassen; darf wiederholt werden],
+    [`remove ID`], [Knoten ID mit `hammurabi-cli remove-node` entfernen, dann anhalten; sein Verzeichnis bleibt],
     [`servers`], [der Wert für `--servers` von `hammurabi-cli`],
     [`wipe`], [alles anhalten und `run/` löschen, nur für den ganzen Cluster],
   ),
   caption: [Die Befehle von `cluster.sh`. Das Verzeichnis eines einzelnen Knotens zu löschen, ist nicht vorgesehen: Er käme als neues Mitglied zurück, das seine Stimmen und sein Log vergessen hat.],
 ) <tab-cluster>
 
-Umgebungsvariablen ändern Verzeichnis und Ports; `HAMMURABI_SNAPSHOT_EVERY` gibt allen Knoten `--snapshot-every` mit.
+Umgebungsvariablen ändern Verzeichnis, Ports und Programme; `HAMMURABI_SNAPSHOT_EVERY` gibt allen Knoten `--snapshot-every` mit.
 
-`scripts/smoke_test.sh` prüft das Zusammenspiel mit echten Prozessen und Signalen: drei Knoten starten; schreiben, lesen, `cas`; ein fehlender Schlüssel ergibt Code 1; den Leader töten und weiterschreiben; den alten Leader neu starten und einen anderen Knoten töten, sodass jede Mehrheit den neu gestarteten braucht; einen Follower töten und so lange schreiben, bis der Leader über dessen Log hinaus kompaktiert hat, sodass der Follower nach dem Neustart den Snapshot des Leaders braucht; zuletzt den ganzen Cluster anhalten und neu starten, und alle Werte müssen noch da sein. Die Server nehmen dabei alle 5 Einträge einen Snapshot, also läuft der ganze Test mit Snapshots (@kap-snapshots-server).
+`scripts/smoke_test.sh` prüft das Zusammenspiel mit echten Prozessen und Signalen: drei Knoten starten; schreiben, lesen, `cas`; ein fehlender Schlüssel ergibt Code 1; den Leader töten und weiterschreiben; den alten Leader neu starten und einen anderen Knoten töten, sodass jede Mehrheit den neu gestarteten braucht; einen Follower töten und so lange schreiben, bis der Leader über dessen Log hinaus kompaktiert hat, sodass der Follower nach dem Neustart den Snapshot des Leaders braucht; Knoten 4 aufnehmen, der über den Snapshot des Leaders aufholt und Voter wird, und Knoten 1 entfernen; zuletzt den ganzen Cluster anhalten und neu starten, und alle Werte müssen noch da sein. Die Server nehmen dabei alle 5 Einträge einen Snapshot, also läuft der ganze Test mit Snapshots (@kap-snapshots-server).
 
 #fragen(
   [Warum hält `udp_transport::send` die Bytes in einem `shared_ptr`, den der Handler kopiert?],
