@@ -84,6 +84,16 @@ struct not_leader {
 
 struct command_too_large {};
 
+// Why a leader refuses a configuration change (section 5.14).
+enum class change_refused : std::uint8_t {
+    change_pending,     // rule 2: the previous change is not committed yet
+    term_not_committed, // rule 3: no entry of this leader's term is committed yet
+    invalid,            // more than one voter differs, no voter is left, the ids are not ascending and unique, or
+                        // the entry would not fit into one append_entries
+};
+
+using change_error = std::variant<not_leader, change_refused>;
+
 using read_id = std::uint64_t; // chosen by the caller of request_read; names one read
 
 struct output {
@@ -111,6 +121,9 @@ public:
     // Asks to confirm that a read now would be linearizable, without writing to the log. The id comes back in
     // reads_ready once a majority has confirmed this node's leadership and the state machine has caught up.
     [[nodiscard]] std::expected<void, not_leader> request_read(read_id id);
+    // Appends the next configuration (section 5.14). It may differ from the current one in at most one voter, and
+    // takes effect at once (rule 1). Learners are promoted by the leader itself once they have caught up (rule 4).
+    [[nodiscard]] std::expected<log_index, change_error> propose_configuration(const configuration& next);
     [[nodiscard]] output take_output();
     // Replaces the entries up to up_to with a snapshot: state is the state machine's state after applying them
     // (section 5.13). Only entries already handed out can be compacted: snapshot_index() < up_to <= the last index
@@ -189,6 +202,10 @@ private:
     // Only voters count (section 5.14): for elections, commits and read confirmations.
     [[nodiscard]] std::size_t majority() const { return configuration_.voter_count() / 2 + 1; }
     [[nodiscard]] bool is_voter() const { return configuration_.is_voter(cfg_.self); }
+    [[nodiscard]] std::optional<change_refused> change_blocked() const; // rules 2 and 3
+    void maybe_change_members(); // after a match index grew: step down (rule 5) or promote a learner (rule 4)
+    // Rule 6: we lead, or have heard from a leader within the minimum election timeout. Then RequestVote is ignored.
+    [[nodiscard]] bool hears_from_leader() const;
     // The configuration as of index: the latest configuration entry up to it, else the snapshot's, with the index it
     // comes from.
     [[nodiscard]] std::pair<configuration, log_index> configuration_at(log_index index) const;

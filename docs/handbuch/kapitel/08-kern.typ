@@ -11,14 +11,14 @@ Die Kapitel 3 bis 5 haben die Funktionen des Kerns dort gezeigt, wo sie im Verfa
   table(
     columns: (2.2fr, 3fr, 0.6fr),
     table.header[Datei][Inhalt][Zeilen],
-    [`include/hammurabi/raft/types.h`], [`node_id`, `term_t`, `log_index`, `log_entry`, `snapshot`], [#umfang("include/hammurabi/raft/types.h")],
+    [`include/hammurabi/raft/types.h`], [`node_id`, `term_t`, `log_index`, `member`, `configuration`, `log_entry`, `snapshot`], [#umfang("include/hammurabi/raft/types.h")],
     [`include/hammurabi/raft/messages.h`], [die sechs Nachrichten, `message` als `std::variant`, `envelope`], [#umfang("include/hammurabi/raft/messages.h")],
-    [`include/hammurabi/raft/node.h`], [`config`, `hard_state`, `storage`, `memory_storage`, `output`, `node`], [#umfang("include/hammurabi/raft/node.h")],
+    [`include/hammurabi/raft/node.h`], [`config`, `hard_state`, `storage`, `memory_storage`, die Fehler von `propose` und `propose_configuration`, `output`, `node`], [#umfang("include/hammurabi/raft/node.h")],
     [`src/raft/node.cpp`], [die ganze Logik von Raft], [#umfang(node-cpp)],
     [`include/hammurabi/raft/codec.h`, `src/raft/codec.cpp`], [Nachrichten und Log-Einträge als Bytes (@kap-replica)], [#(umfang("include/hammurabi/raft/codec.h") + umfang("src/raft/codec.cpp"))],
     [`include/hammurabi/raft/format.h`], [`std::formatter` für Logs und Testausgaben], [#umfang("include/hammurabi/raft/format.h")],
   ),
-  caption: [Die Bibliothek `hammurabi_raft`. Das Verfahren selbst steckt in gut 400 Zeilen.],
+  caption: [Die Bibliothek `hammurabi_raft`. Das ganze Verfahren, mit Snapshots und Mitgliedern, steckt in einer Datei.],
 ) <tab-raft-dateien>
 
 == Die Nachrichten
@@ -86,6 +86,7 @@ Jede öffentliche Eingabe läuft vollständig durch, ohne zu warten: Sie liest u
     [`maybe_advance_commit`], [#zeile(node-cpp, "void node::maybe_advance_commit() {")], [Commit-Regel mit sortierten `match_index`], [#knr(<kap-log>)],
     [`request_read`, `start_reads`, `confirmed`, `fail_reads`], [#zeile(node-cpp, "node::request_read(read_id id) {")–#ende(node-cpp, "void node::fail_reads() {")], [ReadIndex], [#knr(<kap-clients>)],
     [`propose`], [#zeile(node-cpp, "node::propose(std::vector<std::byte> command) {")], [Befehl anhängen und verteilen], [#knr(<kap-log>)],
+    [`propose_configuration`, `change_blocked`, `maybe_change_members`, `hears_from_leader`], [#zeile(node-cpp, "std::expected<log_index, change_error> node::propose_configuration(")–#ende(node-cpp, "bool node::hears_from_leader() const {")], [Konfiguration ändern, Regeln 2 bis 6], [#knr(<kap-mitglieder>)],
     [`send_append_entries`, `send_snapshot_piece`, `broadcast_append_entries`], [#zeile(node-cpp, "void node::send_append_entries(node_id peer) {")–#ende(node-cpp, "void node::broadcast_append_entries() {")], [Stapel oder Stück des Snapshots bauen und senden], [#knr(<kap-log>), #knr(<kap-snapshots>)],
     [`take_output`], [#zeile(node-cpp, "output node::take_output() {")], [Ausgabe herausgeben], [#knr(<kap-kern>)],
     [`compact`], [#zeile(node-cpp, "void node::compact(")], [Anfang des Logs durch einen Snapshot ersetzen], [#knr(<kap-snapshots>)],
@@ -94,7 +95,7 @@ Jede öffentliche Eingabe läuft vollständig durch, ohne zu warten: Sie liest u
     [`send`], [#zeile(node-cpp, "void node::send(node_id to, message msg) {")], [Nachricht in `out_` legen], [#knr(<kap-kern>)],
     [`term_at`], [#zeile(node-cpp, "term_t node::term_at(log_index index) const {")], [Term an einem Index; an der Grenze der des Snapshots], [#knr(<kap-log>), #knr(<kap-snapshots>)],
   ),
-  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen #zeile(node-cpp, "role node::current_role() const {")–#ende(node-cpp, "std::span<const log_entry> node::log() const {")), `memory_storage` (Zeilen #zeile(node-cpp, "memory_storage::memory_storage(")–#ende(node-cpp, "void memory_storage::save_snapshot(")) und die Hilfsfunktion `slice_of_two` (Zeilen #zeile(node-cpp, "std::vector<std::byte> slice_of_two(")–#ende(node-cpp, "std::vector<std::byte> slice_of_two(")), die Stücke aus Konfiguration und Zustand schneidet.],
+  caption: [Die Funktionen in `src/raft/node.cpp`, ohne die einfachen Abfragen (Zeilen #zeile(node-cpp, "role node::current_role() const {")–#ende(node-cpp, "std::span<const log_entry> node::log() const {")), `memory_storage` (Zeilen #zeile(node-cpp, "memory_storage::memory_storage(")–#ende(node-cpp, "void memory_storage::save_snapshot(")) und die Hilfsfunktionen `slice_of_two` (Zeilen #zeile(node-cpp, "std::vector<std::byte> slice_of_two(")–#ende(node-cpp, "std::vector<std::byte> slice_of_two(")), die Stücke aus Konfiguration und Zustand schneidet, und `one_voter_apart` (Zeilen #zeile(node-cpp, "bool one_voter_apart(")–#ende(node-cpp, "bool one_voter_apart(")).],
 ) <tab-funktionen>
 
 Die Überladungen von `handle` und `reject_stale` gehören zum Muster von `receive` (@kap-wahl): `std::visit` packt die Nachricht aus, und der Compiler wählt die passende Überladung. Kommt eine weitere Nachrichtenart hinzu, übersetzt der Code erst, wenn es für sie ein `handle` und ein `reject_stale` gibt.
@@ -105,7 +106,7 @@ Ein Rollenwechsel ist eine Zuweisung an `role_`. Der alte Zustand wird zerstört
 
 #auszug("src/raft/node.cpp", "void node::become_follower(std::optional<node_id> leader) {")
 
-Die Reihenfolge ist Absicht: `fail_reads()` braucht den Leader-Zustand noch, also läuft es vor der Zuweisung. In hammurabi endet eine Amtszeit nur auf diesem Weg, denn ein Leader tritt nur bei einem höheren Term zurück. Deshalb ist `become_follower` die eine Stelle, an der wartende Lesezugriffe scheitern müssen.
+Die Reihenfolge ist Absicht: `fail_reads()` braucht den Leader-Zustand noch, also läuft es vor der Zuweisung. In hammurabi endet eine Amtszeit nur auf diesem Weg, ob der Leader einen höheren Term sieht oder sich selbst entfernt hat (@kap-mitglieder-selbst). Deshalb ist `become_follower` die eine Stelle, an der wartende Lesezugriffe scheitern müssen.
 
 #figure(
   table(
@@ -115,8 +116,9 @@ Die Reihenfolge ist Absicht: `fail_reads()` braucht den Leader-Zustand noch, als
     [Candidate], [Leader], [`handle(request_vote_reply)` oder `become_candidate` → `become_leader_if_won` → `become_leader`],
     [Candidate], [Follower], [AppendEntries im eigenen Term → `become_follower(from)`],
     [jede Rolle], [Follower], [höherer Term in irgendeiner Nachricht → `adopt_term` → `become_follower(nullopt)`],
+    [Leader], [Follower], [die committete Konfiguration zählt ihn nicht mehr → `maybe_change_members` → `become_follower(nullopt)`],
   ),
-  caption: [Alle Rollenwechsel und wo sie im Code stehen. Ein Leader kann nur durch einen höheren Term Follower werden.],
+  caption: [Alle Rollenwechsel und wo sie im Code stehen. Ein Leader wird nur durch einen höheren Term Follower, oder wenn er sich selbst entfernt hat.],
 ) <tab-wechsel>
 
 == Die Ausgabe

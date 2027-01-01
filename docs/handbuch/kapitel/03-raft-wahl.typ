@@ -54,10 +54,10 @@ Jeder Server hat zu jeder Zeit genau eine von drei Rollen:
     edge(<f>, <c>, "-|>", [Timeout: \ Wahl beginnen], bend: 25deg),
     edge(<c>, <c>, "-|>", [Timeout: neue Wahl], bend: 130deg, loop-angle: 90deg),
     edge(<c>, <l>, "-|>", [Stimmen einer \ Mehrheit]),
-    edge(<c>, <f>, "-|>", [Leader dieses Terms \ oder höherer Term], bend: 25deg, label-side: left),
-    edge(<l>, <f>, "-|>", [höherer Term], bend: 45deg, label-side: left),
+    edge(<c>, <f>, "-|>", [Leader dieses Terms \ oder höherer Term], bend: 25deg, label-side: left, label-pos: 0.3),
+    edge(<l>, <f>, "-|>", [höherer Term \ oder entfernt], bend: 45deg, label-side: left),
   ),
-  caption: [Die Rollen und ihre Übergänge @ongaro2014[Fig. 4]. Ein Leader gibt seine Rolle nur ab, wenn er einen höheren Term sieht.],
+  caption: [Die Rollen und ihre Übergänge @ongaro2014[Fig. 4]. Ein Leader gibt seine Rolle nur ab, wenn er einen höheren Term sieht oder sich selbst aus dem Cluster entfernt hat (@kap-mitglieder-selbst).],
 ) <abb-rollen>
 
 In hammurabi ist die Rolle ein `std::variant` aus drei Strukturen. Jede trägt nur die Daten, die zu ihrer Rolle gehören: Ein Follower kennt höchstens seinen Leader, ein Candidate sammelt Stimmen, ein Leader verwaltet den Stand jedes Followers und die wartenden Lesezugriffe.
@@ -113,7 +113,7 @@ Ein Leader, der eine Weile abgeschnitten war, erfährt so beim ersten Kontakt, d
 
 #auszug("src/raft/node.cpp", "void node::receive(const envelope& env) {")
 
-`std::visit` ruft die Lambda mit dem Typ auf, der gerade im `std::variant` steckt. Weil jede Nachricht ein Feld `term` hat, funktioniert dieselbe generische Lambda für alle. Nach den beiden Prüfungen gilt `m.term == hard_.term`, und `handle` kann sich auf die eigentliche Arbeit konzentrieren. Für Nachrichten aus alten Terms gibt es je eine Überladung von `reject_stale`. Die für Anfragen antworten mit „nein“, die für Antworten tun nichts; hier die beiden für RequestVote und seine Antwort:
+Die ersten Zeilen sind eine Ausnahme von der ersten Regel: Solange ein Server vom Leader hört, ignoriert er RequestVote ganz, auch mit höherem Term. Das schützt vor Servern, die aus dem Cluster entfernt wurden (@kap-mitglieder-regel6). `std::visit` ruft die Lambda mit dem Typ auf, der gerade im `std::variant` steckt. Weil jede Nachricht ein Feld `term` hat, funktioniert dieselbe generische Lambda für alle. Nach den beiden Prüfungen gilt `m.term == hard_.term`, und `handle` kann sich auf die eigentliche Arbeit konzentrieren. Für Nachrichten aus alten Terms gibt es je eine Überladung von `reject_stale`. Die für Anfragen antworten mit „nein“, die für Antworten tun nichts; hier die beiden für RequestVote und seine Antwort:
 
 #auszug("src/raft/node.cpp", "void node::reject_stale(node_id from, const request_vote& /*m*/) {", zeilen: 5)
 

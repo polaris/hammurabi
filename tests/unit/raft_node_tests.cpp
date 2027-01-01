@@ -377,9 +377,11 @@ TEST_CASE("leaders and candidates step down when they see a higher term", "[elec
     auto& follower = nodes[sl.followers[0]];
 
     SECTION("leader") {
-        // A request_vote, not append_entries: the step-down rule in receive() covers every message type.
+        // A reply, not append_entries: the step-down rule in receive() covers every message type. (A request_vote
+        // would not do: a leader ignores it, rule 6 of section 5.14.)
         const auto new_term = leader.current_term() + 1;
-        leader.receive(envelope{.from = follower.id(), .to = leader.id(), .msg = request_vote{.term = new_term}});
+        leader.receive(
+            envelope{.from = follower.id(), .to = leader.id(), .msg = append_entries_reply{.term = new_term}});
 
         REQUIRE(leader.current_role() == role::follower);
         REQUIRE(leader.current_term() == new_term);
@@ -1144,12 +1146,8 @@ TEST_CASE("read_index: a leader that steps down fails its waiting reads", "[read
     }
     (void)n.take_output();
 
-    // A candidate of a later term: node 1 adopts the term and becomes follower.
-    n.receive(envelope{.from = 3,
-                       .to = 1,
-                       .msg = request_vote{.term = n.current_term() + 1,
-                                           .last_log_index = n.log().size(),
-                                           .last_log_term = n.current_term()}});
+    // The leader of a later term: node 1 adopts the term and becomes follower.
+    n.receive(envelope{.from = 3, .to = 1, .msg = append_entries{.term = n.current_term() + 1}});
     REQUIRE(n.current_role() == role::follower);
     const auto out = n.take_output();
     CHECK(out.reads_failed == std::vector<read_id>{5, 6});

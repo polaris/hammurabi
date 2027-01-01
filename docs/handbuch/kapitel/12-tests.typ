@@ -18,7 +18,7 @@ Fehler in einem verteilten System brauchen meist eine seltene Reihenfolge von Er
     [Smoke-Test], [Skript], [Echte Prozesse, echte Signale, die echte Kommandozeile, Snapshots auf echten Platten (@kap-netz).], [`scripts/`],
     [Fuzzing], [1 Ziel], [Die Decoder der Nachrichten, Log-Einträge, Konfigurationen und Snapshots mit Millionen zufälliger Eingaben.], [`fuzz/`],
   ),
-  caption: [Die Testebenen. Die 299 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
+  caption: [Die Testebenen. Die 307 Tests der ersten drei Ebenen laufen über `ctest`; ihre Catch2-Tags werden zu `ctest`-Labels, sodass `ctest --preset conan-debug -L chaos` nur die drei Chaos-Tests startet.],
 ) <tab-testebenen>
 
 Die Unit-Tests des Raft-Knotens bedienen ihn von Hand: Nachrichten hinein, `take_output()`, Ergebnis prüfen. @kap-kern zeigt als Beispiel den Test zu Abbildung 8 des Papers. Dieses Kapitel konzentriert sich auf die Simulation, weil sie das meiste Vertrauen stiftet, und auf die Werkzeuge drumherum.
