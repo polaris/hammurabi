@@ -43,8 +43,9 @@ std::string_view role_name(raft::role r) {
 
 } // namespace
 
-cluster::cluster(std::size_t size, std::uint64_t seed)
-: seeder_{seed}
+cluster::cluster(std::size_t size, std::uint64_t seed, cluster_options options)
+: options_{options}
+, seeder_{seed}
 , net_{seeder_()}
 , client_net_{seeder_()}
 , members_{std::views::iota(raft::node_id{1}, static_cast<raft::node_id>(size) + 1) | std::ranges::to<std::vector>()} {
@@ -60,8 +61,10 @@ cluster::cluster(std::size_t size, std::uint64_t seed)
 // A fresh seed on every start: a real server seeds from std::random_device, so a restarted node does not repeat
 // its election timeouts.
 std::unique_ptr<replica> cluster::make_replica(raft::node_id id) {
-    return std::make_unique<replica>(raft::config{.self = id, .members = members_, .random_seed = seeder_()},
-                                     storages_.at(id).get(), addresses_);
+    return std::make_unique<replica>(
+        raft::config{
+            .self = id, .members = members_, .max_append_bytes = options_.max_append_bytes, .random_seed = seeder_()},
+        storages_.at(id).get(), addresses_, options_.snapshot_every);
 }
 
 void cluster::step() {
@@ -92,13 +95,13 @@ void cluster::step() {
         }
         for (const auto& [id, r] : replicas_) {
             if (r->node().current_role() == raft::role::leader) {
-                invariant_checker_.observe_leader(id, r->node().current_term(), r->node().log(), now_);
+                invariant_checker_.observe_leader(id, r->node().current_term(), view_of(r->node()), now_);
             }
         }
         for (auto a = replicas_.begin(); a != replicas_.end(); ++a) {
             for (auto b = std::next(a); b != replicas_.end(); ++b) {
-                invariant_checker::check_log_matching(a->first, a->second->node().log(), b->first,
-                                                      b->second->node().log());
+                invariant_checker::check_log_matching(a->first, view_of(a->second->node()), b->first,
+                                                      view_of(b->second->node()));
             }
         }
     } catch (const invariant_violation& e) {
@@ -199,10 +202,10 @@ bool cluster::caught_up() const {
     if (!l || !has_stable_leader()) {
         return false;
     }
-    const auto last = node(*l).log().size(); // indexes start at 1, so the size is the last index
+    const auto last = node(*l).last_log_index();
     return std::ranges::all_of(replicas_, [last](const auto& entry) {
         const auto& n = entry.second->node();
-        return n.log().size() == last && n.commit_index() == last;
+        return n.last_log_index() == last && n.commit_index() == last;
     });
 }
 
@@ -278,6 +281,10 @@ network<client_packet>& cluster::client_net() {
 
 tick_t cluster::now() const {
     return now_;
+}
+
+const invariant_checker& cluster::checker() const {
+    return invariant_checker_;
 }
 
 std::string cluster::history() const {

@@ -31,7 +31,7 @@ Das Versprechen heißt *Linearisierbarkeit*: Jede Operation wirkt so, als gesch�
 - *Linearisierbares Lesen mit ReadIndex* @ongaro2014diss[§6.4]: Ein Lesezugriff kostet eine Heartbeat-Runde, keinen Log-Eintrag.
 - *Echtes Netz:* UDP zwischen den Servern, TCP mit Längenpräfix für Clients, Asio-Coroutinen auf einem Thread.
 - *Ein ehrlicher Client:* Er findet den Leader, wiederholt sicher und meldet „Ausgang unbekannt“, statt zu raten, wenn die Antwort auf einen Schreibzugriff verloren geht.
-- *Tests:* Unit-Tests, eine deterministische Simulation mit Fehlerinjektion und laufend geprüften Invarianten, ein Prüfer für Linearisierbarkeit, Integrationstests über echte Sockets, ein Smoke-Test mit echten Prozessen und ein Fuzzer für die Decoder der Nachrichten und Log-Einträge.
+- *Tests:* Unit-Tests, eine deterministische Simulation mit Fehlerinjektion und laufend geprüften Invarianten, ein Prüfer für Linearisierbarkeit, Integrationstests über echte Sockets, ein Smoke-Test mit echten Prozessen und ein Fuzzer für die Decoder der Nachrichten, Log-Einträge und Snapshots.
 
 === Umfang
 
@@ -103,21 +103,21 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
   table(
     columns: (auto, 1fr, auto),
     table.header[Verzeichnis][Inhalt][Zeilen],
-    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [3745],
+    [`include/hammurabi/`, `src/`], [Die Bibliotheken, je ein Unterverzeichnis: `wire` (Bytes), `raft` (Kern), `kv` (Daten und Protokoll), `replica`, `storage` (Dateien), `net` (Asio)], [4212],
     [`apps/`], [Die Programme `hammurabi-server` und `hammurabi-cli`], [293],
-    [`tests/unit/`], [Unit-Tests: 162 Testfälle], [3607],
-    [`tests/sim/`], [Deterministische Simulation, Invarianten, Linearisierbarkeit: 59 Testfälle], [2742],
-    [`tests/integration/`], [Echte Sockets auf localhost: 16 Testfälle], [682],
-    [`fuzz/`], [libFuzzer für die Decoder der Nachrichten und Log-Einträge], [151],
+    [`tests/unit/`], [Unit-Tests: 197 Testfälle], [4788],
+    [`tests/sim/`], [Deterministische Simulation, Invarianten, Linearisierbarkeit: 63 Testfälle], [2912],
+    [`tests/integration/`], [Echte Sockets auf localhost: 16 Testfälle], [684],
+    [`fuzz/`], [libFuzzer für die Decoder der Nachrichten, Log-Einträge und Snapshots], [182],
     [`scripts/`], [`check.sh` (Standardprüfung), `cluster.sh` (Cluster starten), `smoke_test.sh`], [],
     [`docs/`], [`PLAN.md` (Plan und Entscheidungen), `ARCHITECTURE.md`, `TOUR.md`, dieses Handbuch], [],
   ),
-  caption: [Aufbau des Repositorys. Die Zeilen zählen Header und Quelltext, Stand Dezember 2026.],
+  caption: [Aufbau des Repositorys. Die Zeilen zählen Header und Quelltext, Stand Januar 2027.],
 ) <tab-repo>
 
-Der Produktionscode umfasst damit gut 4000 Zeilen, die Tests sind mit über 7000 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
+Der Produktionscode umfasst damit gut 4500 Zeilen, die Tests sind mit über 8000 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
 
-Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 266 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
+Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 276 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
 
 == Wie dieses Handbuch aufgebaut ist
 

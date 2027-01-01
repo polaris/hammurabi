@@ -1,12 +1,13 @@
 #import "../vorlage.typ": *
 #let node-cpp = "src/raft/node.cpp"
 #let sm-cpp = "src/kv/state_machine.cpp"
+#let replica-cpp = "src/replica/replica.cpp"
 
 = Snapshots: Das Log begrenzen <kap-snapshots>
 
 Bis hierher wächst das Log ohne Ende. Jeder Befehl bleibt gespeichert, jeder Neustart spielt alle Einträge seit Index 1 noch einmal ab, und ein Follower, der lange weg war, bekommt sie alle. Raft begrenzt das Log mit Snapshots @ongaro2014[§7]. Dieses Kapitel erklärt die Idee und verfolgt sie durch die Schichten von hammurabi: vom Zustand der Zustandsmaschine als Bytes bis zum Kern, der einen Snapshot vor seinem Log hält.
 
-In diesem Stand kompaktiert und verschickt erst der Kern Snapshots. Die Replica ruft `compact` noch nicht auf, und `file_storage` kann noch keinen Snapshot speichern; bis dahin wirft es eine Exception.
+In diesem Stand nehmen die Replicas Snapshots, und die Simulation prüft sie unter Chaos. Nur `file_storage` kann noch keinen Snapshot speichern; bis dahin wirft es eine Exception, und der Server nimmt keine Snapshots.
 
 == Die Idee
 
@@ -194,6 +195,46 @@ Dann installiert der Follower:
 
 Die Reihenfolge ist wieder Absicht. Den letzten Eintrag des Snapshots hat der Follower nicht; alle Einträge nach diesem Index hängen also an einem anderen Vorgänger, sie gehören zu einer anderen Geschichte. Sie gehen zuerst, und erst dann wird der Snapshot gespeichert. Umgekehrt könnte ein Absturz dazwischen den Snapshot zurücklassen und dahinter Einträge, die an einen anderen Vorgänger angehängt wurden. Das verletzte Log Matching. So bleibt schlimmstenfalls ein kürzeres Log, und was fehlt, war nie committed. Schließlich springen `commit_index_` und `handed_out_` auf den Index des Snapshots, und `out_.restore` gibt ihn an die Zustandsmaschine.
 
+== Snapshots in der Replica <kap-snapshots-replica>
+
+Der Kern kann kompaktieren, aber er weiß nicht, wann. Den Zustand, den ein Snapshot festhält, kennt nur die Zustandsmaschine, und die gehört der Replica. Deshalb entscheidet die Replica, nach einer einfachen Regel: Sind seit dem letzten Snapshot `snapshot_every` Einträge angewendet, nimmt sie den nächsten. Der Wert kommt über den Konstruktor; 0 heißt „nie“ und ist die Voreinstellung.
+
+#auszug(replica-cpp, "if (snapshot_every_ > 0 && !raft_out.committed.empty()) {")
+
+Der Ort im Code ist nicht beliebig. Die Bytes von `machine_.snapshot()` müssen zu genau einem Index passen. Direkt nach der Schleife über die committeten Einträge tun sie das: Die Zustandsmaschine hat alles bis zum letzten herausgegebenen Eintrag angewendet und nichts darüber hinaus, und genau diesen Index bekommt `compact`. Bringt eine Ausgabe viele Einträge auf einmal, deckt der Snapshot sie alle ab. Zwei Snapshots liegen also mindestens `snapshot_every` Einträge auseinander, manchmal mehr. No-ops zählen mit: Sie ändern den Zustand nicht, belegen aber einen Index.
+
+In die andere Richtung bringt die Ausgabe des Knotens manchmal einen Snapshot mit, in `restore`: nach einem Neustart und nach einer Installation. Die Replica baut ihre Zustandsmaschine dann neu, bevor sie die committeten Einträge derselben Ausgabe anwendet. Die liegen alle hinter dem Snapshot; so verspricht es der Knoten.
+
+#auszug(replica-cpp, "if (raft_out.restore) {")
+
+- *Korruption.* Lassen sich die Bytes nicht lesen, wirft die Replica. Nur `snapshot()` schreibt sie, und die CRC hat die Übertragung geprüft. Ein Fehler hier ist also ein Schaden, wie ein Log-Eintrag, der kein Befehl ist.
+- *Wartende Clients.* Wartet ein Client auf einen Index, den der Snapshot abdeckt, erfährt die Replica nie, welcher Eintrag dort stand: Einträge im Snapshot gibt der Knoten nicht einzeln heraus. Der Client bekommt eine Umleitung zum Leader, und seine Wiederholung ist dank Session sicher. Stand sein Befehl im Snapshot, antwortet der Leader mit dem gespeicherten Ergebnis; sonst führt er ihn aus.
+
+In der Praxis ist ein Knoten, der einen Snapshot installiert, schon Follower, und die Prüfung am Ende von `take_output` schickte den Client ohnehin weiter (@kap-replica). Die Schleife macht die Replica davon unabhängig, in welchen Abständen der Host `take_output` ruft.
+
+Der Host baut die Replica noch ohne `snapshot_every` und nimmt damit nie einen Snapshot, denn `file_storage` kann ihn noch nicht speichern.
+
+== Snapshots in der Simulation <kap-snapshots-sim>
+
+In der Simulation (@kap-tests) bekommt jede Replica ihre Einstellungen aus `cluster_options`: `snapshot_every` und `max_append_bytes`. Drei Stellen mussten kompaktierte Logs verstehen lernen. Der Invariantenprüfer sieht jedes Log dafür als `log_view`: Index und Term des Snapshots, dann die Einträge danach.
+
+- *Log Matching* vergleicht nur die Indizes, die beide Logs noch haben. Darunter war alles committed, und das deckt State Machine Safety ab.
+- *Leader Completeness* überspringt, was ein neuer Leader kompaktiert hat. Am Index seines Snapshots vergleicht der Prüfer wenigstens den Term, den der Snapshot sich merkt.
+- *`caught_up`*, die Bedingung „alle haben alles“, vergleicht `last_log_index()` statt der Länge von `log()`.
+
+Die Chaos-Tests ziehen beide Einstellungen aus dem Seed:
+
+#auszug("tests/sim/sim_tests.cpp", "// The options of a chaos run, from its seed:", bis: ("hammurabi::sim::cluster_options chaos_options(std::uint64_t seed) {", "}"))
+
+Die kleinen Stücke sind nötig, weil die Zustände dieser Tests klein sind, ein paar hundert Byte. Mit Stücken von 1300 Byte ginge jeder Snapshot in einem Stück, und das Sammeln über mehrere Stücke käme unter Chaos nie vor. Nachgezählt für die Standard-Seeds: Von 90 Chaos-Läufen nehmen 57 Snapshots. In 34 davon schickt ein Leader mindestens einen an einen Follower, und in 5 Läufen des Linearisierbarkeits-Tests geht ein Snapshot in mehreren Stücken.
+
+Dazu kommen zwei gezielte Tests mit einem Snapshot alle 5 Einträge:
+
+- *Ein Follower holt über InstallSnapshot auf.* Er stürzt ab, die anderen beiden schreiben weiter, und der Leader kompaktiert über das Log-Ende des Followers hinaus; das prüft der Test, bevor er weitermacht. Nach dem Neustart kann nur der Snapshot den Follower einholen. Am Ende sind alle Zustandsmaschinen gleich.
+- *Alle starten aus ihren Snapshots neu.* Nach dem Neustart aller drei Knoten sind Daten und Sessions dieselben wie vorher.
+
+Ob diese Tests Fehler in der Replica finden, ist ausprobiert (@kap-tests): Ignoriert die Replica `restore`, oder bekommt ein Snapshot den Zustand von vor den eben angewendeten Einträgen, schlagen beide gezielten Tests bei jedem Seed fehl und der Linearisierbarkeits-Test bei 5 beziehungsweise 6 von 20 Seeds.
+
 #fragen(
   [Warum darf jeder Server selbst entscheiden, wann er kompaktiert, ohne sich mit den anderen abzusprechen?],
   [Was ändert ein Snapshot an der Index-Rechnung des Logs? Warum muss er sich den Term seines letzten Eintrags merken?],
@@ -205,4 +246,7 @@ Die Reihenfolge ist wieder Absicht. Den letzten Eintrag des Snapshots hat der Fo
   [Ein Follower hat 1300 Byte eines Snapshots gesammelt, dann wird ein anderer Server Leader und schickt Stücke desselben Snapshots. Warum darf der Follower seine 1300 Byte behalten?],
   [Warum löscht `install` die Einträge hinter dem Snapshot, bevor es ihn speichert, während `compact` es umgekehrt macht?],
   [Ein Follower hat den letzten Eintrag des Snapshots in seinem Log. Warum antwortet er „fertig“, ohne den Snapshot zu installieren, und was wird aus seinen Einträgen danach?],
+  [Warum entscheidet die Replica, wann ein Snapshot entsteht, und nicht der Raft-Knoten? Warum steht der Aufruf direkt nach der Schleife über die committeten Einträge?],
+  [Ein Client wartet auf Index 7. Die nächste Ausgabe des Knotens bringt einen Snapshot bis Index 9. Was bekommt der Client, und warum ist das sicher?],
+  [Warum setzen die Chaos-Tests `max_append_bytes` für die Hälfte der Seeds auf 100?],
 )

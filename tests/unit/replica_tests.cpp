@@ -54,10 +54,10 @@ struct test_cluster {
     std::set<raft::node_id> isolated;
     std::set<std::pair<raft::node_id, raft::node_id>> blocked;
 
-    test_cluster() {
+    explicit test_cluster(std::uint64_t snapshot_every = 0) {
         for (raft::node_id id = 1; id <= 3; ++id) {
             replicas.emplace_back(raft::config{.self = id, .members = {1, 2, 3}, .random_seed = id}, &stores.at(id - 1),
-                                  addresses);
+                                  addresses, snapshot_every);
         }
     }
     test_cluster(const test_cluster&) = delete;
@@ -642,4 +642,126 @@ TEST_CASE("an unknown client id answers session_expired on every node and execut
     for (const auto& r : c.replicas) {
         CHECK(r.machine().read(kv::get{.key = "x"}) == kv::result{.code = kv::status::not_found});
     }
+}
+
+TEST_CASE("a replica takes a snapshot every snapshot_every applied entries", "[replica][snapshot]") {
+    raft::memory_storage store;
+    const raft::config cfg{.self = 1, .members = {1}};
+    replica r(cfg, &store, {{1, "a"}}, 3);
+
+    single_replica_elect(r, cfg);
+    (void)r.take_output();                    // index 1: the leader's no-op
+    auto client = single_replica_register(r); // index 2
+    CHECK(r.node().snapshot_index() == 0);
+
+    const auto put = [&r, &client](const std::string& key) {
+        r.submit(0, client.next(kv::put{.key = key, .value = "v"}));
+        (void)r.take_output();
+    };
+    put("a"); // index 3: three entries applied
+    CHECK(r.node().snapshot_index() == 3);
+    CHECK(r.node().log().empty());
+    CHECK(store.load().snap.data == r.machine().snapshot()); // the state after index 3
+
+    put("b");
+    put("c");
+    CHECK(r.node().snapshot_index() == 3);
+    put("d"); // index 6: three more since the snapshot
+    CHECK(r.node().snapshot_index() == 6);
+}
+
+TEST_CASE("with snapshot_every 0 a replica never takes a snapshot", "[replica][snapshot]") {
+    raft::memory_storage store;
+    const raft::config cfg{.self = 1, .members = {1}};
+    replica r(cfg, &store, {{1, "a"}});
+
+    single_replica_elect(r, cfg);
+    (void)r.take_output();
+    auto client = single_replica_register(r);
+    for (int i = 0; i < 20; ++i) {
+        r.submit(0, client.next(kv::put{.key = "x", .value = "v"}));
+        (void)r.take_output();
+    }
+    CHECK(r.node().snapshot_index() == 0);
+    CHECK(r.node().log().size() == 22);
+}
+
+TEST_CASE("a restarted replica starts from its snapshot and replays the entries after it", "[replica][snapshot]") {
+    raft::memory_storage store;
+    const raft::config cfg{.self = 1, .members = {1}};
+    kv::state_machine before;
+    {
+        replica r(cfg, &store, {{1, "a"}}, 3);
+        single_replica_elect(r, cfg);
+        (void)r.take_output();
+        auto client = single_replica_register(r);
+        r.submit(1, client.next(kv::put{.key = "x", .value = "1"})); // index 3: the snapshot ends here
+        (void)r.take_output();
+        r.submit(2, client.next(kv::put{.key = "y", .value = "2"})); // index 4: in the log after it
+        (void)r.take_output();
+        REQUIRE(r.node().snapshot_index() == 3);
+        before = r.machine();
+    } // the replica is gone, its storage stays
+
+    replica restarted(cfg, &store, {{1, "a"}}, 3);
+    (void)restarted.take_output(); // hands over the snapshot
+    CHECK(restarted.machine().read(kv::get{.key = "x"}) == kv::result{.code = kv::status::ok, .value = "1"});
+    // Index 4 is in the log, but the restarted node does not know yet that it is committed.
+    CHECK(restarted.machine().read(kv::get{.key = "y"}) == kv::result{.code = kv::status::not_found});
+
+    single_replica_elect(restarted, cfg);
+    (void)restarted.take_output(); // its no-op commits, and index 4 with it
+    CHECK(restarted.machine() == before);
+}
+
+TEST_CASE("a snapshot that is not a valid state throws", "[replica][snapshot]") {
+    // Only state_machine::snapshot() writes these bytes, so this is corruption, like a log entry that is not a command.
+    raft::memory_storage store{raft::persistent_state{
+        .hard = {.term = 1}, .snap = {.last_index = 5, .last_term = 1, .data = {std::byte{0xFF}}}}};
+    replica r(raft::config{.self = 1, .members = {1}}, &store, {{1, "a"}});
+    CHECK_THROWS_AS(r.take_output(), std::runtime_error);
+}
+
+TEST_CASE("a follower behind the leader's snapshot gets the leader's state from it", "[replica][snapshot]") {
+    test_cluster c{3};
+    const auto elected = c.elect_leader();
+    auto& leader = c.replicas.at(elected.leader);
+    auto& lagging = c.replicas.at(elected.followers.front());
+    c.isolated.insert(lagging.node().id());
+
+    auto client = c.register_client(leader);
+    for (const auto* key : {"a", "b", "c", "d"}) {
+        REQUIRE(c.request(leader, client, kv::put{.key = key, .value = "v"}) == ok);
+    }
+    // The leader has compacted the entries the lagging follower needs next: AppendEntries can't bring them.
+    REQUIRE(leader.node().snapshot_index() > lagging.node().last_log_index());
+
+    c.heal();
+    c.run_for(raft::config{}.heartbeat_interval_ticks);
+    CHECK(lagging.node().snapshot_index() == leader.node().snapshot_index());
+    CHECK(lagging.machine() == leader.machine());
+}
+
+TEST_CASE("a pending request whose entry a snapshot replaces answers not_leader", "[replica][snapshot]") {
+    // The old leader learns of the new leader through its snapshot: it steps down and installs in one batch.
+    test_cluster c{3};
+    const auto old = c.elect_leader().leader;
+    auto& old_leader = c.replicas.at(old);
+    auto client = c.register_client(old_leader); // index 2, on all three
+
+    c.isolated.insert(old_leader.node().id());
+    const auto id = c.submit(old_leader, client, kv::put{.key = "x", .value = "1"}); // index 3, cut off
+    c.deliver_all();
+
+    const auto elected = c.elect_leader(); // the new leader's no-op takes index 3, and its snapshot covers it
+    auto& new_leader = c.replicas.at(elected.leader);
+    REQUIRE(new_leader.node().snapshot_index() >= 3);
+
+    c.heal();
+    c.run_one_for(elected.leader, raft::config{}.heartbeat_interval_ticks);
+
+    CHECK(old_leader.node().snapshot_index() == new_leader.node().snapshot_index());
+    REQUIRE(c.responses.contains(id));
+    CHECK(c.responses.at(id) == kv::response{kv::not_leader{.leader_address = c.addresses.at(new_leader.node().id())}});
+    CHECK(old_leader.machine() == new_leader.machine()); // without x: the put never happened
 }

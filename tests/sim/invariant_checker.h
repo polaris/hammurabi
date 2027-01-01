@@ -3,8 +3,10 @@
 
 #include "sim/types.h"
 
+#include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
 
+#include <cstddef>
 #include <map>
 #include <span>
 #include <stdexcept>
@@ -17,18 +19,34 @@ struct invariant_violation : std::logic_error {
     using std::logic_error::logic_error;
 };
 
+// A node's log as the checker sees it: a snapshot, then the entries after it (step 10.4). Without a snapshot,
+// snapshot_index is 0 and the entries start at index 1.
+struct log_view {
+    raft::log_index snapshot_index = 0;
+    raft::term_t snapshot_term = 0; // the term of the entry at snapshot_index
+    std::span<const raft::log_entry> entries{};
+
+    [[nodiscard]] raft::log_index last_index() const { return snapshot_index + entries.size(); }
+    // For snapshot_index < index <= last_index() only: below, the entries are gone.
+    [[nodiscard]] const raft::log_entry& at(raft::log_index index) const { return entries[index - snapshot_index - 1]; }
+};
+
+[[nodiscard]] log_view view_of(const raft::node& n);
+
 class invariant_checker {
 public:
     // Called by the cluster after each step, for each node currently in the leader role. Checks Election Safety,
     // and Leader Completeness the first time a term's leader is seen.
-    void observe_leader(raft::node_id id, raft::term_t term, std::span<const raft::log_entry> log, tick_t now);
+    void observe_leader(raft::node_id id, raft::term_t term, const log_view& log, tick_t now);
 
     // Called with the entries a node hands out as committed. Checks State Machine Safety.
     void observe_committed(raft::node_id id, const std::vector<std::pair<raft::log_index, raft::log_entry>>& committed);
 
-    // Checks Log Matching between the logs of nodes a and b.
-    static void check_log_matching(raft::node_id a, std::span<const raft::log_entry> a_log, raft::node_id b,
-                                   std::span<const raft::log_entry> b_log);
+    // Checks Log Matching between the logs of nodes a and b, on the indexes both still hold.
+    static void check_log_matching(raft::node_id a, const log_view& a_log, raft::node_id b, const log_view& b_log);
+
+    // How many committed entries of this kind the checker has seen, each index once.
+    [[nodiscard]] std::size_t committed_count(raft::entry_kind kind) const;
 
 private:
     struct leadership {
@@ -36,7 +54,7 @@ private:
         tick_t since;
     };
 
-    void check_leader_completeness(raft::node_id id, raft::term_t term, std::span<const raft::log_entry> log) const;
+    void check_leader_completeness(raft::node_id id, raft::term_t term, const log_view& log) const;
 
     std::map<raft::term_t, leadership> leader_of_term_;
 

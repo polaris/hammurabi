@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <format>
 #include <iterator>
@@ -69,9 +70,11 @@ raft::config verify_client_addresses(raft::config cfg, const std::map<raft::node
 
 } // namespace
 
-replica::replica(raft::config cfg, raft::storage* store, std::map<raft::node_id, std::string> client_addresses)
+replica::replica(raft::config cfg, raft::storage* store, std::map<raft::node_id, std::string> client_addresses,
+                 std::uint64_t snapshot_every)
 : node_{verify_client_addresses(std::move(cfg), client_addresses), store}
-, client_addresses_{std::move(client_addresses)} {}
+, client_addresses_{std::move(client_addresses)}
+, snapshot_every_{snapshot_every} {}
 
 void replica::tick() {
     node_.tick();
@@ -121,6 +124,23 @@ replica_output replica::take_output() {
 
     const auto redirect = [this] { return to_response(raft::not_leader{.leader_hint = node_.leader_hint()}); };
 
+    // The snapshot first: the committed entries below all follow it (step 10.4).
+    if (raft_out.restore) {
+        const auto& snap = *raft_out.restore;
+        auto restored = kv::state_machine::restore(snap.data);
+        if (!restored) {
+            // Only snapshot() writes these bytes, so this is corruption, like an invalid log entry below.
+            throw std::runtime_error(std::format("the snapshot at index {} is not a valid state", snap.last_index));
+        }
+        machine_ = std::move(*restored);
+        // The entries it replaces are never handed out one by one, so this node cannot tell their clients what became
+        // of their requests. Send them to the leader (a retry is safe with sessions, step 5.2).
+        while (!pending_.empty() && pending_.begin()->first <= snap.last_index) {
+            out_.responses.emplace_back(pending_.begin()->second.id, redirect());
+            pending_.erase(pending_.begin());
+        }
+    }
+
     // Apply first, then flush: an entry can commit in the same batch in which this node steps down,
     // and its client deserves the real result.
     for (const auto& [index, entry] : raft_out.committed) {
@@ -148,6 +168,15 @@ replica_output replica::take_output() {
             out_.responses.emplace_back(waiting->second.id, redirect()); // overwritten by another leader
         }
         pending_.erase(waiting);
+    }
+
+    // The next snapshot once snapshot_every entries have been applied since the last one. It may cover every entry
+    // handed out so far, and the last of those was applied just now.
+    if (snapshot_every_ > 0 && !raft_out.committed.empty()) {
+        const auto applied = raft_out.committed.back().first;
+        if (applied - node_.snapshot_index() >= snapshot_every_) {
+            node_.compact(applied, machine_.snapshot());
+        }
     }
 
     // Reads after the loop above: the node lists a read as ready once the entries up to its read index are handed

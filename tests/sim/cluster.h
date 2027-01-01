@@ -25,11 +25,17 @@
 
 namespace hammurabi::sim {
 
+// How the cluster builds its replicas, beyond their ids and seeds (step 10.4).
+struct cluster_options {
+    std::uint64_t snapshot_every = 0; // after how many applied entries a replica takes its next snapshot; 0: never
+    std::size_t max_append_bytes = raft::config{}.max_append_bytes; // per message: entries, or a snapshot's piece
+};
+
 // A whole cluster of replicas, and the clients that use it, in one process. The cluster also plays the host of
 // phase 7: it hands client requests to the replicas and routes their answers back.
 class cluster {
 public:
-    cluster(std::size_t size, std::uint64_t seed);
+    cluster(std::size_t size, std::uint64_t seed, cluster_options options = {});
     // Neither copyable nor movable: replicas hold raw pointers into storages_, and tests never need to move a
     // cluster.
     cluster(const cluster&) = delete;
@@ -70,6 +76,7 @@ public:
     network<raft::envelope>& net();
     network<client_packet>& client_net();
     [[nodiscard]] tick_t now() const;
+    [[nodiscard]] const invariant_checker& checker() const;
     [[nodiscard]] std::string history() const;
     [[nodiscard]] std::string describe() const; // role and term of every node, e.g. "1: follower t=7", or "3: down"
 
@@ -84,6 +91,7 @@ private:
     };
 
     tick_t now_ = 0;
+    cluster_options options_;
     std::mt19937_64 seeder_;
     network<raft::envelope> net_;
     network<client_packet> client_net_;
