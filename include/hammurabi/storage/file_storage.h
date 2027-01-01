@@ -26,6 +26,9 @@ public:
     void save_hard_state(const raft::hard_state& state) override;
     void append(std::span<const raft::log_entry> entries) override; // one sync per batch
     void truncate(raft::log_index first_removed) override;
+    // Not yet: throws std::logic_error. Snapshots reach the disk in step 10.5; until then only memory_storage
+    // takes them, and nothing compacts a node that uses file_storage.
+    void save_snapshot(const raft::snapshot& s) override;
 
     // How many bytes load() cut off the end of the log: a record that a crash left incomplete, or one whose CRC
     // does not match. The host logs a warning if this is not 0.

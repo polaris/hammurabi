@@ -4,14 +4,14 @@
 
 Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, lohnt es sich, den genannten Abschnitt noch einmal zu lesen; die Fragen sind so gewählt, dass sie genau die Stellen treffen, an denen man beim ersten Lesen leicht etwas übersieht.
 
-== Zu Kapitel 1 <antworten-1>
+== Zu @kap-ueberblick <antworten-kap-ueberblick>
 
 + *Linearisierbarkeit:* Jede Operation wirkt, als geschähe sie in einem Augenblick zwischen ihrem Start und ihrem Ende, auf einer einzigen Kopie der Daten. Hat ein Schreibzugriff „ok“ geantwortet, sieht ihn jede Operation, die danach beginnt. Das gilt, solange eine Mehrheit der Server läuft und sich gegenseitig erreicht. Ohne Mehrheit antwortet hammurabi nicht, aber nie falsch.
 + Der einzelne Server kann nicht unterscheiden, ob die beiden anderen abgestürzt sind oder nur von ihm getrennt. Im zweiten Fall haben sie vielleicht einen neuen Leader gewählt und neue Werte geschrieben. Seine Daten könnten also veraltet sein, und eine Antwort daraus verletzte die Linearisierbarkeit. Nur eine Mehrheit überschneidet sich mit jeder anderen Mehrheit; ein Server von dreien ist keine.
 + `raft::node` (Raft-Logik), darüber `replica` mit `kv::state_machine` (verbindet Raft und Daten), außen der `host` (Asio: UDP, TCP, Timer) und `file_storage` (Platte). Ein- und Ausgabe machen nur `host` und `file_storage`. Der Raft-Knoten schreibt nur über die Schnittstelle `storage`.
 + Sobald eine Mehrheit, der Leader eingeschlossen, einen Eintrag des aktuellen Terms gespeichert hat (genauer in @kap-log-commit). Vorher könnte ein neuer Leader ohne den Eintrag gewählt werden und ihn überschreiben; das „ok“ wäre dann gelogen. Danach enthält jede künftige Mehrheit einen Server mit dem Eintrag, und die Wahlregel lässt nur einen Kandidaten gewinnen, der ihn hat.
 
-== Zu Kapitel 2 <antworten-2>
+== Zu @kap-grundlagen <antworten-kap-grundlagen>
 
 + Die Reihenfolge entscheidet. Wenden zwei Kopien `put x 1` und `put x 2` in verschiedener Reihenfolge an, endet die eine mit 1, die andere mit 2. Außerdem muss jede Kopie jeden Befehl genau einmal anwenden. Die Server müssen sich also auf *eine* Folge einigen: das replizierte Log.
 + Zum Beispiel: Die Client-ID ist der Log-Index der Anmeldung, keine Zufallszahl. „Zuletzt genutzt“ für die Verdrängung von Sessions ist ein Log-Index, keine Uhrzeit. Die Zustandsmaschine liest weder Uhr noch Zufall, und ein `cas` trägt den erwarteten Wert im Befehl mit.
@@ -20,7 +20,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Die Mehrheit von vier ist drei, also darf einer ausfallen. Bei drei Servern ist die Mehrheit zwei, und ebenfalls einer darf ausfallen. Der vierte Server bringt keine zusätzliche Ausfallsicherheit, nur größere Mehrheiten und mehr Nachrichten.
 + Zwei Mehrheiten haben zusammen mehr Mitglieder, als es Server gibt; also muss mindestens ein Server in beiden sein.
 
-== Zu Kapitel 3 <antworten-3>
+== Zu @kap-wahl <antworten-kap-wahl>
 
 + Terms sind eine logische Uhr, an der jeder Server veraltete Nachrichten erkennt. Ohne sie schickte ein abgeschnittener Leader nach seiner Rückkehr weiter AppendEntries, und die Follower könnten ihn nicht vom neuen Leader unterscheiden: Zwei Leader schrieben verschiedene Einträge an dieselben Stellen. Mit Terms wird seine Nachricht abgelehnt, und die Antwort mit dem höheren Term setzt ihn ab.
 + Er übernimmt Term 6, vergisst seine Stimme, speichert beides und wird Follower, ohne einen Leader zu kennen. Das erledigt `adopt_term`, aufgerufen in `node::receive`, bevor die Nachricht selbst behandelt wird.
@@ -30,7 +30,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Wer gerade gestimmt hat, soll dem Candidate Zeit lassen, zu gewinnen und Heartbeats zu schicken. Liefe sein Timer kurz danach ab, begänne er eine eigene Wahl mit höherem Term und brächte die gerade laufende zum Scheitern. Abbildung 2 des Papers nennt deshalb beides: kein AppendEntries vom Leader *und* keine abgegebene Stimme.
 + Er wird Candidate in Term 1, stimmt für sich und hat damit 1 von 1 Stimmen, also eine Mehrheit. Er wird sofort Leader, hängt den No-op an, und der ist sofort committed.
 
-== Zu Kapitel 4 <antworten-4>
+== Zu @kap-log <antworten-kap-log>
 
 + Das Log des Followers stimmt bis Index 9 mit dem des Leaders überein: bis 7 nach Log Matching, weil die Prüfung an Index 7 bestanden ist, und 8 und 9 sind jetzt die Einträge des Leaders. Der Leader setzt `match_index` auf 9 und `next_index` auf 10. Über Einträge hinter 9 weiß er nichts.
 + In @abb-figur8 (c) liegt der Eintrag aus Term 2 an Index 2 auf einer Mehrheit. Committete S1 ihn jetzt und stürzte ab, könnte S5 gewinnen, denn sein letzter Term 3 ist höher als der der anderen, und er überschriebe Index 2 mit seinem Eintrag aus Term 3 (d). Ein committeter Eintrag ginge verloren. Erst wenn ein Eintrag aus dem aktuellen Term 4 auf einer Mehrheit liegt (e), kann S5 keine Mehrheit mehr überzeugen, und alles davor ist sicher.
@@ -40,7 +40,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Ein verspätetes oder verdoppeltes älteres AppendEntries kann nach einem neueren ankommen. Löschte der Follower dann alles hinter `prev_log_index`, verlöre er Einträge, die er schon bestätigt hat und die der Leader vielleicht schon committet hat (@abb-verspaetet). Abgeschnitten wird nur bei einem echten Widerspruch: gleicher Index, anderer Term. Ein solcher Eintrag kann nicht committed sein.
 + Zusammen mit dem Kopf von 54 Byte ist das Datagramm höchstens 1354 Byte groß und passt in einen Ethernet-Rahmen von 1500 Byte, ohne dass IP es zerteilen muss. Ein zerteiltes Datagramm geht ganz verloren, wenn ein Teil fehlt.
 
-== Zu Kapitel 5 <antworten-5>
+== Zu @kap-sicherheit <antworten-kap-sicherheit>
 
 + Erstens stimmt jeder Server pro Term höchstens einmal, und er speichert die Stimme, bevor die Antwort hinausgeht. Zweitens braucht ein Leader eine Mehrheit, und zwei Mehrheiten überschneiden sich. Vergisst ein Server seine Stimme, kann er zweimal stimmen, und zwei Leader im selben Term sind möglich (@abb-vergessen1). Zählt der Leader falsch, etwa doppelte Antworten, entstehen zwei „Mehrheiten“ ohne gemeinsamen Server.
 + Mit seiner Stimme für $L_U$ übernimmt _S_ den Term _U_, der größer ist als _T_. Von da an lehnt er jedes AppendEntries aus Term _T_ ab. Hat er _e_ von $L_T$ angenommen, muss das also vorher gewesen sein.
@@ -50,7 +50,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Die Daten sind aus dem Log abgeleitet. Nach dem Neustart ist die Zustandsmaschine leer, `handed_out_` ist 0, und sobald der Server den Commit-Index kennt, werden alle committeten Einträge noch einmal ausgegeben und angewendet.
 + Er hat während der Trennung Dutzende Wahlen begonnen (je 150 bis 290 ms) und seinen Term entsprechend erhöht. Seine erste Nachricht trägt diesen höheren Term, und der Leader tritt zurück. Haben die anderen inzwischen weiter committet, ist sein Log veraltet, und er kann nicht gewinnen; ein anderer Server wird Leader in einem noch höheren Term. Wurde nichts Neues geschrieben, kann er durchaus gewinnen. Beides ist sicher, kostet aber eine Wahl (@abb-stoerer).
 
-== Zu Kapitel 6 <antworten-6>
+== Zu @kap-clients <antworten-kap-clients>
 
 + Das erste `get` überlappt das `put` und darf 0 oder 1 liefern. Das zweite beginnt nach dem Ende des `put` und muss 1 liefern.
 + Der Log-Index ist auf allen Servern gleich, ohne Absprache, und keine zwei Einträge teilen ihn: Die ID ist eindeutig und deterministisch. Gewürfelte IDs könnten kollidieren; zwei Clients teilten sich dann eine Session, und die Anfrage des einen gälte als Wiederholung des anderen. Würfelte der Server, wichen die Zustandsmaschinen voneinander ab.
@@ -61,7 +61,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Bis ein Eintrag seines Terms committed ist, kann sein Commit-Index hinter dem wahren zurückliegen. Beispiel: Der alte Leader committet `put x 2` an Index 5 und antwortet „ok“; dann stürzt er ab, bevor der neue Leader erfährt, dass Index 5 committed ist. Der neue hat den Eintrag, aber Commit-Index 4. Läse er sofort, lieferte er `x` = 1, obwohl `put x 2` bestätigt ist. Mit der Regel wartet er, bis sein No-op an Index 6 committed ist; dann ist Index 5 angewendet.
 + Der Leader schickt Heartbeats, aber nur ein Follower antwortet: 2 von 5 Bestätigungen reichen nicht, das `get` wird nie bereit. Die anderen drei wählen derweil einen neuen Leader. Der Client gibt den Versuch nach 500 ms auf und fragt einen anderen Server. Erfährt der alte Leader nach dem Heilen vom höheren Term, scheitert die Leseanfrage mit „nicht Leader“. Ein veralteter Wert kommt nie heraus.
 
-== Zu Kapitel 7 <antworten-7>
+== Zu @kap-architektur <antworten-kap-architektur>
 
 + Nur `hammurabi_net` und die Programme darauf. Bindet der Raft-Kern einen Asio-Header ein, bricht der Build ab: Asio steht nur auf dem Include-Pfad von `hammurabi_net`.
 + Eingaben: `tick`, `receive`, `propose`, `request_read`. Ausgabe: `messages`, `committed`, `reads_ready`, `reads_failed`. Die einzige Wirkung nach außen ist das Schreiben über die Schnittstelle `storage`.
@@ -70,7 +70,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Während der Koroutine wartete, liefen andere: Der Server kann angehalten, die Verbindung geschlossen, eine Map verändert worden sein. Nach jedem `co_await` muss der Code den Zustand neu prüfen (`stopped_`) und darf keine Referenzen oder Iteratoren über ein `co_await` hinweg halten.
 + Ihre Ergebnisse hängen von der Standardbibliothek ab. Ein Seed ergäbe unter Linux und macOS verschiedene Läufe, und ein Fehlschlag aus der CI ließe sich lokal nicht wiederholen.
 
-== Zu Kapitel 8 <antworten-8>
+== Zu @kap-kern <antworten-kap-kern>
 
 + Persistent sind `hard_` (Term und Stimme) und `log_`. Flüchtig sind `role_` mit allen Daten der Rolle, `commit_index_`, `handed_out_`, die Zähler für Timeouts und Heartbeats und `out_`. `handed_out_` darf flüchtig sein, weil die Zustandsmaschine es auch ist: Nach einem Neustart ist sie leer, `handed_out_` beginnt bei 0, und alle committeten Einträge werden noch einmal ausgegeben.
 + `fail_reads` liest die wartenden Leseanfragen aus dem `leader_state` in `role_`. Wiese `become_follower` zuerst die neue Rolle zu, wären sie zerstört, und ihre Clients bekämen nie eine Antwort.
@@ -79,7 +79,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Raft braucht von der Platte nur zweierlei: Was gespeichert ist, übersteht einen Absturz, und es ist gespeichert, bevor der Knoten darauf hin handelt. `memory_storage` erfüllt beides, denn ein Absturz in der Simulation zerstört die Replica, nicht den Speicher. Wie `fsync`, abgerissene Enden und Reihenfolgen auf einer echten Platte funktionieren, prüfen die Tests von `file_storage` getrennt.
 + Einen Follower bauen, ein AppendEntries mit Einträgen zustellen, die Antwort ansehen, dasselbe AppendEntries noch einmal zustellen. Erwartet: das Log unverändert, nichts doppelt angehängt, nichts abgeschnitten, und beide Antworten melden Erfolg mit demselben `match_index`. Die schärfere Variante liefert erst ein neueres und dann das ältere aus; das prüft der Test `a late, older append_entries does not truncate matching entries`.
 
-== Zu Kapitel 9 <antworten-9>
+== Zu @kap-replica <antworten-kap-replica>
 
 + Schlägt ein Lesen fehl, merkt sich der `reader` den Fehler, und alle folgenden Lesevorgänge liefern Nullwerte, ohne etwas zu lesen. Der Decoder prüft nur einmal am Ende (`finish`), ob ein Fehler auftrat und ob alle Bytes verbraucht sind. So kommt er ohne Prüfung nach jedem Feld aus und kann Felder direkt in einer geschweiften Initialisierung lesen.
 + In einer geschweiften Initialisierungsliste wertet C++ die Ausdrücke garantiert von links nach rechts aus. Bei Funktionsargumenten ist die Reihenfolge nicht festgelegt; `make(r.u64(), r.u64())` könnte die beiden Felder vertauscht lesen.
@@ -88,7 +88,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Der Client bekommt „nicht Leader“ und versucht es woanders. Ein Leader schreibt jeden Index nur einmal pro Term; der Eintrag aus Term 3 an Index 42 ist also überschrieben und wird nie angewendet. Auch wenn das nicht so sicher wäre: Mit Sessions ist die Wiederholung harmlos.
 + Ein Eintrag kann im selben Durchgang committed werden, in dem der Knoten sein Amt verliert. Sein Client soll das echte Ergebnis bekommen. Prüfte `take_output` zuerst die Rolle, bekäme er „nicht Leader“, müsste wiederholen und erhielte das Ergebnis erst über die Session.
 
-== Zu Kapitel 10 <antworten-10>
+== Zu @kap-persistenz <antworten-kap-persistenz>
 
 + Einen Absturz des Prozesses ja: Die Daten liegen im Cache des Betriebssystems, und der Kernel schreibt sie später. Einen Stromausfall nicht: Der Cache ist dann weg.
 + `rename` ersetzt die Datei atomar: Nach einem Absturz gibt es die alte oder die neue Version, nie eine halbe. Direktes Überschreiben könnte Term und Stimme halb alt, halb neu hinterlassen. Das `fsync` des Verzeichnisses macht die Umbenennung selbst dauerhaft; ohne es könnte nach einem Stromausfall wieder die alte Datei unter dem Namen stehen.
@@ -96,9 +96,9 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Ein abgerissenes Ende entsteht nur durch einen Absturz in `append`, bevor `sync` zurückkam. Bis dahin hatte der Knoten niemandem von dem Eintrag erzählt, denn er antwortet erst nach dem Speichern. Niemand zählt den Eintrag also; ihn zu verwerfen ist, als hätte der Knoten ihn nie bekommen. Der Leader schickt ihn wieder.
 + `fsync` ist teuer, und die Einträge eines AppendEntries werden zusammen bestätigt. Sie müssen also nur zusammen dauerhaft sein, bevor die Antwort hinausgeht. Ein `sync` pro Aufruf statt pro Eintrag spart Zeit, ohne etwas zu riskieren.
 + Nach einem fehlgeschlagenen `fsync` kann Linux die ungeschriebenen Seiten verwerfen und als sauber markieren; ein zweites `fsync` meldet dann Erfolg, obwohl die Daten fehlen. Die Lehre: Ein fehlgeschlagenes `fsync` lässt sich nicht wiederholen. hammurabi hält bei jedem Schreib- oder `fsync`-Fehler an und versucht nichts erneut.
-+ Die Prüfsumme von Datensatz 5 passt nicht. `load` hält das für ein abgerissenes Ende und schneidet die Datensätze 5 bis 100 ab. Der Knoten kommt mit vier Einträgen zurück, obwohl er bis 100 bestätigt hat, und kann nun für einen Kandidaten stimmen, dem committete Einträge fehlen (@antworten-14, Frage 1).
++ Die Prüfsumme von Datensatz 5 passt nicht. `load` hält das für ein abgerissenes Ende und schneidet die Datensätze 5 bis 100 ab. Der Knoten kommt mit vier Einträgen zurück, obwohl er bis 100 bestätigt hat, und kann nun für einen Kandidaten stimmen, dem committete Einträge fehlen (@antworten-kap-grenzen, Frage 1).
 
-== Zu Kapitel 11 <antworten-11>
+== Zu @kap-netz <antworten-kap-netz>
 
 + `async_send_to` kehrt sofort zurück; der Puffer muss leben, bis die Operation fertig ist, also länger als `send`. Ein lokaler Vektor wäre am Ende von `send` zerstört. Der `shared_ptr` im Handler hält die Bytes fest, bis der Handler läuft.
 + Übersprungen werden `connection_refused`, `connection_reset` und `message_size`. Sie betreffen ein einzelnes früheres Datagramm, etwa eine ICMP-Meldung, weil ein anderer Server gerade nicht läuft. Jeder andere Fehler bedeutet einen kaputten Socket; ohne ihn ist der Knoten nutzlos, und Wiederholen hilft nicht. Die Exception beendet den Server.
@@ -109,7 +109,7 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + Siehe Frage 3 zu @kap-architektur: Ohne `post` liefe die Koroutine des Clients mitten in `flush` weiter und könnte `flush` erneut aufrufen, während das äußere `flush` noch über `waiting_` läuft.
 + `unavailable`: Kein Server hat rechtzeitig geantwortet, und die Operation hat sicher nicht gewirkt (ein `get`, eine Anfrage, die nie ganz hinausging, oder eine gescheiterte Anmeldung). Der Aufrufer darf einfach wiederholen. `outcome_unknown`: Ein Schreibzugriff ging hinaus, aber keine Antwort kam, oder `session_expired`. Er hat vielleicht gewirkt. Wiederholte der Aufrufer blind, liefe er mit einer neuen Session und könnte doppelt wirken; er sollte erst nachsehen.
 
-== Zu Kapitel 12 <antworten-12>
+== Zu @kap-tests <antworten-kap-tests>
 
 + Jedes Paket zieht seine Zufallszahlen beim Senden, in fester Reihenfolge, und was später mit dem Netz geschieht, ändert nichts mehr an ihm. Das macht Läufe reproduzierbar und das Netz einfach. Prüfte das Netz Teilungen erst beim Zustellen, ginge ein Paket verloren, das vor der Teilung abgeschickt wurde, und eines käme an, das während der Teilung abgeschickt wurde, wenn sie vorher endet. Beides wäre auch denkbar, aber das Schicksal eines Pakets hinge dann von späteren Ereignissen ab.
 + Sind die Logs bis zum Anker gleich, sind sie auch bis zu jedem kleineren Index gleich, an dem die Terme übereinstimmen. Oberhalb des Ankers gibt es keinen Index mit gleichem Term mehr, also sagt Log Matching dort nichts.
@@ -119,16 +119,24 @@ Die Antworten sind knapp gehalten. Wo eine Antwort nicht sofort einleuchtet, loh
 + `HAMMURABI_SEED=1234 ./build/Debug/tests/sim/sim_tests "<Name des Tests>"`. Dann die Meldung lesen: Rolle und Term jedes Knotens, die letzten 200 Ereignisse und beim Linearisierbarkeits-Test die Operationen auf dem schlechten Schlüssel. Der Lauf wiederholt sich genau, auch im Debugger und mit zusätzlicher Ausgabe.
 + So hat jede Nachricht genau eine Schreibweise, und kein Decoder übergeht Bytes. Sonst könnten zwei Programme dieselben Bytes verschieden deuten, oder ein Decoder schluckte Müll, ohne es zu merken. Der eingebaute Fehler im Wahrheitswert-Byte ist so ein Fall.
 
-== Zu Kapitel 13 <antworten-13>
+== Zu @kap-snapshots <antworten-kap-snapshots>
+
++ Ein Snapshot ersetzt nur committete Einträge. Die sind auf allen Servern gleich und ändern sich nie (@kap-sicherheit). Ob ein Server sie als Einträge aufbewahrt oder als Zustand nach ihnen, ändert nichts an dem, was er weiß, und nichts an dem, was er anderen sagt. Nur ein Leader, der einem Follower Einträge schicken müsste, die er schon kompaktiert hat, kann ihm nur noch seinen Snapshot geben.
++ Mit einem Snapshot bis $s$ liegt Index $i$ in `log_[i - s - 1]`, und das Log endet bei $s$ + `log_.size()`. Den Term des letzten Eintrags im Snapshot braucht die Konsistenzprüfung für den ersten Eintrag danach (`prev_log_index` = $s$, `prev_log_term` = sein Term), und der Vergleich „aktuell genug“ bei einer Wahl, wenn hinter dem Snapshot nichts mehr steht.
++ Die Sessions sind Teil des Zustands: Von ihnen hängt ab, was ein Befehl bewirkt. Ein Server, der ohne sie neu aufsetzte, lehnte die nächste Anfrage jedes angemeldeten Clients mit `session_expired` ab, während die anderen Server sie ausführen. Dieselben Einträge hätten auf verschiedenen Servern verschiedene Wirkungen, und ihre Zustände liefen auseinander, obwohl alle dasselbe Log haben. Raft sorgt nur für gleiche Logs; gleiche Zustände folgen daraus nur, wenn jede Zustandsmaschine vom selben Zustand ausgeht (@kap-grundlagen). Ein Snapshot ohne Sessions wäre ein anderer Ausgangszustand.
++ Damit jeder Zustand genau eine Schreibweise hat. Nähme `restore` jede Reihenfolge an, gäbe es viele Byte-Folgen für denselben Zustand, und die Probe des Fuzzers (dekodieren, wieder kodieren, vergleichen) schlüge bei jeder unsortierten Eingabe an, ohne dass ein Fehler vorläge. Aus demselben Grund lehnt `restore` doppelte Schlüssel ab: Die `std::map` behielte still einen der beiden Werte, und welchen, sähe man den Bytes nicht an.
++ Die Einträge bis Index 5 sind committed, sonst stünden sie nicht im Snapshot. Der Leader hat nach Leader Completeness alle committeten Einträge, also bis Index 5 dieselben wie der Follower. Die Konsistenzprüfung soll genau das feststellen: dass beide Logs bis `prev_log_index` übereinstimmen. Für jeden Index im Snapshot steht das schon fest.
++ Damit nach einem Absturz immer eines von beiden da ist. Stürzt der Server nach dem Speichern des Snapshots ab, findet der Neustart den Snapshot und davor noch alte Einträge, die er überspringt. Verwürfe `compact` die Einträge zuerst, fehlten sie nach einem Absturz ganz, obwohl sie committed sind und der Server vielleicht zu der Mehrheit gehörte, die sie committed hat (@kap-persistenz).
+
+== Zu @kap-entscheidungen <antworten-kap-entscheidungen>
 
 + Der Kern ohne I/O, die Zeit in Ticks und der Zufall aus einem Seed. Dazu die Regeln: keine `std::uniform_int_distribution`, kein Durchlaufen ungeordneter Container, keine echte Uhr und kein `std::random_device` in `raft`, `kv`, `replica` und der Simulation, und eine feste Zustellreihenfolge im simulierten Netz.
 + Ein kaputter Frame ist erwartbar: Eingabe von außen, die der Aufrufer an Ort und Stelle behandelt, mit `malformed` oder durch Auflegen. `std::expected` zeigt das in der Signatur. Nach einem Plattenfehler weiß der Knoten nicht mehr, was gespeichert ist. Die Exception läuft bis `main` und beendet den Prozess, wie ein Absturz, den Raft verkraftet.
 + Im alten Code löschte das Rollenobjekt sich selbst und las danach seine eigenen Member. Im neuen besitzt der Knoten die Rolle als Wert. Ein Wechsel ist eine Zuweisung in einer Member-Funktion des Knotens (`role_ = follower_state{…}`), und kein Code der alten Rolle läuft danach noch. `become_follower` liest die alte Rolle sogar ausdrücklich, bevor es sie ersetzt.
 + Weil es nicht um gute Zufallszahlen geht, sondern um wiederholbare. Dieselbe Verteilung liefert in libstdc++ und libc++ verschiedene Zahlen; ein Seed ergäbe auf Linux und macOS verschiedene Läufe.
 
-== Zu Kapitel 14 <antworten-14>
+== Zu @kap-grenzen <antworten-kap-grenzen>
 
 + Der Beweis für Leader Completeness setzt voraus, dass *jeder* Server der Commit-Mehrheit den Eintrag behält. Beispiel mit drei Servern: _e_ liegt auf A und B und ist committed. B verliert _e_. Nun fragt C, dem _e_ fehlt, B um seine Stimme; B hält das Log von C für aktuell genug und stimmt zu. C ist Leader mit B, ohne A zu brauchen, und überschreibt _e_ auch auf A. Dass A den Eintrag hatte, hilft nicht, weil A für die Mehrheit nicht nötig war.
-+ Index $i$ liegt dann in `log_[i - s - 1]`. Den Term des letzten Eintrags im Snapshot braucht die Konsistenzprüfung für den ersten Eintrag danach (`prev_log_index` = $s$, `prev_log_term` = sein Term), und der Vergleich „aktuell genug“ bei einer Wahl, wenn hinter dem Snapshot nichts mehr steht.
 + Der Rückkehrer fragt erst unverbindlich, ohne seinen Term zu erhöhen. Die anderen sagen ab, weil sie gerade vom Leader gehört haben oder sein Log veraltet ist. Er verbreitet daher nie einen höheren Term, und der Leader bleibt. Die eigentliche Wahl mit ihren Regeln (eine Stimme pro Term, aktuelles Log, Mehrheit) bleibt unverändert; PreVote setzt nur eine Bedingung davor.
 + Jedes AppendEntries an einen Follower beginnt bei `next_index`, und das rückt erst vor, wenn eine Erfolgsmeldung kommt. Bis dahin tragen alle Nachrichten dieselben Einträge ab `next_index`, höchstens 1300 Byte pro Nachricht.

@@ -32,7 +32,15 @@ void memory_storage::append(std::span<const log_entry> entries) {
 }
 
 void memory_storage::truncate(log_index first_removed) {
-    state_.log.resize(first_removed - 1);
+    assert(first_removed > state_.snap.last_index);
+    state_.log.resize(first_removed - state_.snap.last_index - 1);
+}
+
+void memory_storage::save_snapshot(const snapshot& s) {
+    assert(s.last_index > state_.snap.last_index);
+    const auto covered = std::min<std::size_t>(s.last_index - state_.snap.last_index, state_.log.size());
+    state_.log.erase(state_.log.begin(), state_.log.begin() + static_cast<std::ptrdiff_t>(covered));
+    state_.snap = s;
 }
 
 node::node(config cfg, storage* store) : cfg_{std::move(cfg)}, storage_(store) {
@@ -40,9 +48,17 @@ node::node(config cfg, storage* store) : cfg_{std::move(cfg)}, storage_(store) {
     assert(storage_ != nullptr);
 
     rng_.seed(cfg_.random_seed);
-    const auto ps = storage_->load();
+    auto ps = storage_->load();
     hard_ = ps.hard;
-    log_ = ps.log;
+    snapshot_ = std::move(ps.snap);
+    log_ = std::move(ps.log);
+    // Only committed entries are ever compacted, so everything up to the snapshot is committed, and the state
+    // machine starts from the snapshot (section 5.13).
+    commit_index_ = snapshot_.last_index;
+    handed_out_ = snapshot_.last_index;
+    if (snapshot_.last_index > 0) {
+        out_.restore = snapshot_;
+    }
     reset_election_timer();
 }
 
@@ -116,8 +132,10 @@ void node::handle(node_id from, const append_entries& m) {
     assert(!std::holds_alternative<leader_state>(role_)); // Election Safety: two leaders in one term
     become_follower(from);                                // §5.2: also ends a candidacy in this term
 
-    // 1. Consistency check: do we have the entry the new entries follow?
-    if (m.prev_log_index > last_log_index() || term_at(m.prev_log_index) != m.prev_log_term) {
+    // 1. Consistency check: do we have the entry the new entries follow? Entries inside our snapshot are committed,
+    //    so they are the leader's entries too (Leader Completeness): there is nothing to check (step 10.2).
+    if (m.prev_log_index > last_log_index() ||
+        (m.prev_log_index >= snapshot_.last_index && term_at(m.prev_log_index) != m.prev_log_term)) {
         send(from, append_entries_reply{
                        .term = hard_.term,
                        .success = false,
@@ -128,10 +146,12 @@ void node::handle(node_id from, const append_entries& m) {
         return;
     }
 
-    // 2. Skip entries we already have. Stop at the first new or conflicting one.
+    // 2. Skip entries we already have: those inside our snapshot, and those with the same term. Stop at the first new
+    //    or conflicting one.
     auto first_new = m.entries.begin();
     log_index index = m.prev_log_index + 1;
-    while (first_new != m.entries.end() && index <= last_log_index() && term_at(index) == first_new->term) {
+    while (first_new != m.entries.end() && index <= last_log_index() &&
+           (index <= snapshot_.last_index || term_at(index) == first_new->term)) {
         ++first_new;
         ++index;
     }
@@ -142,8 +162,9 @@ void node::handle(node_id from, const append_entries& m) {
         append_to_log(std::span{first_new, m.entries.end()}); // persisted, then added to log_
     }
 
-    // 3. Commit what the leader has committed, but only as far as we have verified (step 4.3).
-    const log_index last_verified = m.prev_log_index + m.entries.size();
+    // 3. Commit what the leader has committed, but only as far as we have verified (step 4.3). Our snapshot counts as
+    //    verified: it holds only committed entries.
+    const log_index last_verified = std::max(m.prev_log_index + m.entries.size(), snapshot_.last_index);
     advance_commit_index(std::min(m.leader_commit, last_verified));
 
     send(from, append_entries_reply{
@@ -156,9 +177,9 @@ void node::handle(node_id from, const append_entries& m) {
 }
 
 void node::truncate_log_from(log_index index) {
-    assert(index >= 1);
+    assert(index > snapshot_.last_index); // the snapshot holds committed entries, which never conflict
     storage_->truncate(index);
-    log_.resize(index - 1);
+    log_.resize(index - snapshot_.last_index - 1);
 }
 
 void node::append_to_log(std::span<const log_entry> entries) {
@@ -279,8 +300,11 @@ std::expected<log_index, std::variant<not_leader, command_too_large>> node::prop
 void node::send_append_entries(node_id peer) {
     const auto next_log_index = std::get<leader_state>(role_).next_index.at(peer);
     assert(next_log_index <= last_log_index() + 1);
+    if (next_log_index <= snapshot_.last_index) {
+        return; // the peer needs entries we have compacted: only a snapshot can help it (step 10.3)
+    }
     const auto prev_log_index = next_log_index - 1;
-    const auto pending = log().subspan(next_log_index - 1);
+    const auto pending = std::span(log_).subspan(next_log_index - snapshot_.last_index - 1);
     std::size_t count = 0;
     std::size_t total = 0;
     for (const auto& e : pending) {
@@ -312,8 +336,8 @@ void node::broadcast_append_entries() {
 }
 
 output node::take_output() {
-    assert(handed_out_ <= commit_index_ && commit_index_ <= last_log_index());
-    const auto fresh = std::span(log_).subspan(handed_out_, commit_index_ - handed_out_);
+    assert(snapshot_.last_index <= handed_out_ && handed_out_ <= commit_index_ && commit_index_ <= last_log_index());
+    const auto fresh = std::span(log_).subspan(handed_out_ - snapshot_.last_index, commit_index_ - handed_out_);
     for (auto [i, entry] : std::views::zip(std::views::iota(handed_out_ + 1), fresh)) {
         out_.committed.emplace_back(i, entry);
     }
@@ -329,6 +353,14 @@ output node::take_output() {
         }
     }
     return std::exchange(out_, {});
+}
+
+void node::compact(log_index up_to, std::vector<std::byte> state) {
+    assert(snapshot_.last_index < up_to && up_to <= handed_out_);
+    snapshot next{.last_index = up_to, .last_term = term_at(up_to), .data = std::move(state)};
+    storage_->save_snapshot(next); // durable before the entries go (section 5.13)
+    log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(up_to - snapshot_.last_index));
+    snapshot_ = std::move(next);
 }
 
 role node::current_role() const {
@@ -424,7 +456,11 @@ void node::send(node_id to, message msg) {
 }
 
 term_t node::term_at(log_index index) const {
-    return (index == 0) ? 0 : log_[index - 1].term;
+    assert(snapshot_.last_index <= index && index <= last_log_index());
+    if (index == snapshot_.last_index) {
+        return snapshot_.last_term; // 0 for index 0: an empty snapshot
+    }
+    return log_[index - snapshot_.last_index - 1].term;
 }
 
 } // namespace hammurabi::raft

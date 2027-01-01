@@ -9,11 +9,13 @@ Ein Leader ist gewählt. Jetzt nimmt er Befehle an und sorgt dafür, dass alle S
 
 Das Log ist eine Folge von Einträgen. Jeder Eintrag hat einen *Index*, seine Position, und einen *Term*: den Term, in dem ein Leader ihn erzeugt hat. Dazu kommt der Befehl für die Zustandsmaschine. In hammurabi gibt es zwei Arten von Einträgen: Befehle und leere Einträge (No-ops), die ein neuer Leader schreibt (@kap-log-commit).
 
-#auszug("include/hammurabi/raft/types.h", "using node_id", zeilen: 12)
+#auszug("include/hammurabi/raft/types.h", "using node_id", bis: ("struct log_entry {", "}"))
 
-Der erste Eintrag hat den Index 1. Index 0 bedeutet „vor dem ersten Eintrag“; sein Term ist per Definition 0. Im Speicher liegt der Eintrag mit Index _i_ an der Stelle `log_[i - 1]`. Die meisten Funktionen rechnen nicht selbst um, sondern fragen `term_at` und `last_log_index`:
+Der erste Eintrag hat den Index 1. Index 0 bedeutet „vor dem ersten Eintrag“; sein Term ist per Definition 0. Im Speicher liegt der Eintrag mit Index _i_ an der Stelle `log_[i - 1]`, solange es keinen Snapshot gibt. Ein Snapshot bis Index _s_ verschiebt ihn nach `log_[i - s - 1]` (@kap-snapshots-kern). Die meisten Funktionen rechnen deshalb nicht selbst um, sondern fragen `term_at` und `last_log_index`:
 
 #auszug("src/raft/node.cpp", "term_t node::term_at(log_index index) const {")
+
+Ohne Snapshot sind `snapshot_.last_index` und `snapshot_.last_term` beide 0. Dann liefert `term_at(0)` die 0 von oben, und jeder andere Index kommt aus `log_`.
 
 #figure(
   logbild(
@@ -115,9 +117,9 @@ Die Zeilen #zeilen(node-cpp, "const auto it = leader->match_index.find(from);", 
 
 *Zeilen #zeilen(node-cpp, "assert(!std::holds_alternative<leader_state>(role_));", bis: "become_follower(from);", nach: "void node::handle(node_id from, const append_entries& m) {").* Kommt ein AppendEntries im eigenen Term an, gibt es einen Leader, und der eigene Server ist es nicht. Das `assert` hält diese Annahme fest: Zwei Leader im selben Term wären eine Verletzung der Election Safety. `become_follower(from)` merkt sich den Leader, stellt den Election Timer zurück und beendet eine laufende Kandidatur.
 
-*Schritt 1, die Konsistenzprüfung (Zeilen #zeilen(node-cpp, "if (m.prev_log_index > last_log_index()")).* Fehlt der Eintrag an `prev_log_index` oder hat er einen anderen Term, antwortet der Follower „nein“ und nennt sein Log-Ende.
+*Schritt 1, die Konsistenzprüfung (Zeilen #zeilen(node-cpp, "if (m.prev_log_index > last_log_index()")).* Fehlt der Eintrag an `prev_log_index` oder hat er einen anderen Term, antwortet der Follower „nein“ und nennt sein Log-Ende. Liegt `prev_log_index` in seinem Snapshot, gibt es nichts zu prüfen (@kap-snapshots-kern).
 
-*Schritt 2, überspringen, abschneiden, anhängen (Zeilen #zeile(node-cpp, "auto first_new = m.entries.begin();")–#ende(node-cpp, "if (first_new != m.entries.end()) {")).* Der Follower geht die mitgeschickten Einträge durch und überspringt alle, die er schon hat. Beim ersten neuen oder abweichenden hört er auf. Weicht dieser ab, schneidet er sein Log ab dieser Stelle ab. Dann hängt er den Rest an. Beides geht zuerst auf die Platte.
+*Schritt 2, überspringen, abschneiden, anhängen (Zeilen #zeile(node-cpp, "auto first_new = m.entries.begin();")–#ende(node-cpp, "if (first_new != m.entries.end()) {")).* Der Follower geht die mitgeschickten Einträge durch und überspringt alle, die er schon hat, auch alle in seinem Snapshot. Beim ersten neuen oder abweichenden hört er auf. Weicht dieser ab, schneidet er sein Log ab dieser Stelle ab. Dann hängt er den Rest an. Beides geht zuerst auf die Platte.
 
 Warum nicht einfach alles nach `prev_log_index` löschen und die neuen Einträge anhängen? Weil Nachrichten sich überholen. Angenommen, der Leader schickt erst M1 mit den Einträgen 5 und 6, dann M2 mit 5 bis 7. M2 kommt zuerst an; der Follower hat jetzt Einträge bis 7 und antwortet „bis 7 übereinstimmend“. Dann kommt M1 verspätet an:
 
@@ -136,7 +138,7 @@ Warum nicht einfach alles nach `prev_log_index` löschen und die neuen Einträge
 
 Die Antwort auf M1 meldet dann „bis 6 übereinstimmend“. Der Leader kennt schon 7 und übergeht die kleinere Zahl (Zeile #zeile(node-cpp, "if (m.match_index > it->second) {")).
 
-*Schritt 3, den Commit übernehmen (Zeilen #zeilen(node-cpp, "const log_index last_verified =", bis: "advance_commit_index(std::min(m.leader_commit, last_verified));")).* Der Follower übernimmt den Commit-Index des Leaders, aber nur bis zum Ende dessen, was diese Nachricht bestätigt hat: `min(leader_commit, last_verified)`. Ein Beispiel zeigt, warum. Der Follower hat noch die Einträge 5 und 6 aus einem alten Term, die der Leader nie hatte. Der Leader schickt, etwa weil die Einträge groß sind, nur einen: `prev_log_index` = 3, einen Eintrag für Index 4 und `leader_commit` = 6. Geprüft ist damit nur das Log bis Index 4. Die alten Einträge 5 und 6 des Followers können andere sein als die des Leaders; sie anzuwenden wäre falsch. min(6, 4) = 4 ist richtig.
+*Schritt 3, den Commit übernehmen (Zeilen #zeilen(node-cpp, "const log_index last_verified =", bis: "advance_commit_index(std::min(m.leader_commit, last_verified));")).* Der Follower übernimmt den Commit-Index des Leaders, aber nur bis zum Ende dessen, was diese Nachricht bestätigt hat: `min(leader_commit, last_verified)`. Ein Beispiel zeigt, warum. Der Follower hat noch die Einträge 5 und 6 aus einem alten Term, die der Leader nie hatte. Der Leader schickt, etwa weil die Einträge groß sind, nur einen: `prev_log_index` = 3, einen Eintrag für Index 4 und `leader_commit` = 6. Geprüft ist damit nur das Log bis Index 4. Die alten Einträge 5 und 6 des Followers können andere sein als die des Leaders; sie anzuwenden wäre falsch. min(6, 4) = 4 ist richtig. Ein Snapshot des Followers gilt dagegen immer als bestätigt, denn er enthält nur Committetes (@kap-snapshots-kern).
 
 == Wann ein Eintrag committed ist <kap-log-commit>
 
@@ -191,7 +193,7 @@ Committete Einträge gibt der Knoten über `take_output` heraus, in Reihenfolge 
 
 #auszug("src/raft/node.cpp", "output node::take_output() {", bis: "handed_out_ = commit_index_;")
 
-`std::views::zip` läuft dabei über zwei Folgen im Gleichschritt: die Indexe ab `handed_out_ + 1` und die neu committeten Einträge.
+`std::views::zip` läuft dabei über zwei Folgen im Gleichschritt: die Indexe ab `handed_out_ + 1` und die neu committeten Einträge. Der Abzug von `snapshot_.last_index` rechnet einen Index in eine Stelle von `log_` um.
 
 == Bündeln und die Größe eines Datagramms
 
@@ -199,7 +201,7 @@ Ein Datagramm, das größer ist als die Paketgröße des Netzes (bei Ethernet ru
 
 #auszug("src/raft/node.cpp", "void node::send_append_entries(node_id peer) {")
 
-Der Knoten erzeugt hier keine Bytes; er fragt `encoded_size`, wie groß ein Eintrag kodiert wäre, und überlässt das Kodieren dem Host. Hat der Leader etwas zu schicken, geht mindestens ein Eintrag mit, auch wenn er allein größer ist als das Budget; sonst bliebe ein Follower vor einem übergroßen Eintrag für immer stehen. Neue übergroße Einträge kann es nicht geben: `propose` lehnt sie mit `command_too_large` ab, und die Replica begrenzt Schlüssel und Werte einer Anfrage zusammen auf 1 KiB (@kap-replica). Nach jeder Antwort mit Fortschritt schickt der Leader sofort den nächsten Stapel; ohne das ginge nur ein Stapel pro Heartbeat hinaus, 1300 Byte alle 50 ms.
+Der Knoten erzeugt hier keine Bytes; er fragt `encoded_size`, wie groß ein Eintrag kodiert wäre, und überlässt das Kodieren dem Host. Hat der Leader etwas zu schicken, geht mindestens ein Eintrag mit, auch wenn er allein größer ist als das Budget; sonst bliebe ein Follower vor einem übergroßen Eintrag für immer stehen. Neue übergroße Einträge kann es nicht geben: `propose` lehnt sie mit `command_too_large` ab, und die Replica begrenzt Schlüssel und Werte einer Anfrage zusammen auf 1 KiB (@kap-replica). Nach jeder Antwort mit Fortschritt schickt der Leader sofort den nächsten Stapel; ohne das ginge nur ein Stapel pro Heartbeat hinaus, 1300 Byte alle 50 ms. Liegt `next_index` im Snapshot des Leaders, gibt es die Einträge nicht mehr, und er schickt nichts (@kap-snapshots-kern).
 
 == Was ein unzuverlässiges Netz anrichten kann
 

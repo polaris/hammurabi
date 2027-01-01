@@ -68,4 +68,11 @@ struct std::formatter<hammurabi::raft::log_entry> : hammurabi::raft::detail::no_
     }
 };
 
+template<>
+struct std::formatter<hammurabi::raft::snapshot> : hammurabi::raft::detail::no_spec_formatter {
+    auto format(const hammurabi::raft::snapshot& s, std::format_context& ctx) const {
+        return std::format_to(ctx.out(), "snapshot={}/{} size={}", s.last_index, s.last_term, s.data.size());
+    }
+};
+
 #endif // HAMMURABI_RAFT_FORMAT_H

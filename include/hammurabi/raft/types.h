@@ -20,6 +20,15 @@ struct log_entry {
     bool operator==(const log_entry&) const = default;
 };
 
+// The state machine's state after the entry at last_index, as bytes only the state machine understands. It
+// replaces all entries up to last_index (section 5.13).
+struct snapshot {
+    log_index last_index = 0; // 0: no snapshot yet
+    term_t last_term = 0;     // the term of the entry at last_index
+    std::vector<std::byte> data{};
+    bool operator==(const snapshot&) const = default;
+};
+
 } // namespace hammurabi::raft
 
 #endif // HAMMURABI_RAFT_TYPES_H

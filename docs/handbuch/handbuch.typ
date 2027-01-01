@@ -28,9 +28,10 @@
 #include "kapitel/10-persistenz.typ"
 #include "kapitel/11-netz.typ"
 #include "kapitel/12-tests.typ"
-#include "kapitel/13-entscheidungen.typ"
-#include "kapitel/14-grenzen.typ"
-#include "kapitel/15-antworten.typ"
+#include "kapitel/13-snapshots.typ"
+#include "kapitel/15-entscheidungen.typ"
+#include "kapitel/16-grenzen.typ"
+#include "kapitel/17-antworten.typ"
 
 // Appendices: "Anhang A", "A.1", …
 #counter(heading).update(0)

@@ -13,7 +13,7 @@ hammurabi soll richtig und erklärbar sein, nicht vollständig und nicht schnell
     columns: (2.4fr, 3fr, 1.6fr),
     table.header[Grenze][Folge][Abhilfe],
     gruppe[Betrieb],
-    [Das Log wächst ohne Ende und liegt ganz im Speicher.], [Speicherbedarf und Startzeit wachsen mit jeder Operation; jeder Start liest die ganze Datei.], [Snapshots],
+    [Das Log wächst ohne Ende und liegt ganz im Speicher.], [Speicherbedarf und Startzeit wachsen mit jeder Operation; jeder Start liest die ganze Datei.], [Snapshots (@kap-snapshots)],
     [Die Mitglieder stehen beim Start fest.], [Ein Server lässt sich nur ersetzen, indem man den Cluster anhält und neu konfiguriert.], [Mitgliedschafts-änderungen],
     [Höchstens 10 000 Sessions.], [Der Client mit der am längsten unbenutzten Session bekommt `session_expired`, also `outcome_unknown`.], [größere Grenze],
     [Höchstens 1 KiB pro Anfrage.], [Größere Werte werden abgewiesen, weil ein Eintrag in ein Datagramm passen muss.], [Raft über TCP],
@@ -40,41 +40,6 @@ hammurabi soll richtig und erklärbar sein, nicht vollständig und nicht schnell
 Keine dieser Grenzen ist ein Fehler im Sinne von @kap-sicherheit, bis auf eine: Bitfäule mitten im Log. Ein Knoten, der einen bestätigten Eintrag verliert, kann danach für einen Kandidaten stimmen, dem der Eintrag fehlt. Der Beweis für Leader Completeness setzt aber voraus, dass jeder Server der Commit-Mehrheit den Eintrag behält. hammurabi nimmt dieses Risiko bewusst in Kauf und dokumentiert es; die Abhilfe wäre einfach: beim Start anhalten, wenn mitten im Log ein Datensatz kaputt ist, wie etcd es tut.
 
 == Ausblick
-
-=== Snapshots
-
-Ein *Snapshot* ist der Zustand der Zustandsmaschine nach einem bestimmten Index. Ist er sicher gespeichert, kann jeder Knoten alle Einträge bis zu diesem Index verwerfen @ongaro2014[§7].
-
-#figure(
-  cetz.canvas(length: 1cm, {
-    import cetz.draw: *
-    let b = 0.85
-    let terme = (1, 1, 2, 3, 3, 3, 4, 4, 4)
-    let zeile(y, ab) = {
-      for (k, t) in terme.enumerate() {
-        if k + 1 >= ab {
-          rect((k * b, y), (k * b + b - 0.08, y + 0.5), fill: term-farbe(t), stroke: 0.5pt + luma(120))
-          content((k * b + (b - 0.08) / 2, y + 0.25), text(size: 8pt, str(t)))
-          content((k * b + (b - 0.08) / 2, y + 0.55), anchor: "south", text(size: 6.5pt, fill: luma(110), str(k + 1)))
-        }
-      }
-    }
-    content((-0.25, 0.25), anchor: "east", text(size: 8pt)[vorher])
-    zeile(0, 1)
-    content((-0.25, -1.05), anchor: "east", text(size: 8pt)[nachher])
-    rect((0, -1.3), (6 * b - 0.08, -0.8), fill: hell(farbe.disk), stroke: 0.6pt + farbe.disk)
-    content((3 * b - 0.04, -1.05), text(size: 7.5pt)[Snapshot: Zustand nach Index 6 (Term 3)])
-    zeile(-1.3, 7)
-  }),
-  caption: [Ein Snapshot ersetzt die Einträge 1 bis 6. Er merkt sich Index und Term seines letzten Eintrags, damit die Konsistenzprüfung für Index 7 weiter funktioniert.],
-) <abb-snapshot>
-
-Das berührt mehr Stellen, als man denkt:
-
-- *Index-Rechnung.* Heute liegt Index $i$ in `log_[i - 1]`. Mit einem Snapshot bis Index $s$ liegt er in `log_[i - s - 1]`, und `term_at(s)` muss den Term aus dem Snapshot liefern. Die Umrechnung steht an wenigen Stellen in `node.cpp`: in `term_at`, beim Kürzen des Logs und dort, wo Einträge zum Senden oder zum Ausgeben herausgeschnitten werden. Jede davon muss den Versatz kennen.
-- *Eine neue Nachricht.* Braucht ein Follower Einträge, die der Leader schon verworfen hat, schickt der Leader `InstallSnapshot` mit dem ganzen Zustand.
-- *Ein Format für den Zustand.* `kv::state_machine` muss sich kodieren lassen, die Sessions eingeschlossen; sonst wären Wiederholungen nach dem Laden nicht mehr sicher.
-- *Speicher.* `storage` bekommt Funktionen zum Speichern und Laden eines Snapshots. Erst wenn der Snapshot sicher auf der Platte ist, darf `file_storage` den Anfang der Log-Datei verwerfen, etwa durch eine neue Datei und `rename`, wie beim `hard_state`.
 
 === Mitglieder ändern
 
@@ -117,7 +82,6 @@ Zwei Werkzeuge fehlen noch: ein Bericht über die Testabdeckung, der zeigt, welc
 
 #fragen(
   [Warum gefährdet Bitfäule mitten im Log die Sicherheit, obwohl die anderen Knoten den verlorenen Eintrag noch haben?],
-  [Was ändert ein Snapshot an der Index-Rechnung des Logs? Warum muss er sich den Term seines letzten Eintrags merken?],
   [Wie verhindert PreVote die Störung aus @abb-stoerer, und warum ändert es nichts an der Sicherheit?],
   [Warum schickt ein Leader ohne Pipelining einem Follower pro Hin und Zurück höchstens etwa 1300 Byte neue Einträge?],
 )

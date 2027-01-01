@@ -75,7 +75,7 @@ C++ baut Member in der Reihenfolge ihrer Deklaration und zerstört sie in umgeke
 
 `serve_client` muss auf die Antwort der Replica warten, die vielleicht viele Ticks später kommt. Dafür baut der Host mit `asio::async_initiate` eine eigene asynchrone Operation:
 
-#auszug("src/net/host.cpp", "template<typename CompletionToken>", nach: "void host::spawn", zeilen: 13)
+#auszug("src/net/host.cpp", "template<typename CompletionToken>", nach: "void host::spawn")
 
 Die Lambda startet die Operation: Sie gibt der Anfrage eine `request_id`, übergibt sie der Replica und legt den Handler in `waiting_` ab. `asio::any_completion_handler` verpackt den Handler typgelöscht, damit Handler verschiedener Herkunft in derselben `std::map` liegen können. Zuerst kommt `submit`, dann das Ablegen: Wirft `submit` wegen eines Plattenfehlers, bleibt kein Handler zurück, der nie aufgerufen würde. Das abschließende `flush()` liefert Antworten, die sofort feststehen, etwa „nicht Leader“.
 

@@ -2,7 +2,7 @@
 
 = Alle Formate <anh-formate>
 
-Dieser Anhang beschreibt jedes Byte, das hammurabi verschickt oder speichert. Die Kapitel 9 und 10 erklären, warum die Formate so aussehen; hier steht nur, wie.
+Dieser Anhang beschreibt jedes Byte, das hammurabi verschickt oder speichert. Warum die Formate so aussehen, erklären die Kapitel #knr(<kap-replica>), #knr(<kap-persistenz>) und #knr(<kap-snapshots>); hier steht nur, wie.
 
 == Grundregeln
 
@@ -106,6 +106,19 @@ Jedes Datagramm ist genau eine Nachricht: ein Umschlag von 10 Byte, dann der Inh
   ),
   caption: [Operationen: ein `u8` für den Typ, dann die Felder. Schlüssel und Werte einer Anfrage dürfen zusammen höchstens 1024 Byte haben.],
 ) <tab-fmt-op>
+
+== Der Zustand der Zustandsmaschine
+
+#figure(
+  feldtabelle(
+    [0], [1], [Version], [`u8`, immer 1],
+    [1], [4], [Anzahl], [`u32`, Zahl der Schlüssel],
+    [5], [–], [Schlüssel], [so viele Paare aus `string` Schlüssel und `string` Wert wie angekündigt, aufsteigend nach Schlüssel, jeder Schlüssel einmal],
+    [–], [4], [Anzahl], [`u32`, Zahl der Sessions, höchstens `max_sessions`],
+    [–], [–], [Sessions], [je `u64` Client-Id (nicht 0), `u64` letzte Nummer, `u64` letzte Nutzung (ein Log-Index), `u8` Status und `opt string` Wert der letzten Antwort; aufsteigend nach Client-Id],
+  ),
+  caption: [Der Zustand, den `state_machine::snapshot()` schreibt: die Daten eines Snapshots. Zu jedem Zustand gibt es genau eine Kodierung (@kap-snapshots-zustand).],
+) <tab-fmt-zustand>
 
 == Client-Protokoll (TCP)
 
