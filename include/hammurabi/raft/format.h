@@ -47,6 +47,23 @@ struct std::formatter<hammurabi::raft::append_entries_reply> : hammurabi::raft::
 };
 
 template<>
+struct std::formatter<hammurabi::raft::install_snapshot> : hammurabi::raft::detail::no_spec_formatter {
+    auto format(const hammurabi::raft::install_snapshot& m, std::format_context& ctx) const {
+        return std::format_to(ctx.out(), "InstallSnapshot{{term={}, snapshot={}/{}, offset={}, size={}, {}, round={}}}",
+                              m.term, m.last_index, m.last_term, m.offset, m.data.size(), m.done ? "done" : "more",
+                              m.round);
+    }
+};
+
+template<>
+struct std::formatter<hammurabi::raft::install_snapshot_reply> : hammurabi::raft::detail::no_spec_formatter {
+    auto format(const hammurabi::raft::install_snapshot_reply& m, std::format_context& ctx) const {
+        return std::format_to(ctx.out(), "InstallSnapshotReply{{term={}, snapshot={}, offset={}, {}, round={}}}",
+                              m.term, m.last_index, m.offset, m.done ? "done" : "more", m.round);
+    }
+};
+
+template<>
 struct std::formatter<hammurabi::raft::message> : hammurabi::raft::detail::no_spec_formatter {
     auto format(const hammurabi::raft::message& m, std::format_context& ctx) const {
         return std::visit([&ctx](const auto& msg) { return std::format_to(ctx.out(), "{}", msg); }, m);

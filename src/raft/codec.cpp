@@ -44,6 +44,25 @@ void write(wire::writer& w, const append_entries_reply& m) {
     w.u64(m.round);
 }
 
+void write(wire::writer& w, const install_snapshot& m) {
+    w.u64(m.term);
+    w.u64(m.last_index);
+    w.u64(m.last_term);
+    w.u64(m.offset);
+    w.bytes(m.data);
+    w.boolean(m.done);
+    w.u32(m.crc);
+    w.u64(m.round);
+}
+
+void write(wire::writer& w, const install_snapshot_reply& m) {
+    w.u64(m.term);
+    w.u64(m.last_index);
+    w.u64(m.offset);
+    w.boolean(m.done);
+    w.u64(m.round);
+}
+
 request_vote read_request_vote(wire::reader& r) {
     return request_vote{.term = r.u64(), .last_log_index = r.u64(), .last_log_term = r.u64()};
 }
@@ -96,6 +115,22 @@ append_entries_reply read_append_entries_reply(wire::reader& r) {
         .term = r.u64(), .success = r.boolean(), .match_index = r.u64(), .last_log_index = r.u64(), .round = r.u64()};
 }
 
+install_snapshot read_install_snapshot(wire::reader& r) {
+    return install_snapshot{.term = r.u64(),
+                            .last_index = r.u64(),
+                            .last_term = r.u64(),
+                            .offset = r.u64(),
+                            .data = r.bytes(),
+                            .done = r.boolean(),
+                            .crc = r.u32(),
+                            .round = r.u64()};
+}
+
+install_snapshot_reply read_install_snapshot_reply(wire::reader& r) {
+    return install_snapshot_reply{
+        .term = r.u64(), .last_index = r.u64(), .offset = r.u64(), .done = r.boolean(), .round = r.u64()};
+}
+
 constexpr message_type type_of(const request_vote&) {
     return message_type::request_vote;
 }
@@ -110,6 +145,14 @@ constexpr message_type type_of(const append_entries&) {
 
 constexpr message_type type_of(const append_entries_reply&) {
     return message_type::append_entries_reply;
+}
+
+constexpr message_type type_of(const install_snapshot&) {
+    return message_type::install_snapshot;
+}
+
+constexpr message_type type_of(const install_snapshot_reply&) {
+    return message_type::install_snapshot_reply;
 }
 
 } // namespace
@@ -171,6 +214,12 @@ std::expected<envelope, wire::decode_error> decode_envelope(std::span<const std:
             break;
         case message_type::append_entries_reply:
             m = read_append_entries_reply(r);
+            break;
+        case message_type::install_snapshot:
+            m = read_install_snapshot(r);
+            break;
+        case message_type::install_snapshot_reply:
+            m = read_install_snapshot_reply(r);
             break;
         default:
             return reject(wire::decode_error::invalid_value);

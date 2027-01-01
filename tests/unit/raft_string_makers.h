@@ -41,6 +41,14 @@ struct Catch::StringMaker<hammurabi::raft::append_entries_reply>
 : hammurabi::raft::testing::formatter_string_maker<hammurabi::raft::append_entries_reply> {};
 
 template<>
+struct Catch::StringMaker<hammurabi::raft::install_snapshot>
+: hammurabi::raft::testing::formatter_string_maker<hammurabi::raft::install_snapshot> {};
+
+template<>
+struct Catch::StringMaker<hammurabi::raft::install_snapshot_reply>
+: hammurabi::raft::testing::formatter_string_maker<hammurabi::raft::install_snapshot_reply> {};
+
+template<>
 struct Catch::StringMaker<hammurabi::raft::message>
 : hammurabi::raft::testing::formatter_string_maker<hammurabi::raft::message> {};
 

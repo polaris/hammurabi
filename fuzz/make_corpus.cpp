@@ -72,6 +72,20 @@ int main(int argc, char** argv) {
                            .to = 1,
                            .msg = raft::append_entries_reply{
                                .term = 3, .success = true, .match_index = 8, .last_log_index = 8, .round = 4}}));
+        save(raft::encode(raft::envelope{.from = 1,
+                                         .to = 2,
+                                         .msg = raft::install_snapshot{.term = 3,
+                                                                       .last_index = 90,
+                                                                       .last_term = 2,
+                                                                       .offset = 1300,
+                                                                       .data = data(5),
+                                                                       .done = true,
+                                                                       .crc = 0x12345678,
+                                                                       .round = 4}}));
+        save(raft::encode(raft::envelope{.from = 2,
+                                         .to = 1,
+                                         .msg = raft::install_snapshot_reply{
+                                             .term = 3, .last_index = 90, .offset = 1305, .done = true, .round = 4}}));
         save(raft::encode(entry));
 
         const std::vector<kv::operation> ops{

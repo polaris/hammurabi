@@ -2,6 +2,7 @@
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
+#include <hammurabi/wire/crc32.h>
 
 #include <algorithm>
 #include <cassert>
@@ -51,6 +52,7 @@ node::node(config cfg, storage* store) : cfg_{std::move(cfg)}, storage_(store) {
     auto ps = storage_->load();
     hard_ = ps.hard;
     snapshot_ = std::move(ps.snap);
+    snapshot_crc_ = wire::crc32(snapshot_.data);
     log_ = std::move(ps.log);
     // Only committed entries are ever compacted, so everything up to the snapshot is committed, and the state
     // machine starts from the snapshot (section 5.13).
@@ -105,6 +107,12 @@ void node::reject_stale(node_id from, const append_entries& m) {
 }
 
 void node::reject_stale(node_id /*from*/, const append_entries_reply& /*m*/) {} // a reply from an old term: drop
+
+void node::reject_stale(node_id from, const install_snapshot& m) {
+    send(from, install_snapshot_reply{.term = hard_.term, .last_index = m.last_index, .round = m.round});
+}
+
+void node::reject_stale(node_id /*from*/, const install_snapshot_reply& /*m*/) {} // a reply from an old term: drop
 
 void node::handle(node_id from, const request_vote& m) {
     // §5.4.1: only vote for a candidate whose log is at least as up to date as ours.
@@ -176,6 +184,71 @@ void node::handle(node_id from, const append_entries& m) {
                });
 }
 
+void node::handle(node_id from, const install_snapshot& m) {
+    assert(!std::holds_alternative<leader_state>(role_)); // Election Safety: two leaders in one term
+    become_follower(from);                                // like append_entries: there is a leader in this term
+    const auto reply = [&](std::uint64_t offset, bool done) {
+        send(from,
+             install_snapshot_reply{
+                 .term = hard_.term, .last_index = m.last_index, .offset = offset, .done = done, .round = m.round});
+    };
+
+    // With the snapshot's last entry we have every entry it replaces (Log Matching): nothing to install.
+    if (has_entry(m.last_index, m.last_term)) {
+        if (incoming_ && incoming_->snap.last_index <= m.last_index) {
+            incoming_.reset();
+        }
+        reply(0, true);
+        return;
+    }
+
+    // Collect the pieces in order: a piece must start where the bytes we have of this snapshot end.
+    const bool same = incoming_ && incoming_->snap.last_index == m.last_index &&
+                      incoming_->snap.last_term == m.last_term && incoming_->crc == m.crc;
+    const std::uint64_t have = same ? incoming_->snap.data.size() : 0;
+    if (m.offset != have) {
+        reply(have, false); // lost, duplicated or out of order: tell the leader where to go on
+        return;
+    }
+    if (!same) { // the first piece of another snapshot: start over
+        incoming_ = incoming_snapshot{.snap = {.last_index = m.last_index, .last_term = m.last_term}, .crc = m.crc};
+    }
+    incoming_->snap.data.insert(incoming_->snap.data.end(), m.data.begin(), m.data.end());
+    if (!m.done) {
+        reply(incoming_->snap.data.size(), false);
+        return;
+    }
+
+    incoming_snapshot complete = std::move(*incoming_); // the last piece: the collection is over either way
+    incoming_.reset();
+    if (wire::crc32(complete.snap.data) != complete.crc) {
+        reply(0, false); // the pieces don't add up to the leader's snapshot: start over
+        return;
+    }
+    install(std::move(complete.snap));
+    reply(0, true);
+}
+
+bool node::has_entry(log_index index, term_t term) const {
+    return index <= snapshot_.last_index || (index <= last_log_index() && term_at(index) == term);
+}
+
+void node::install(snapshot s) {
+    // We don't have the snapshot's last entry (has_entry), so it is not committed here, and every entry after it
+    // follows another history. Those go first: a crash in between must not leave the snapshot followed by them.
+    assert(s.last_index > snapshot_.last_index && commit_index_ < s.last_index);
+    if (s.last_index < last_log_index()) {
+        truncate_log_from(s.last_index + 1);
+    }
+    storage_->save_snapshot(s); // durable, then the entries it covers go: here, all that are left
+    log_.clear();
+    snapshot_ = std::move(s);
+    snapshot_crc_ = wire::crc32(snapshot_.data);
+    commit_index_ = snapshot_.last_index;
+    handed_out_ = snapshot_.last_index;
+    out_.restore = snapshot_; // the state machine starts over from it
+}
+
 void node::truncate_log_from(log_index index) {
     assert(index > snapshot_.last_index); // the snapshot holds committed entries, which never conflict
     storage_->truncate(index);
@@ -222,6 +295,36 @@ void node::handle(node_id from, const append_entries_reply& m) {
         auto& next = leader->next_index[from];
         next = std::max(it->second + 1, std::min(next - 1, m.last_log_index + 1));
         send_append_entries(from);
+    }
+}
+
+void node::handle(node_id from, const install_snapshot_reply& m) {
+    auto* leader = std::get_if<leader_state>(&role_);
+    if (leader == nullptr || !leader->match_index.contains(from)) {
+        return; // no longer leader, or not from a member
+    }
+    auto& acked = leader->acked_round[from]; // any answer in this term confirms us, as for append_entries_reply
+    acked = std::max(acked, m.round);
+    if (m.last_index != snapshot_.last_index || leader->next_index[from] > snapshot_.last_index) {
+        return; // about a snapshot we no longer send, or the peer has this one already
+    }
+    if (m.done) {
+        // The peer's log now matches ours up to the snapshot: go on with the entries after it.
+        leader->snapshot_offset.erase(from);
+        leader->match_index[from] = std::max(leader->match_index[from], m.last_index);
+        leader->next_index[from] = m.last_index + 1;
+        maybe_advance_commit();
+        if (leader->next_index[from] <= last_log_index()) {
+            send_append_entries(from);
+        }
+        return;
+    }
+    // Only a new offset sends a piece at once: a duplicate reply must not trigger another send. Otherwise the
+    // heartbeat resends the piece.
+    auto& offset = leader->snapshot_offset[from];
+    if (m.offset != offset && m.offset <= snapshot_.data.size()) {
+        offset = m.offset;
+        send_snapshot_piece(from);
     }
 }
 
@@ -301,7 +404,8 @@ void node::send_append_entries(node_id peer) {
     const auto next_log_index = std::get<leader_state>(role_).next_index.at(peer);
     assert(next_log_index <= last_log_index() + 1);
     if (next_log_index <= snapshot_.last_index) {
-        return; // the peer needs entries we have compacted: only a snapshot can help it (step 10.3)
+        send_snapshot_piece(peer); // the peer needs entries we have compacted: only the snapshot can help
+        return;
     }
     const auto prev_log_index = next_log_index - 1;
     const auto pending = std::span(log_).subspan(next_log_index - snapshot_.last_index - 1);
@@ -324,6 +428,25 @@ void node::send_append_entries(node_id peer) {
         .round = std::get<leader_state>(role_).round,
     };
     send(peer, std::move(msg));
+}
+
+void node::send_snapshot_piece(node_id peer) {
+    auto& leader = std::get<leader_state>(role_);
+    const auto offset = leader.snapshot_offset[peer]; // 0 when the transfer starts
+    assert(offset <= snapshot_.data.size());
+    const auto piece = std::span(snapshot_.data)
+                           .subspan(offset)
+                           .first(std::min<std::size_t>(cfg_.max_append_bytes, snapshot_.data.size() - offset));
+    send(peer, install_snapshot{
+                   .term = hard_.term,
+                   .last_index = snapshot_.last_index,
+                   .last_term = snapshot_.last_term,
+                   .offset = offset,
+                   .data = {piece.begin(), piece.end()},
+                   .done = offset + piece.size() == snapshot_.data.size(),
+                   .crc = snapshot_crc_,
+                   .round = leader.round,
+               });
 }
 
 void node::broadcast_append_entries() {
@@ -361,6 +484,13 @@ void node::compact(log_index up_to, std::vector<std::byte> state) {
     storage_->save_snapshot(next); // durable before the entries go (section 5.13)
     log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(up_to - snapshot_.last_index));
     snapshot_ = std::move(next);
+    snapshot_crc_ = wire::crc32(snapshot_.data);
+    if (auto* leader = std::get_if<leader_state>(&role_)) {
+        leader->snapshot_offset.clear(); // transfers in progress start over with the new snapshot
+    }
+    if (incoming_ && incoming_->snap.last_index <= up_to) {
+        incoming_.reset(); // we are past the snapshot we were collecting
+    }
 }
 
 role node::current_role() const {

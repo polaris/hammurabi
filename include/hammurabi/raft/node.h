@@ -138,22 +138,31 @@ private:
     struct leader_state {
         std::map<node_id, log_index> next_index;
         std::map<node_id, log_index> match_index;
-        std::map<node_id, std::uint64_t> acked_round; // the highest round each peer echoed in this term
-        std::uint64_t round = 0;                      // goes out with every append_entries
-        std::vector<read_id> reads_before_commit;     // wait until an entry of this term is committed
-        std::deque<pending_read> reads;               // in arrival order: rounds and read indexes only grow
+        std::map<node_id, std::uint64_t> snapshot_offset; // peers that get our snapshot: how much they have of it
+        std::map<node_id, std::uint64_t> acked_round;     // the highest round each peer echoed in this term
+        std::uint64_t round = 0;                          // goes out with every append_entries
+        std::vector<read_id> reads_before_commit;         // wait until an entry of this term is committed
+        std::deque<pending_read> reads;                   // in arrival order: rounds and read indexes only grow
+    };
+    struct incoming_snapshot {
+        snapshot snap;     // data grows piece by piece
+        std::uint32_t crc; // of the whole snapshot, as the leader announced it
     };
 
     void handle(node_id from, const request_vote& m);
     void handle(node_id from, const request_vote_reply& m);
     void handle(node_id from, const append_entries& m);
     void handle(node_id from, const append_entries_reply& m);
+    void handle(node_id from, const install_snapshot& m);
+    void handle(node_id from, const install_snapshot_reply& m);
 
     // A message from an older term never reaches handle(): reply "no" to requests, drop replies.
     void reject_stale(node_id from, const request_vote& m);
     void reject_stale(node_id from, const request_vote_reply& m);
     void reject_stale(node_id from, const append_entries& m);
     void reject_stale(node_id from, const append_entries_reply& m);
+    void reject_stale(node_id from, const install_snapshot& m);
+    void reject_stale(node_id from, const install_snapshot_reply& m);
 
     void adopt_term(term_t term); // higher term seen: new term, no vote, follower (persisted)
     void become_follower(std::optional<node_id> leader);
@@ -163,10 +172,14 @@ private:
     void reset_election_timer();        // picks a new random timeout
     void send(node_id to, message msg); // appends to out_.messages
     void send_append_entries(node_id peer);
+    void send_snapshot_piece(node_id peer); // the piece at the peer's snapshot_offset
     void broadcast_append_entries();
     [[nodiscard]] std::size_t majority() const { return cfg_.members.size() / 2 + 1; }
     // From the snapshot's index to the last index; 0 for index 0. Below the snapshot the terms are gone.
     [[nodiscard]] term_t term_at(log_index index) const;
+    // Do we have the entry with this index and term? Inside our snapshot every index counts: it is committed.
+    [[nodiscard]] bool has_entry(log_index index, term_t term) const;
+    void install(snapshot s); // a snapshot from the leader replaces our log (step 10.3)
     void truncate_log_from(log_index index);
     void append_to_log(std::span<const log_entry> entries); // persisted, then added to log_
     void advance_commit_index(log_index index);
@@ -178,11 +191,13 @@ private:
     config cfg_;
     storage* storage_;
     std::mt19937_64 rng_;
-    hard_state hard_;            // persistent
-    snapshot snapshot_;          // persistent; replaces the entries up to snapshot_.last_index
-    std::vector<log_entry> log_; // persistent; entry with index i lives at log_[i - snapshot_.last_index - 1]
-    log_index commit_index_ = 0; // volatile; never below snapshot_.last_index
-    log_index handed_out_ = 0;   // volatile; "lastApplied" from the paper (see step 4.3); never below the snapshot
+    hard_state hard_;                // persistent
+    snapshot snapshot_;              // persistent; replaces the entries up to snapshot_.last_index
+    std::uint32_t snapshot_crc_ = 0; // of snapshot_.data, sent with every piece
+    std::vector<log_entry> log_;     // persistent; entry with index i lives at log_[i - snapshot_.last_index - 1]
+    log_index commit_index_ = 0;     // volatile; never below snapshot_.last_index
+    log_index handed_out_ = 0;       // volatile; "lastApplied" from the paper (see step 4.3); never below the snapshot
+    std::optional<incoming_snapshot> incoming_; // volatile; the pieces so far, kept across terms (section 5.13)
     std::variant<follower_state, candidate_state, leader_state> role_;
     int election_elapsed_ = 0;
     int election_timeout_ = 0;

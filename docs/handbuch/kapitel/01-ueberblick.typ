@@ -117,7 +117,7 @@ Ein Lesezugriff braucht keinen Log-Eintrag. Der Leader vergewissert sich mit ein
 
 Der Produktionscode umfasst damit gut 4000 Zeilen, die Tests sind mit über 7000 Zeilen fast doppelt so groß. Das ist Absicht: Ein verteilter Algorithmus, der nur in den glücklichen Fällen getestet ist, ist nicht getestet (@kap-tests).
 
-Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 252 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
+Gebaut wird mit CMake und Conan, getestet mit Catch2. `scripts/check.sh` prüft die Formatierung, baut alles und lässt alle 266 Tests laufen. Die README beschreibt die Befehle im Einzelnen.
 
 == Wie dieses Handbuch aufgebaut ist
 

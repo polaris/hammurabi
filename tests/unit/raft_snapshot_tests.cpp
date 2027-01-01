@@ -1,14 +1,23 @@
 #include "raft_string_makers.h" // IWYU pragma: keep
 #include "raft_test_helpers.h"
 
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/node.h>
 #include <hammurabi/raft/types.h>
+#include <hammurabi/wire/crc32.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <format>
 #include <optional>
+#include <random>
 #include <span>
+#include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -47,6 +56,215 @@ append_entries_reply only_reply(node& n) {
     REQUIRE(std::holds_alternative<append_entries_reply>(out.messages[0].msg));
     return std::get<append_entries_reply>(out.messages[0].msg);
 }
+
+// Bytes that differ from piece to piece, so a piece in the wrong place would show.
+std::vector<std::byte> pattern(std::size_t size) {
+    std::vector<std::byte> data(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        data[i] = static_cast<std::byte>(i % 251);
+    }
+    return data;
+}
+
+constexpr std::size_t piece_size = config{}.max_append_bytes;
+
+// Piece k of snapshot s, as the leader of the given term sends it.
+install_snapshot piece_of(const snapshot& s, std::size_t k, term_t term = 3) {
+    const auto offset = k * piece_size;
+    const auto end = std::min(offset + piece_size, s.data.size());
+    return install_snapshot{
+        .term = term,
+        .last_index = s.last_index,
+        .last_term = s.last_term,
+        .offset = offset,
+        .data = {s.data.begin() + static_cast<std::ptrdiff_t>(offset),
+                 s.data.begin() + static_cast<std::ptrdiff_t>(end)},
+        .done = end == s.data.size(),
+        .crc = hammurabi::wire::crc32(s.data),
+    };
+}
+
+// Delivers m from node `from` to n and returns n's output.
+output deliver(node& n, const install_snapshot& m, node_id from = 1) {
+    n.receive(envelope{.from = from, .to = n.id(), .msg = m});
+    return n.take_output();
+}
+
+// The single install_snapshot_reply in an output.
+install_snapshot_reply only_snapshot_reply(const output& out) {
+    REQUIRE(out.messages.size() == 1);
+    REQUIRE(std::holds_alternative<install_snapshot_reply>(out.messages[0].msg));
+    return std::get<install_snapshot_reply>(out.messages[0].msg);
+}
+
+// Records the calls that change the log, to check their order.
+class recording_storage final : public storage {
+public:
+    explicit recording_storage(persistent_state initial) : inner_{std::move(initial)} {}
+
+    [[nodiscard]] persistent_state load() override { return inner_.load(); }
+    void save_hard_state(const hard_state& state) override { inner_.save_hard_state(state); }
+    void append(std::span<const log_entry> entries) override {
+        calls_.push_back(std::format("append {}", entries.size()));
+        inner_.append(entries);
+    }
+    void truncate(log_index first_removed) override {
+        calls_.push_back(std::format("truncate {}", first_removed));
+        inner_.truncate(first_removed);
+    }
+    void save_snapshot(const snapshot& s) override {
+        calls_.push_back(std::format("save_snapshot {}", s.last_index));
+        inner_.save_snapshot(s);
+    }
+
+    [[nodiscard]] const std::vector<std::string>& calls() const { return calls_; }
+
+private:
+    memory_storage inner_;
+    std::vector<std::string> calls_;
+};
+
+// Node 1 of {1, 2, 3}, restarted from a snapshot up to index 10 (term 1) with no entries after it, then elected
+// leader of term 2. Its no-op is at index 11, and next_index is 11 for both followers.
+node compacted_leader(memory_storage& store) {
+    node n{make_config(1, {1, 2, 3}), &store};
+    elect(n); // drops the restore, the request_votes and the first heartbeats
+    REQUIRE(n.current_term() == 2);
+    REQUIRE(n.last_log_index() == 11);
+    return n;
+}
+
+persistent_state compacted_state(std::vector<std::byte> data) {
+    return persistent_state{.hard = {.term = 1}, .snap = {.last_index = 10, .last_term = 1, .data = std::move(data)}};
+}
+
+// Follower 2 rejects the first append_entries: its log is empty, so it needs entry 1, which only the snapshot still
+// holds. Returns what the leader sends in response.
+std::vector<envelope> follower_2_is_empty(node& leader) {
+    return receive_reply(leader, append_entries_reply{.term = 2, .success = false, .last_log_index = 0});
+}
+
+// Delivers an install_snapshot_reply from node 2 to the leader and returns what the leader sends in response.
+std::vector<envelope> snapshot_reply(node& leader, std::uint64_t offset, bool done, log_index last_index = 10) {
+    leader.receive(
+        envelope{.from = 2,
+                 .to = 1,
+                 .msg = install_snapshot_reply{.term = 2, .last_index = last_index, .offset = offset, .done = done}});
+    return leader.take_output().messages;
+}
+
+void send_heartbeat(node& leader) {
+    for (int i = 0; i < config{}.heartbeat_interval_ticks; ++i) {
+        leader.tick();
+    }
+}
+
+// Three nodes, and node 3 is far behind: its link to the others is first cut, then lossy. The lossy link drops 3 in
+// 10 messages, duplicates 1 in 10 and delays each by 1 to 3 ticks, which also reorders them. Messages between nodes 1
+// and 2 arrive at once. Node 3's election timeout is huge: the test is about the transfer, not about elections.
+class lagging_cluster {
+public:
+    explicit lagging_cluster(std::uint64_t seed) : rng_{seed} {
+        for (node_id id = 1; id <= 3; ++id) {
+            auto cfg = make_config(id, {1, 2, 3}, (seed * 3) + id);
+            if (id == 3) {
+                cfg.election_timeout_ticks = 1'000'000;
+            }
+            nodes_.emplace_back(std::move(cfg), &stores_.at(id - 1));
+        }
+    }
+    lagging_cluster(const lagging_cluster&) = delete; // the nodes point into stores_
+    lagging_cluster(lagging_cluster&&) = delete;
+    lagging_cluster& operator=(const lagging_cluster&) = delete;
+    lagging_cluster& operator=(lagging_cluster&&) = delete;
+    ~lagging_cluster() = default;
+
+    node& at(node_id id) { return nodes_.at(id - 1); }
+
+    // Ticks every node once, then delivers until only delayed messages are left.
+    void step() {
+        ++now_;
+        for (auto& n : nodes_) {
+            n.tick();
+        }
+        std::vector<envelope> in_flight;
+        std::erase_if(delayed_, [&](const auto& d) {
+            if (d.first > now_) {
+                return false;
+            }
+            in_flight.push_back(d.second);
+            return true;
+        });
+        while (true) {
+            for (auto& n : nodes_) {
+                auto out = n.take_output();
+                if (n.id() == 3) {
+                    record(out);
+                }
+                for (auto& env : out.messages) {
+                    route(std::move(env), in_flight);
+                }
+            }
+            if (in_flight.empty()) {
+                return;
+            }
+            for (const auto& env : std::exchange(in_flight, {})) {
+                nodes_.at(env.to - 1).receive(env);
+            }
+        }
+    }
+
+    // Steps until node 1 or 2 is leader. Node 3 never times out, so it is never one.
+    node& elect_leader(int limit = 300) {
+        for (int i = 0; i < limit; ++i) {
+            step();
+            for (auto& n : nodes_) {
+                if (n.current_role() == role::leader) {
+                    return n;
+                }
+            }
+        }
+        FAIL("no leader within " << limit << " ticks");
+        return nodes_.front(); // unreachable: FAIL throws
+    }
+
+    bool node_3_connected = false;
+    std::optional<snapshot> restored{}; // the last snapshot node 3 handed out
+    committed_entries applied{};        // the entries node 3 handed out after it
+
+private:
+    void record(const output& out) {
+        if (out.restore) {
+            restored = out.restore;
+            applied.clear(); // the state machine starts over from the snapshot
+        }
+        applied.insert(applied.end(), out.committed.begin(), out.committed.end());
+    }
+
+    void route(envelope env, std::vector<envelope>& in_flight) {
+        if (env.from != 3 && env.to != 3) {
+            in_flight.push_back(std::move(env));
+            return;
+        }
+        if (!node_3_connected) {
+            return;
+        }
+        const auto roll = rng_() % 10;
+        if (roll < 3) {
+            return; // lost
+        }
+        const int copies = roll == 3 ? 2 : 1;
+        for (int i = 0; i < copies; ++i) {
+            delayed_.emplace_back(now_ + 1 + static_cast<int>(rng_() % 3), env);
+        }
+    }
+
+    std::array<memory_storage, 3> stores_{};
+    std::vector<node> nodes_;
+    std::mt19937_64 rng_;
+    int now_ = 0;
+    std::vector<std::pair<int, envelope>> delayed_;
+};
 
 } // namespace
 
@@ -272,28 +490,319 @@ TEST_CASE("a leader with a compacted log still replicates and commits", "[snapsh
     }
 }
 
-TEST_CASE("a leader sends no entries it has compacted", "[snapshot]") {
-    // Until step 10.3 a follower that needs compacted entries gets nothing; then it gets the snapshot.
-    memory_storage store;
-    node n{make_config(1, {1, 2, 3}), &store};
-    elect(n); // term 1, no-op at 1
-    REQUIRE(n.propose(std::vector<std::byte>(3)).has_value());
-    (void)n.take_output();
-    n.receive(envelope{
-        .from = 2,
-        .to = 1,
-        .msg = append_entries_reply{.term = 1, .success = true, .match_index = 2, .last_log_index = 2, .round = 0}});
-    REQUIRE(n.commit_index() == 2);
-    (void)n.take_output();
-    n.compact(2, state(1));
+TEST_CASE("a follower collects a snapshot piece by piece and installs it after the last one", "[snapshot][install]") {
+    memory_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 1})}};
+    node n{make_config(2, {1, 2, 3}), &store};
+    const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)}; // three pieces
 
-    // Node 3 never answered: its next_index is still 1, inside the snapshot. Node 2 is up to date.
-    for (int i = 0; i < config{}.heartbeat_interval_ticks; ++i) {
-        n.tick();
+    auto out = deliver(n, piece_of(snap, 0));
+    CHECK(only_snapshot_reply(out) == install_snapshot_reply{.term = 3, .last_index = 10, .offset = 1300});
+    out = deliver(n, piece_of(snap, 1));
+    CHECK(only_snapshot_reply(out).offset == 2600);
+    CHECK(n.snapshot_index() == 0); // nothing changes before the last piece
+    CHECK(n.last_log_index() == 2);
+    CHECK(store.load().snap.last_index == 0);
+
+    out = deliver(n, piece_of(snap, 2));
+    CHECK(only_snapshot_reply(out) == install_snapshot_reply{.term = 3, .last_index = 10, .done = true});
+    CHECK(out.restore == snap);
+    CHECK(out.committed.empty());
+    CHECK(n.snapshot_index() == 10);
+    CHECK(n.last_log_index() == 10);
+    CHECK(n.commit_index() == 10);
+    CHECK(n.log().empty());
+    CHECK(store.load().snap == snap);
+    CHECK(store.load().log.empty());
+
+    // The leader goes on with the entries after the snapshot.
+    n.receive(envelope{
+        .from = 1,
+        .to = 2,
+        .msg = append_entries{
+            .term = 3, .prev_log_index = 10, .prev_log_term = 3, .entries = log_of({3}), .leader_commit = 11}});
+    out = n.take_output();
+    REQUIRE(out.messages.size() == 1);
+    CHECK(std::get<append_entries_reply>(out.messages[0].msg).match_index == 11);
+    REQUIRE(out.committed.size() == 1);
+    CHECK(out.committed[0].first == 11);
+}
+
+TEST_CASE("a piece that does not continue the collected bytes is answered with where to go on", "[snapshot][install]") {
+    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    node n{make_config(2, {1, 2, 3}), &store};
+    const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)};
+
+    SECTION("a later piece first: the first one was lost or overtaken") {
+        const auto reply = only_snapshot_reply(deliver(n, piece_of(snap, 1)));
+        CHECK(reply.offset == 0);
+        CHECK_FALSE(reply.done);
+        CHECK(only_snapshot_reply(deliver(n, piece_of(snap, 0))).offset == 1300);
     }
-    const auto out = n.take_output();
-    for (const auto& env : out.messages) {
-        CHECK(env.to == 2);
+
+    SECTION("a piece twice: duplicated, or sent again by the heartbeat") {
+        (void)deliver(n, piece_of(snap, 0));
+        CHECK(only_snapshot_reply(deliver(n, piece_of(snap, 0))).offset == 1300);
+        CHECK(only_snapshot_reply(deliver(n, piece_of(snap, 1))).offset == 2600); // the duplicate added nothing
     }
-    CHECK_FALSE(out.messages.empty());
+
+    SECTION("the last piece alone installs nothing") {
+        const auto out = deliver(n, piece_of(snap, 2));
+        CHECK(only_snapshot_reply(out).offset == 0);
+        CHECK_FALSE(out.restore.has_value());
+        CHECK(n.snapshot_index() == 0);
+    }
+}
+
+TEST_CASE("the first piece of another snapshot starts the collection over", "[snapshot][install]") {
+    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    node n{make_config(2, {1, 2, 3}), &store};
+    const snapshot older{.last_index = 10, .last_term = 3, .data = pattern(3000)};
+    const snapshot newer{.last_index = 12, .last_term = 3, .data = state(2000)}; // two pieces
+
+    (void)deliver(n, piece_of(older, 0));
+    CHECK(only_snapshot_reply(deliver(n, piece_of(newer, 0))).offset == 1300);
+    CHECK(only_snapshot_reply(deliver(n, piece_of(older, 1))).offset == 0); // the older one is gone
+    const auto out = deliver(n, piece_of(newer, 1));
+    CHECK(only_snapshot_reply(out).done);
+    CHECK(out.restore == newer);
+}
+
+TEST_CASE("pieces that do not add up to the announced CRC are dropped", "[snapshot][install]") {
+    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    node n{make_config(2, {1, 2, 3}), &store};
+    const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)};
+    auto damaged = piece_of(snap, 1);
+    damaged.data[7] ^= std::byte{0xff};
+
+    (void)deliver(n, piece_of(snap, 0));
+    (void)deliver(n, damaged);
+    const auto out = deliver(n, piece_of(snap, 2));
+    const auto reply = only_snapshot_reply(out);
+    CHECK(reply.offset == 0); // start over
+    CHECK_FALSE(reply.done);
+    CHECK_FALSE(out.restore.has_value());
+    CHECK(n.snapshot_index() == 0);
+    CHECK(store.load().snap.last_index == 0);
+    CHECK(only_snapshot_reply(deliver(n, piece_of(snap, 1))).offset == 0); // nothing was kept
+}
+
+TEST_CASE("a follower that has the snapshot's last entry needs no snapshot", "[snapshot][install]") {
+    SECTION("the entry is in its log") {
+        memory_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 1, 2, 2})}};
+        node n{make_config(2, {1, 2, 3}), &store};
+        const snapshot snap{.last_index = 3, .last_term = 2, .data = pattern(3000)};
+
+        const auto out = deliver(n, piece_of(snap, 0));
+        CHECK(only_snapshot_reply(out) == install_snapshot_reply{.term = 3, .last_index = 3, .done = true});
+        CHECK_FALSE(out.restore.has_value());
+        CHECK(n.snapshot_index() == 0);
+        CHECK(n.last_log_index() == 4); // entry 4 stays: append_entries will tell whether it is the leader's
+    }
+
+    SECTION("the entry is inside its own snapshot") {
+        memory_storage store{
+            persistent_state{.hard = {.term = 3}, .snap = {.last_index = 5, .last_term = 2, .data = state(1)}}};
+        node n{make_config(2, {1, 2, 3}), &store};
+        (void)n.take_output(); // the restore
+        const snapshot snap{.last_index = 4, .last_term = 2, .data = pattern(3000)};
+
+        CHECK(only_snapshot_reply(deliver(n, piece_of(snap, 0))).done);
+        CHECK(n.snapshot_index() == 5);
+    }
+}
+
+TEST_CASE("installing a snapshot drops a conflicting suffix first, then replaces the whole log",
+          "[snapshot][install]") {
+    // Follower 2: entries 1 and 2 of term 1, then 3 to 5 of term 2 from a leader that never committed them. The
+    // leader of term 3 has compacted up to its own entry 4, of term 3.
+    recording_storage store{persistent_state{.hard = {.term = 3}, .log = log_of({1, 1, 2, 2, 2})}};
+    node n{make_config(2, {1, 2, 3}), &store};
+    const snapshot snap{.last_index = 4, .last_term = 3, .data = pattern(1000)}; // one piece
+
+    const auto out = deliver(n, piece_of(snap, 0));
+    CHECK(only_snapshot_reply(out).done);
+    CHECK(out.restore == snap);
+    // Entry 5 follows another history. It goes before the snapshot is saved: a crash in between leaves a shorter
+    // log, never the snapshot followed by entry 5.
+    CHECK(store.calls() == std::vector<std::string>{"truncate 5", "save_snapshot 4"});
+    CHECK(store.load().snap == snap);
+    CHECK(store.load().log.empty());
+    CHECK(n.last_log_index() == 4);
+    CHECK(n.log().empty());
+}
+
+TEST_CASE("the collected pieces survive a change of leader", "[snapshot][install]") {
+    // A snapshot at the same index holds the same bytes on every server (canonical encoding, section 5.13), so the
+    // next leader can go on where the last one stopped.
+    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    node n{make_config(2, {1, 2, 3}), &store};
+    const snapshot snap{.last_index = 10, .last_term = 3, .data = pattern(3000)};
+
+    (void)deliver(n, piece_of(snap, 0, 3), 1);
+    const auto reply = only_snapshot_reply(deliver(n, piece_of(snap, 1, 4), 3)); // node 3, leader of term 4
+    CHECK(reply.term == 4);
+    CHECK(reply.offset == 2600);
+    const auto out = deliver(n, piece_of(snap, 2, 4), 3);
+    CHECK(only_snapshot_reply(out).done);
+    CHECK(out.restore == snap);
+}
+
+TEST_CASE("an install_snapshot from an older term is answered with the current term and dropped",
+          "[snapshot][install]") {
+    memory_storage store{persistent_state{.hard = {.term = 3}}};
+    node n{make_config(2, {1, 2, 3}), &store};
+    const snapshot snap{.last_index = 10, .last_term = 2, .data = pattern(3000)};
+
+    const auto reply = only_snapshot_reply(deliver(n, piece_of(snap, 0, 2)));
+    CHECK(reply.term == 3);
+    CHECK_FALSE(reply.done);
+    CHECK(only_snapshot_reply(deliver(n, piece_of(snap, 1, 3))).offset == 0); // the old piece was not kept
+}
+
+TEST_CASE("a leader sends its snapshot in pieces, one at a time, then the entries after it", "[snapshot][install]") {
+    const auto data = pattern(3000);
+    memory_storage store{compacted_state(data)};
+    auto n = compacted_leader(store);
+
+    auto sent = follower_2_is_empty(n);
+    REQUIRE(sent.size() == 1);
+    auto piece = std::get<install_snapshot>(sent[0].msg);
+    CHECK(piece.term == 2);
+    CHECK(piece.last_index == 10);
+    CHECK(piece.last_term == 1);
+    CHECK(piece.offset == 0);
+    CHECK(piece.data == std::vector(data.begin(), data.begin() + 1300));
+    CHECK_FALSE(piece.done);
+    CHECK(piece.crc == hammurabi::wire::crc32(data));
+
+    sent = snapshot_reply(n, 1300, false);
+    REQUIRE(sent.size() == 1);
+    piece = std::get<install_snapshot>(sent[0].msg);
+    CHECK(piece.offset == 1300);
+    CHECK(piece.data == std::vector(data.begin() + 1300, data.begin() + 2600));
+
+    CHECK(snapshot_reply(n, 1300, false).empty()); // a duplicate reply sends nothing: one piece in flight
+
+    sent = snapshot_reply(n, 2600, false);
+    REQUIRE(sent.size() == 1);
+    piece = std::get<install_snapshot>(sent[0].msg);
+    CHECK(piece.data == std::vector(data.begin() + 2600, data.end()));
+    CHECK(piece.done);
+
+    // Installed: follower 2 matches up to 10, and the entries after the snapshot follow at once.
+    sent = snapshot_reply(n, 0, true);
+    REQUIRE(sent.size() == 1);
+    const auto append = std::get<append_entries>(sent[0].msg);
+    CHECK(append.prev_log_index == 10);
+    CHECK(append.prev_log_term == 1);
+    CHECK(append.entries == std::vector{noop_entry(2)});
+    CHECK(snapshot_reply(n, 0, true).empty()); // a duplicate changes nothing
+
+    // With follower 2 at 11, the no-op is on a majority.
+    (void)receive_reply(n, append_entries_reply{.term = 2, .success = true, .match_index = 11, .last_log_index = 11});
+    CHECK(n.commit_index() == 11);
+}
+
+TEST_CASE("the heartbeat sends again the piece a follower has not confirmed", "[snapshot][install]") {
+    memory_storage store{compacted_state(pattern(3000))};
+    auto n = compacted_leader(store);
+    const auto first = follower_2_is_empty(n);
+    REQUIRE(first.size() == 1);
+
+    send_heartbeat(n);
+    const auto sent = n.take_output().messages;
+    REQUIRE(sent.size() == 2);
+    for (const auto& env : sent) {
+        CAPTURE(env);
+        if (env.to == 2) {
+            CHECK(env.msg == first[0].msg); // the same piece again
+        } else {
+            CHECK(std::holds_alternative<append_entries>(env.msg)); // follower 3 is not behind
+        }
+    }
+}
+
+TEST_CASE("a new snapshot in the middle of a transfer starts it over", "[snapshot][install]") {
+    memory_storage store{compacted_state(pattern(3000))};
+    auto n = compacted_leader(store);
+    (void)follower_2_is_empty(n);
+    (void)snapshot_reply(n, 1300, false); // piece 2 of 3 on its way
+
+    // Follower 3 confirms the no-op. It is committed and handed out, and the leader compacts up to it.
+    n.receive(
+        envelope{.from = 3,
+                 .to = 1,
+                 .msg = append_entries_reply{.term = 2, .success = true, .match_index = 11, .last_log_index = 11}});
+    REQUIRE(n.take_output().committed.size() == 1);
+    const auto newer = state(500);
+    n.compact(11, newer);
+
+    CHECK(snapshot_reply(n, 2600, false).empty()); // about the old snapshot: ignored
+    send_heartbeat(n);
+    const auto sent = n.take_output().messages;
+    const auto to_2 = std::ranges::find(sent, node_id{2}, &envelope::to);
+    REQUIRE(to_2 != sent.end());
+    const auto& piece = std::get<install_snapshot>(to_2->msg);
+    CHECK(piece.last_index == 11);
+    CHECK(piece.last_term == 2);
+    CHECK(piece.offset == 0);
+    CHECK(piece.data == newer);
+    CHECK(piece.done);
+}
+
+TEST_CASE("a reply to a snapshot piece confirms the leader for reads like any other answer", "[snapshot][install]") {
+    memory_storage store{compacted_state(pattern(3000))};
+    auto n = compacted_leader(store);
+    (void)follower_2_is_empty(n);
+    n.receive(
+        envelope{.from = 3,
+                 .to = 1,
+                 .msg = append_entries_reply{.term = 2, .success = true, .match_index = 11, .last_log_index = 11}});
+    (void)n.take_output(); // the no-op is committed: reads may start
+
+    REQUIRE(n.request_read(7).has_value()); // round 1 goes out: a piece to node 2, append_entries to node 3
+    CHECK(n.take_output().reads_ready.empty());
+    n.receive(envelope{
+        .from = 2, .to = 1, .msg = install_snapshot_reply{.term = 2, .last_index = 10, .offset = 1300, .round = 1}});
+    CHECK(n.take_output().reads_ready == std::vector<read_id>{7}); // the leader and node 2: a majority
+}
+
+TEST_CASE("a follower far behind catches up through the snapshot over a lossy link", "[snapshot][install]") {
+    for (std::uint64_t seed = 1; seed <= 20; ++seed) {
+        CAPTURE(seed);
+        lagging_cluster c{seed};
+
+        // Nodes 1 and 2 elect a leader, commit 30 commands and compact; node 3 sees none of it.
+        auto& leader = c.elect_leader();
+        for (int i = 0; i < 30; ++i) {
+            REQUIRE(leader.propose(std::vector<std::byte>(100)).has_value());
+            c.step();
+        }
+        REQUIRE(leader.commit_index() == leader.last_log_index());
+        const auto compacted = leader.last_log_index();
+        const auto data = pattern(5000); // four pieces
+        leader.compact(compacted, data);
+        for (int i = 0; i < 5; ++i) {
+            REQUIRE(leader.propose(std::vector<std::byte>(100)).has_value());
+            c.step();
+        }
+
+        // Node 3 comes back, over the lossy link.
+        c.node_3_connected = true;
+        auto& lagging = c.at(3);
+        for (int i = 0; i < 2000 && lagging.commit_index() < leader.commit_index(); ++i) {
+            c.step();
+        }
+        REQUIRE(lagging.commit_index() == leader.commit_index());
+        CHECK(lagging.snapshot_index() == compacted);
+        CHECK(std::ranges::equal(lagging.log(), leader.log()));
+        // Every entry up to the snapshot is of the leader's term: there was no leader before it.
+        CHECK(c.restored == snapshot{.last_index = compacted, .last_term = leader.current_term(), .data = data});
+        // After the snapshot, node 3 applied exactly the entries that follow it, in order.
+        REQUIRE(c.applied.size() == leader.log().size());
+        for (std::size_t k = 0; k < c.applied.size(); ++k) {
+            CHECK(c.applied[k].first == compacted + 1 + k);
+            CHECK(c.applied[k].second == leader.log()[k]);
+        }
+    }
 }

@@ -5,6 +5,10 @@
 #include <hammurabi/raft/messages.h>
 #include <hammurabi/raft/types.h>
 
+#include <cstddef>
+#include <format>
+#include <vector>
+
 TEST_CASE("envelopes compare member-wise", "[raft][messages]") {
     using namespace hammurabi::raft;
 
@@ -57,6 +61,22 @@ TEST_CASE("messages are formatted", "[raft][format]") {
                                                            .entries = {log_entry{}, log_entry{}},
                                                            .leader_commit = 0}}) ==
           "3→5 AppendEntries{term=3, prev=6/10, entries=2, commit=0, round=0}");
+
+    CHECK(std::format("{}", envelope{.from = 1,
+                                     .to = 3,
+                                     .msg = install_snapshot{.term = 4,
+                                                             .last_index = 90,
+                                                             .last_term = 3,
+                                                             .offset = 2600,
+                                                             .data = std::vector<std::byte>(7),
+                                                             .done = true,
+                                                             .round = 2}}) ==
+          "1→3 InstallSnapshot{term=4, snapshot=90/3, offset=2600, size=7, done, round=2}");
+
+    CHECK(std::format("{}", envelope{.from = 3,
+                                     .to = 1,
+                                     .msg = install_snapshot_reply{.term = 4, .last_index = 90, .offset = 1300}}) ==
+          "3→1 InstallSnapshotReply{term=4, snapshot=90, offset=1300, more, round=0}");
 
     CHECK(std::format("{}", envelope{.from = 3,
                                      .to = 5,

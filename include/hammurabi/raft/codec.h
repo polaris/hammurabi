@@ -13,13 +13,16 @@
 
 namespace hammurabi::raft {
 
-inline constexpr std::uint8_t wire_version = 2; // 2: append_entries and its reply carry a round (step 8.1)
+// 2: append_entries and its reply carry a round (step 8.1). 3: install_snapshot and its reply (step 10.3).
+inline constexpr std::uint8_t wire_version = 3;
 
 enum class message_type : std::uint8_t {
     request_vote = 1,
     request_vote_reply = 2,
     append_entries = 3,
-    append_entries_reply = 4
+    append_entries_reply = 4,
+    install_snapshot = 5,
+    install_snapshot_reply = 6
 };
 
 [[nodiscard]] std::vector<std::byte> encode(const envelope& env);
