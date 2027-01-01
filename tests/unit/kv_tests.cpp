@@ -14,6 +14,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -391,4 +392,156 @@ TEST_CASE("command encoding is stable", "[kv]") {
     // no session, operation type register_client: no fields
     CHECK(kv::encode(kv::command{.op = kv::register_client{}}) ==
           to_bytes({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5}));
+}
+
+namespace {
+
+// A state machine with data and sessions: two clients, a removed key, and a cas that failed, so that a session
+// holds a result with a value.
+kv::state_machine busy_machine() {
+    kv::state_machine sm;
+    test_client a{sm, 1};                                             // index 1
+    a.apply(kv::put{.key = "x", .value = "1"});                       // 2
+    a.apply(kv::put{.key = "gone", .value = "3"});                    // 3
+    a.apply(kv::remove{.key = "gone"});                               // 4
+    test_client b{sm, 5};                                             // 5
+    b.apply(kv::put{.key = "y", .value = "2"});                       // 6
+    b.apply(kv::cas{.key = "x", .expected = "nope", .desired = "9"}); // 7, fails: b's last result holds "1"
+    return sm;
+}
+
+// Snapshot bytes written by hand, for inputs that snapshot() never produces.
+std::vector<std::byte> snapshot_bytes(std::initializer_list<std::pair<std::string, std::string>> keys,
+                                      std::initializer_list<std::uint64_t> client_ids, std::uint8_t status = 1) {
+    wire::writer w;
+    w.u8(1); // version
+    w.u32(static_cast<std::uint32_t>(keys.size()));
+    for (const auto& [key, value] : keys) {
+        w.string(key);
+        w.string(value);
+    }
+    w.u32(static_cast<std::uint32_t>(client_ids.size()));
+    for (const auto id : client_ids) {
+        w.u64(id);
+        w.u64(0);  // last sequence
+        w.u64(id); // last used
+        w.u8(status);
+        w.optional_string(std::nullopt);
+    }
+    return std::move(w).take();
+}
+
+} // namespace
+
+TEST_CASE("snapshot: an empty state machine survives the round trip", "[kv][snapshot]") {
+    const kv::state_machine sm;
+    const auto restored = kv::state_machine::restore(sm.snapshot());
+    REQUIRE(restored.has_value());
+    CHECK(*restored == sm);
+}
+
+TEST_CASE("snapshot: data and sessions survive the round trip", "[kv][snapshot]") {
+    const auto sm = busy_machine();
+    const auto restored = kv::state_machine::restore(sm.snapshot());
+    REQUIRE(restored.has_value());
+    CHECK(*restored == sm);
+    CHECK(restored->read(kv::get{.key = "x"}) == kv::result{.code = kv::status::ok, .value = "1"});
+    CHECK(restored->read(kv::get{.key = "gone"}) == kv::result{.code = kv::status::not_found});
+}
+
+TEST_CASE("snapshot: a restored state machine answers a retry with the stored result", "[kv][snapshot]") {
+    kv::state_machine sm;
+    test_client client{sm};
+    REQUIRE(client.apply(kv::put{.key = "x", .value = "1"}) == ok);
+    const auto cas =
+        kv::command{.client_id = client.id, .sequence = 2, .op = kv::cas{.key = "x", .expected = "1", .desired = "2"}};
+    REQUIRE(sm.apply(3, cas) == answered(ok));
+
+    auto restored = kv::state_machine::restore(sm.snapshot());
+    REQUIRE(restored.has_value());
+    // Executed again, the cas would fail: x is "2" now. The session remembers that it ran, and its answer.
+    CHECK(restored->apply(4, cas) == answered(ok));
+    CHECK(restored->read(kv::get{.key = "x"}) == kv::result{.code = kv::status::ok, .value = "2"});
+}
+
+TEST_CASE("snapshot: a restored state machine evicts the same session as the original", "[kv][snapshot]") {
+    kv::state_machine sm{2};
+    const auto put = [](std::uint64_t client) {
+        return kv::command{.client_id = client, .sequence = 1, .op = kv::put{.key = "x", .value = "1"}};
+    };
+    REQUIRE(sm.apply(1, kv::command{.op = kv::register_client{}}).has_value()); // client 1
+    REQUIRE(sm.apply(2, kv::command{.op = kv::register_client{}}).has_value()); // client 2
+    REQUIRE(sm.apply(3, put(1)) == answered(ok));                               // client 2 is now the oldest
+
+    auto restored = kv::state_machine::restore(sm.snapshot(), 2);
+    REQUIRE(restored.has_value());
+    for (auto* machine : {&sm, &*restored}) {
+        REQUIRE(machine->apply(4, kv::command{.op = kv::register_client{}}).has_value()); // evicts client 2
+        CHECK(machine->apply(5, put(2)) == rejected(kv::rejection::session_expired));
+    }
+    CHECK(*restored == sm);
+}
+
+TEST_CASE("snapshot: equal state machines give equal bytes", "[kv][snapshot]") {
+    // Keys put in opposite orders: the bytes follow the keys' order, not the order of the writes.
+    kv::state_machine first;
+    kv::state_machine second;
+    test_client a{first};
+    test_client b{second};
+    a.apply(kv::put{.key = "b", .value = "2"});
+    a.apply(kv::put{.key = "a", .value = "1"});
+    b.apply(kv::put{.key = "a", .value = "1"});
+    b.apply(kv::put{.key = "b", .value = "2"});
+    REQUIRE(first == second);
+    CHECK(first.snapshot() == second.snapshot());
+}
+
+TEST_CASE("snapshot: every truncation is rejected as truncated", "[kv][snapshot]") {
+    const auto bytes = busy_machine().snapshot();
+    for (std::size_t length = 0; length < bytes.size(); ++length) {
+        CAPTURE(length);
+        const auto result = kv::state_machine::restore(std::span{bytes}.first(length));
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == wire::decode_error::truncated);
+    }
+}
+
+TEST_CASE("snapshot: anything snapshot() would not write is rejected", "[kv][snapshot]") {
+    const auto invalid = [](const std::vector<std::byte>& bytes, std::size_t max_sessions = kv::default_max_sessions) {
+        const auto result = kv::state_machine::restore(bytes, max_sessions);
+        REQUIRE_FALSE(result.has_value());
+        return result.error();
+    };
+    REQUIRE(kv::state_machine::restore(snapshot_bytes({{"a", "1"}, {"b", "2"}}, {3, 5})).has_value());
+
+    auto trailing = snapshot_bytes({{"a", "1"}}, {3});
+    trailing.push_back(std::byte{0});
+    CHECK(invalid(trailing) == wire::decode_error::trailing_bytes);
+
+    auto version = snapshot_bytes({}, {});
+    version.front() = std::byte{2};
+    CHECK(invalid(version) == wire::decode_error::invalid_value);
+
+    CHECK(invalid(snapshot_bytes({{"b", "2"}, {"a", "1"}}, {})) == wire::decode_error::invalid_value); // out of order
+    CHECK(invalid(snapshot_bytes({{"a", "1"}, {"a", "2"}}, {})) == wire::decode_error::invalid_value); // twice
+    CHECK(invalid(snapshot_bytes({}, {5, 3})) == wire::decode_error::invalid_value);
+    CHECK(invalid(snapshot_bytes({}, {3, 3})) == wire::decode_error::invalid_value);
+    CHECK(invalid(snapshot_bytes({}, {0})) == wire::decode_error::invalid_value);          // "no session"
+    CHECK(invalid(snapshot_bytes({}, {3}, 9)) == wire::decode_error::invalid_value);       // unknown status
+    CHECK(invalid(snapshot_bytes({}, {3, 5, 7}), 2) == wire::decode_error::invalid_value); // over max_sessions
+}
+
+TEST_CASE("snapshot encoding is stable", "[kv][snapshot]") {
+    kv::state_machine sm;
+    REQUIRE(sm.apply(1, kv::command{.op = kv::register_client{}}).has_value());
+    REQUIRE(sm.apply(2, kv::command{.client_id = 1, .sequence = 1, .op = kv::put{.key = "k", .value = "v"}}) ==
+            answered(ok));
+    // version 1; one key "k" = "v"; one session: client 1, last sequence 1, last used 2, result ok without value
+    CHECK(sm.snapshot() == to_bytes({1,                                            //
+                                     0, 0, 0, 1, 0, 0, 0, 1, 'k', 0, 0, 0, 1, 'v', //
+                                     0, 0, 0, 1,                                   //
+                                     0, 0, 0, 0, 0, 0, 0, 1,                       //
+                                     0, 0, 0, 0, 0, 0, 0, 1,                       //
+                                     0, 0, 0, 0, 0, 0, 0, 2,                       //
+                                     1, 0}));
 }

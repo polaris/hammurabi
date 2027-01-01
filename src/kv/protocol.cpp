@@ -19,8 +19,7 @@ enum class response_type : std::uint8_t { result = 1, not_leader = 2, rejection 
 
 void write(wire::writer& w, const result& r) {
     w.u8(std::to_underlying(response_type::result));
-    w.u8(std::to_underlying(r.code));
-    w.optional_string(r.value);
+    write_result(w, r);
 }
 
 void write(wire::writer& w, const registered& r) {
@@ -36,18 +35,6 @@ void write(wire::writer& w, const not_leader& r) {
 void write(wire::writer& w, const rejection& r) {
     w.u8(std::to_underlying(response_type::rejection));
     w.u8(std::to_underlying(r));
-}
-
-status read_status(wire::reader& r) {
-    const auto code = static_cast<status>(r.u8());
-    switch (code) {
-        case status::ok:
-        case status::not_found:
-        case status::cas_failed:
-            return code;
-    }
-    r.fail(wire::decode_error::invalid_value);
-    return status::ok; // never used: finish() reports the error
 }
 
 rejection read_rejection(wire::reader& r) {
@@ -111,8 +98,8 @@ std::expected<response, wire::decode_error> decode_response(std::span<const std:
     const auto type = static_cast<response_type>(r.u8());
     response resp{};
     switch (type) {
-        case response_type::result: // a braced initializer is evaluated left to right
-            resp = result{.code = read_status(r), .value = r.optional_string()};
+        case response_type::result:
+            resp = read_result(r);
             break;
         case response_type::not_leader:
             resp = not_leader{.leader_address = r.optional_string()};

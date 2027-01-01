@@ -10,6 +10,7 @@
 #include <hammurabi/raft/types.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -96,6 +97,19 @@ int main(int argc, char** argv) {
         for (const auto& response : responses) {
             save(kv::encode(response));
         }
+        const std::vector<kv::command> history{
+            {.op = kv::register_client{}},
+            {.client_id = 1, .sequence = 1, .op = kv::put{.key = "k", .value = "v"}},
+            {.client_id = 1, .sequence = 2, .op = kv::cas{.key = "k", .expected = "x", .desired = "y"}},
+        };
+        kv::state_machine sm;
+        save(sm.snapshot());
+        for (std::uint64_t index = 1; const auto& cmd : history) {
+            if (!sm.apply(index++, cmd)) {
+                throw std::runtime_error("the state machine rejected the corpus history");
+            }
+        }
+        save(sm.snapshot()); // a key, a session, and a last result with a value (the failed cas)
         std::println("wrote {} seeds to {}", n, dir.string());
         return 0;
     } catch (const std::exception& e) {

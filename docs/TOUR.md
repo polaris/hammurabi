@@ -308,13 +308,13 @@ Stimme, bevor die Antwort hinausgeht.
 **Lesen**
 
 - [Die Operationen und `command`](../include/hammurabi/kv/command.h#L11-L48).
-- [`class state_machine`](../include/hammurabi/kv/state_machine.h#L21-L51).
-- [`state_machine::apply`](../src/kv/state_machine.cpp#L70-L115): Anmeldung, Befehle ohne Session, Wiederholungen,
+- [`class state_machine`](../include/hammurabi/kv/state_machine.h#L21-L59).
+- [`state_machine::apply`](../src/kv/state_machine.cpp#L90-L135): Anmeldung, Befehle ohne Session, Wiederholungen,
   Lücken.
-- [`evict_if_full`](../src/kv/state_machine.cpp#L121-L129) und [`execute(cas)`](../src/kv/state_machine.cpp#L153-L164).
-- Formate: [`encode(command)`](../src/kv/state_machine.cpp#L166-L172),
-  [`read_operation`](../src/kv/state_machine.cpp#L192-L208), [`request`](../include/hammurabi/kv/protocol.h#L22-L27),
-  [`decode_request`](../src/kv/protocol.cpp#L88-L103).
+- [`evict_if_full`](../src/kv/state_machine.cpp#L219-L227) und [`execute(cas)`](../src/kv/state_machine.cpp#L251-L262).
+- Formate: [`encode(command)`](../src/kv/state_machine.cpp#L264-L270),
+  [`read_operation`](../src/kv/state_machine.cpp#L299-L315), [`request`](../include/hammurabi/kv/protocol.h#L22-L27),
+  [`decode_request`](../src/kv/protocol.cpp#L75-L90).
 
 **Fragen**
 
@@ -574,7 +574,7 @@ Byte lesen.
 **Lesen**
 
 - [`check_round_trip`](../fuzz/decode_fuzzer.cpp#L24-L32) und
-  [`LLVMFuzzerTestOneInput`](../fuzz/decode_fuzzer.cpp#L36-L44).
+  [`LLVMFuzzerTestOneInput`](../fuzz/decode_fuzzer.cpp#L36-L47).
 - [`make_corpus`](../fuzz/make_corpus.cpp): eine gültige Kodierung jeder Nachrichtenart.
 - [Die CI](../.github/workflows/ci.yml): die Matrix [`build`](../.github/workflows/ci.yml#L9),
   [`fuzz`](../.github/workflows/ci.yml#L97) und [`format`](../.github/workflows/ci.yml#L151).
@@ -622,7 +622,7 @@ Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
 8. Zurück auf Knoten 1: [`handle(append_entries_reply)`](../src/raft/node.cpp#L175-L205) erhöht `match_index`,
    [`maybe_advance_commit`](../src/raft/node.cpp#L207-L221) erkennt die Mehrheit.
 9. [`replica::take_output`](../src/replica/replica.cpp#L117-L185) wendet den Eintrag mit
-   [`state_machine::apply`](../src/kv/state_machine.cpp#L70-L115) an und findet den wartenden Client in `pending_`.
+   [`state_machine::apply`](../src/kv/state_machine.cpp#L90-L135) an und findet den wartenden Client in `pending_`.
 10. [`flush`](../src/net/host.cpp#L230-L250) postet den Handler, `serve_client` schreibt die Antwort, und
     [`report`](../apps/cli/main.cpp#L56-L81) druckt „ok“.
 
