@@ -26,6 +26,8 @@ project that builds and tests that pass.
    - [Phase 7: The real network](#phase-7-the-real-network)
    - [Phase 8: Fast linearizable reads (ReadIndex)](#phase-8-fast-linearizable-reads-readindex)
    - [Phase 9: Finish](#phase-9-finish)
+   - [Phase 10: Snapshots (log compaction)](#phase-10-snapshots-log-compaction)
+   - [Phase 11: Membership changes](#phase-11-membership-changes)
 8. [Appendix A: Raft rules and where they live](#appendix-a-raft-rules-and-where-they-live)
 9. [Appendix B: Ideas beyond this plan](#appendix-b-ideas-beyond-this-plan)
 
@@ -41,6 +43,8 @@ project that builds and tests that pass.
   - Phase 7 adds the real network.
   - Phase 8 adds fast reads.
   - Phase 9 polishes the project.
+  - Phase 10 compacts the log with snapshots.
+  - Phase 11 lets the members change at runtime.
 - Each step has the same parts:
   - **Goal:** what is true after the step.
   - **Build:** what to write.
@@ -95,12 +99,14 @@ the log but is still correct.
 
 | Included | Not included |
 |---|---|
-| Leader election and log replication (Raft paper §5) | Snapshots / log compaction (the log grows forever) |
-| Persistence of term, vote and log on disk | Changing cluster membership at runtime |
+| Leader election and log replication (Raft paper §5) | Joint consensus (we change one server at a time) |
+| Persistence of term, vote and log on disk | Leadership transfer |
 | Key-value state machine: `get`, `put`, `delete`, `cas` | Pre-vote and check-quorum (liveness optimizations, see Appendix B) |
 | Client sessions, so each write runs at most once | Leader leases |
 | Linearizable reads: first through the log, then ReadIndex | Authentication / encryption |
 | Server, CLI, deterministic simulation tests, CI | Windows |
+| Snapshots / log compaction (phase 10) | |
+| Membership changes, one server at a time (phase 11) | |
 
 ---
 
@@ -110,13 +116,16 @@ Technical terms are also explained where they first appear. This table is for lo
 
 | Term | Meaning |
 |---|---|
-| **Node** / **server** | One running `hammurabi-server` process. A **cluster** is a fixed group of nodes, usually 3 or 5. |
+| **Node** / **server** | One running `hammurabi-server` process. A **cluster** is a group of nodes, usually 3 or 5. Until phase 11 the group is fixed. |
 | **Consensus** | All nodes agree on the same sequence of commands, even when some nodes crash or messages get lost. |
 | **Majority** / **quorum** | More than half of all nodes: 2 of 3, 3 of 5, 3 of 4. Any two majorities share at least one node. Raft's safety rests on this fact. |
 | **Term** | A number that counts elections. Each term has at most one leader. Terms only ever increase. |
 | **Leader / follower / candidate** | The three **roles** a node can have. The leader handles all client requests. Followers copy the leader. A candidate is trying to become leader. |
 | **Log** | A numbered list of **entries**. Each entry holds a command and the term in which the leader created it. Numbering (the **index**) starts at 1. |
 | **Committed** | An entry is committed once it is stored on a majority. From then on Raft guarantees it stays in every future leader's log. |
+| **Snapshot** | The state machine's whole state at one log index, together with that index and its term. It replaces all entries up to that index, so the log stops growing (section 5.13). |
+| **Configuration** | The list of members, with their addresses and whether they vote. It is stored in the log, so it can change at runtime (section 5.14). |
+| **Learner** | A member that receives the log but does not vote and does not count for majorities. A new server is a learner until it has caught up. |
 | **State machine** | The thing the log drives: here, the key-value map. **Applying** an entry means executing its command on the map. |
 | **Heartbeat** | An empty `AppendEntries` message the leader sends regularly to say "I'm still here". |
 | **Election timeout** | How long a follower waits without hearing from a leader before it starts an election. It is chosen randomly to avoid ties. |
@@ -522,6 +531,148 @@ These rules make the simulation reproducible with the same seed on every platfor
   `std::uint64_t` fields in a row. Give `std::vector` and `std::optional` members of such structs a `{}`
   initializer; otherwise GCC's `-Wmissing-field-initializers` warns when a call site leaves them out.
 - Formatting is decided by clang-format; CI rejects unformatted code.
+
+### 5.13 Snapshots: compacting the log
+
+**The problem.** The log grows with every write and never shrinks. It lives in memory and in one file, and a
+restarted node reads all of it and applies it again. After a million writes that is a million entries, although
+the state machine may hold only a few keys.
+
+**The idea** (Raft paper §7). Once the entries up to index X are applied, the state machine's state *is* their
+result. A **snapshot** stores that state together with X and the term of entry X. Then entries 1…X can go.
+
+```
+before   [1|t1][2|t1][3|t2][4|t3][5|t3][6|t3][7|t4][8|t4]
+after    [snapshot: state after 6, last index 6, last term 3][7|t4][8|t4]
+```
+
+Keeping X and its term lets the consistency check of AppendEntries (step 4.1) work at the boundary: a leader
+that sends entry 7 with `prev_log_index` 6 and `prev_log_term` 3 finds index 6 in the snapshot.
+
+**Who does what.**
+- The **replica** decides when: every `snapshot_every` applied entries. It serializes the state machine and
+  hands the bytes to the node. Only the replica knows the state machine; the Raft library keeps depending on
+  nothing above it (section 5.3).
+- The **node** keeps the snapshot (index, term, bytes) and drops the entries it covers. It takes snapshots only
+  of entries it has handed out: those are committed and applied, so a snapshot never has to be undone.
+- The **storage** writes the snapshot to disk before it drops anything.
+
+**Sessions are state.** The snapshot holds the client sessions together with the data. Without them, a retry
+that arrives after a restart from a snapshot could run twice (section 5.8).
+
+**A follower that is too far behind.** If a follower needs entry 5 and the leader's log starts at 7,
+AppendEntries cannot help. The leader sends its snapshot instead: **InstallSnapshot** (Figure 13). Our
+datagrams carry at most about 1300 bytes of payload (section 5.6, step 4.4), so the snapshot travels in
+**chunks**:
+
+- `install_snapshot` carries the snapshot's last index and term, an offset, up to `max_append_bytes` of data,
+  a `done` flag and a CRC-32 over the whole snapshot.
+- The follower collects the chunks in memory, in order, and answers with the number of bytes it has. The leader
+  sends the next chunk when an answer shows progress; a heartbeat resends the current one. One chunk is in
+  flight per follower, as with AppendEntries (no pipelining, Appendix B).
+- After the last chunk the follower checks the CRC. UDP's 16-bit checksum is weak, and a snapshot is made of
+  many datagrams; one wrong byte would silently give this node a different state. Single entries rely on
+  UDP's checksum: an entry is one datagram.
+
+*Why in the core and not over TCP?* Over a TCP side channel the host would carry part of the protocol, and the
+simulation would not see it. In the core, the simulation tests the transfer with lost, duplicated and reordered
+chunks, like every other message, and the host stays plumbing.
+
+**Installing** (Figure 13, rules 6–8):
+1. Save the snapshot, durably.
+2. If the log holds the snapshot's last entry (same index and term), keep the entries after it. Otherwise drop
+   the whole log.
+3. Hand the snapshot to the replica, which rebuilds its state machine from it; then continue after its index.
+
+Saving comes first: the entries the snapshot replaces may have been acknowledged to a leader, so they must not
+disappear before the snapshot is safe. A crash between 1 and 2 leaves at worst stale entries behind the
+snapshot. They behave like the uncommitted entries of an old leader: the next leader overwrites them.
+
+**Every node writes the same bytes.** The state machine is deterministic and its encoding canonical (keys and
+sessions in ascending order). So the snapshot for index X and term T has the same bytes on every node, and a
+follower may finish a half-received snapshot with the next leader.
+
+**On disk.** The snapshot is one file, replaced atomically like the hard state. The log file gets a header with
+the index of its first entry. After a snapshot, the entries after it are copied into a new log file, which
+replaces the old one by rename. If the node crashes in between, the old log still starts too early, and `load`
+skips the entries the snapshot covers.
+
+**Limits.**
+- The node keeps the serialized snapshot in memory, to send it. The state is therefore in memory twice.
+- A follower behind the snapshot gets the whole snapshot, even if it lacks only a few entries. Keeping some
+  entries before the snapshot would avoid that.
+- A snapshot serializes the whole state machine on the node's one thread; with a large state the node pauses.
+
+### 5.14 Membership changes
+
+**The problem.** Switching a cluster directly from one configuration to another is unsafe. Take {1, 2, 3} to
+{1, 2, 3, 4, 5}: for a while some nodes use the old configuration and some the new one. 1 and 2 are a majority
+of the old, 3, 4 and 5 a majority of the new. The two groups share no node, so both can elect a leader in the
+same term.
+
+**One server at a time** (dissertation §4). When a change adds or removes one voter, every majority of the old
+configuration shares a node with every majority of the new one. From {1, 2, 3} to {1, 2, 3, 4}: a majority of
+the old has 2 of 3 nodes, one of the new 3 of 4, and 2 + 3 > 4. So two leaders in one term stay impossible, even
+while nodes disagree about the configuration. Bigger changes are a sequence of such steps. We do not build
+joint consensus (the paper's §6), which changes several servers at once through an intermediate configuration:
+one server at a time is simpler and enough.
+
+**The configuration is a log entry.** A new entry kind, `configuration`, holds the full list of members: id,
+Raft address, client address, and whether the member votes. The addresses are strings that the core never
+parses; the host does. A snapshot carries the configuration as of its last index, because the entry that held
+it may be gone.
+
+**Rules**, each with its reason:
+1. *A configuration takes effect when it is appended, not when it is committed.* A node uses the latest
+   configuration in its log. If a truncation removes that entry, the one before applies again. Waiting for the
+   commit would not work: the leader needs the new configuration to count the majority for that very commit.
+2. *One change at a time.* A leader proposes a change only after the previous one is committed. Otherwise two
+   uncommitted steps could add up to two voters.
+3. *First an entry of the current term.* A new leader proposes a change only after it has committed an entry
+   of its own term; the no-op at the start of the term does that quickly. Without this rule, a change of an old
+   term that never committed and a change of a new leader can combine into two disjoint majorities. Diego
+   Ongaro found this bug in 2015, after his dissertation; step 11.2 walks through his example.
+4. *New servers start as learners.* A learner receives the log but does not vote and does not count for
+   majorities. A new server with an empty log would otherwise count at once, and the cluster could stall until
+   it has caught up: in {1, 2, 3, 4} with an empty 4, a commit needs 3 of the 4, so one slow old node stops
+   progress. The leader makes a learner a voter as soon as the learner's match index has reached the commit
+   index.
+5. *A leader that removes itself* keeps leading until the change is committed, but does not count itself. Then
+   it steps down, and the remaining servers elect a new leader after an election timeout.
+6. *Servers ignore RequestVote while they hear from a leader* (dissertation §4.2.3). A removed server does not
+   hear about its removal, times out, and asks for votes with ever higher terms. So a follower that has heard
+   from a leader within the minimum election timeout ignores RequestVote, and so does a leader: no new term, no
+   vote, no answer.
+7. *Messages are processed regardless of the configuration.* A node accepts entries from, and votes for, nodes
+   that are not in its configuration (dissertation §4.1): a lagging node may not know the new leader yet. Only
+   counting uses the configuration (votes, commits, read confirmations), and only voters start elections.
+
+**Starting a cluster.** The first start with `--bootstrap` writes the initial configuration into storage, as a
+snapshot at index 0 that holds only the configuration. From then on storage wins over the command line. A new
+server starts without `--bootstrap` and without a configuration; it waits until a leader sends it the log.
+
+*Why a snapshot at index 0, and not a log entry at index 1?* Index 0 already means "before the first entry",
+which is exactly what an initial configuration is. A log entry would shift every index by one, and with it all
+the examples and tests that name indexes. (When we chose the design, the plan said "log entry"; this is the
+same idea with less churn.)
+
+*Why must bootstrapping be explicit?* If new servers needed a `--join` flag instead, forgetting it would let a
+new server elect itself leader of a cluster of its own. Its entries would start at index 1 in term 1, like the
+real cluster's. Once added, its log would pass the consistency check against the real leader's: same index and
+term, different content. A forgotten `--bootstrap` only leaves a server that waits.
+
+**Outside the core.**
+- The host takes the members' addresses from the node's configuration. It accepts datagrams from senders that
+  are not in the configuration and answers them at the datagram's source address: a lagging follower must be
+  able to answer a leader it does not know yet. Known members must still send from their configured address
+  (section 5.6).
+- The client protocol gets three admin requests: add a member (as a learner), remove a member, list the members.
+  They need no session: adding a member that is already there with the same addresses, or removing one that is
+  gone, answers `ok` at once. `hammurabi-cli` gets `add-node`, `remove-node` and `members`; `cluster.sh` gets
+  `add` and `remove`.
+
+**Limits.** No joint consensus. No leadership transfer: after the leader removes itself, the cluster waits an
+election timeout. A learner that never catches up stays a learner until it is removed.
 
 ---
 
@@ -2837,6 +2988,311 @@ Changes while building it:
 
 ---
 
+### Phase 10: Snapshots (log compaction)
+
+Section 5.13 explains the design. Each step keeps the handbook building and its line references right; the
+handbook's chapter on snapshots comes with step 10.5.
+
+#### Step 10.1: A snapshot of the state machine
+
+**Goal:** `kv::state_machine` can write its whole state, data and sessions, into bytes and be rebuilt from them.
+Equal states give equal bytes.
+
+**Build:**
+- `[[nodiscard]] std::vector<std::byte> state_machine::snapshot() const` and
+  `[[nodiscard]] static std::expected<state_machine, wire::decode_error> state_machine::restore(
+  std::span<const std::byte> bytes, std::size_t max_sessions = default_max_sessions)`.
+- Format: `[u8 version 1][u32 key count]` then per key `[string key][string value]`, then
+  `[u32 session count]` and per session `[u64 client id][u64 last sequence][u64 last used][u8 status]
+  [optional string value]`. Keys and client ids in ascending order: the order of `std::map`.
+- The decoder checks each count against the bytes that are left before it reserves memory (like
+  `read_entries`, step 1.3). It rejects keys or client ids out of order or twice, unknown status codes, and more
+  sessions than `max_sessions`.
+- The fuzzer gets the round trip `restore` → `snapshot`; `make_corpus` adds one snapshot.
+
+**Why this way:**
+- The sessions belong to the state (section 5.13).
+- Canonical bytes: two nodes with equal state machines write equal snapshots. Step 10.3 relies on it. It also
+  makes the fuzzer's round trip exact: a decoder that accepted unsorted keys would accept two spellings of one
+  state.
+- `max_sessions` is configuration, not state, so it is not in the bytes.
+
+**Check:** `[kv]` tests:
+- An empty state machine and one with data and sessions survive the round trip (`operator==`).
+- A restored state machine still answers a retry with the stored result and evicts the same session as the
+  original would.
+- Truncated input, trailing bytes, unsorted keys and a bad status are rejected.
+- Equal state machines give equal bytes.
+
+#### Step 10.2: Log compaction in the Raft core
+
+**Goal:** A node can replace the beginning of its log with a snapshot, and after a restart it starts from that
+snapshot.
+
+**Build:**
+- `struct snapshot { log_index last_index = 0; term_t last_term = 0; std::vector<std::byte> data{}; }`.
+  `last_index` 0 means "no snapshot yet".
+- `persistent_state` gains `snapshot snap`; its `log` now holds only the entries after `snap.last_index`.
+- `storage` gains `virtual void save_snapshot(const snapshot& s) = 0`: store `s` durably, then remove the
+  entries up to `s.last_index`; later entries stay. `truncate` keeps taking absolute indexes. `memory_storage`
+  implements both.
+- In `node`: a member `snapshot_`. Index `i` lives at `log_[i - snapshot_.last_index - 1]`,
+  `last_log_index()` is `snapshot_.last_index + log_.size()`, and `term_at(snapshot_.last_index)` answers
+  `snapshot_.last_term`. An index below that is a bug (assert). Every place that indexes `log_` changes:
+  `term_at`, `truncate_log_from`, `send_append_entries` and `take_output`.
+- `void node::compact(log_index up_to, std::vector<std::byte> state)`: requires
+  `snapshot_.last_index < up_to <= handed_out_`. It saves the snapshot through the storage and drops the
+  entries.
+- `handle(append_entries)` with `prev_log_index` below the snapshot: the entries up to `snapshot_.last_index`
+  are committed, so they equal the leader's. Skip them; the reply's `match_index` is at least
+  `snapshot_.last_index`.
+- `output` gains `std::optional<snapshot> restore`: the snapshot the state machine must start over from. It
+  comes **before** `committed`, like `reads_ready` after it: rebuild from the snapshot, then apply the entries.
+  This order is part of the contract.
+- The constructor loads the snapshot, sets `commit_index_` and `handed_out_` to its index, and puts it into
+  `restore` if there is one.
+- Public: `snapshot_index()` and `last_log_index()`.
+- A leader cannot send entries a follower needs if they are compacted. Until step 10.3 it sends nothing then;
+  only tests compact in this step.
+
+**Check:** `[snapshot]` tests on the node:
+- `compact` drops the prefix, keeps the suffix and persists both (`memory_storage::load` shows them).
+- `term_at` at the boundary; a proposal after compaction gets the next index.
+- A follower accepts `append_entries` whose `prev_log_index` lies inside its snapshot.
+- A node restarted from storage hands out the snapshot first, then only the entries after it.
+- A leader with a compacted log still counts matches and commits correctly.
+
+#### Step 10.3: InstallSnapshot in chunks
+
+**Goal:** A follower that lacks entries the leader has compacted catches up through the snapshot, over the same
+lossy datagrams.
+
+**Build:**
+- Messages:
+  ```cpp
+  struct install_snapshot {
+      term_t term = 0;
+      log_index last_index = 0;      // the snapshot's
+      term_t last_term = 0;
+      std::uint64_t offset = 0;      // where data starts within the snapshot
+      std::vector<std::byte> data{}; // at most max_append_bytes
+      bool done = false;             // the last chunk
+      std::uint32_t crc = 0;         // CRC-32 of the whole snapshot
+      std::uint64_t round = 0;       // ReadIndex, like append_entries
+  };
+  struct install_snapshot_reply {
+      term_t term = 0;
+      log_index last_index = 0;  // which snapshot this answers
+      std::uint64_t offset = 0;  // bytes received so far
+      bool done = false;         // installed
+      std::uint64_t round = 0;
+  };
+  ```
+  `wire_version` 3. Codec, formatters, the fuzzer's corpus.
+- Leader: `send_append_entries(peer)` sends a chunk instead of entries when `next_index[peer]` is at most
+  `snapshot_.last_index`. `leader_state` gains `snapshot_offset` per peer. Heartbeats and read rounds resend
+  the current chunk.
+- Leader, on a reply:
+  - for another snapshot than the current one: only its round counts;
+  - `done`: like a successful AppendEntries up to `last_index`, then send the entries after it;
+  - otherwise remember its offset; progress sends the next chunk at once, no progress waits for the heartbeat.
+- Follower, on a chunk: `become_follower(from)`, as for AppendEntries. Then:
+  - If it has the snapshot's last entry already (inside its own snapshot, or the same index and term in its
+    log), answer `done` at once, without the data.
+  - Otherwise collect: a chunk at exactly the offset it has is appended; any other offset is answered with the
+    offset it has. A chunk of another snapshot at offset 0 starts over.
+  - After the last chunk: check the CRC (a mismatch starts over at 0), then install as in section 5.13. Set
+    `commit_index_` and `handed_out_` to at least the snapshot's index, put it into `restore`, answer `done`.
+- The chunks received so far are volatile, and they survive a change of term (section 5.13).
+
+**Check:** `[snapshot]` tests:
+- A lagging follower receives the snapshot in chunks of at most `max_append_bytes`, then the entries after it.
+- Duplicated, reordered and lost chunks and replies still end in one correct install; the heartbeat resends.
+- A new snapshot in the middle of a transfer starts over at offset 0.
+- A follower that has the snapshot's last entry answers `done` without data.
+- A wrong CRC starts over.
+- A matching suffix after the snapshot is kept, a conflicting one dropped.
+- Codec round trips for both messages.
+
+#### Step 10.4: Snapshots in the replica and the simulation
+
+**Goal:** Replicas take snapshots by themselves, and the chaos tests pass with frequent snapshots and transfers.
+
+**Build:**
+- The replica gets `snapshot_every`: the number of applied entries after which it takes the next snapshot
+  (0: never). After applying, if `applied - node.snapshot_index() >= snapshot_every`, it calls
+  `node_.compact(applied, machine_.snapshot())`.
+- `restore` in the node's output: rebuild `machine_` with `state_machine::restore` before applying `committed`.
+  A snapshot that does not decode throws, like a log entry that is not a valid command.
+- The simulation: the cluster takes `snapshot_every` as a parameter. The invariant checker learns about
+  compacted logs: Log Matching compares only indexes both logs still hold, and Leader Completeness skips
+  indexes a new leader has compacted but checks its snapshot's last term against the committed entry there.
+  `caught_up` compares `last_log_index()`.
+- The chaos tests take `snapshot_every` from the seed: sometimes 0, mostly between 5 and 50, so both paths run.
+
+**Check:**
+- A follower that was down while the leader compacted catches up through InstallSnapshot, and its state machine
+  equals the others'.
+- After all nodes restart from their snapshots, the committed data is still there.
+- The chaos tests with proposals and with linearizability pass; 1000 seeds of all chaos tests pass.
+
+#### Step 10.5: Snapshots on disk and in the server
+
+**Goal:** `file_storage` keeps a snapshot file and a log that starts after it, safely across crashes. The server
+takes snapshots, and the handbook explains all of phase 10.
+
+**Build:**
+- Snapshot file `snapshot`: `[u32 magic "HMSN"][u8 version][u64 last index][u64 last term][data][u32 crc32]`,
+  replaced atomically like `hard_state`. A corrupt snapshot stops the server.
+- The log file gets a header: `[u32 magic "HMLG"][u8 version][u64 first index][u32 crc32]`. A new log file is
+  written as `log.tmp` and renamed. `load` skips records up to the snapshot's index.
+- `save_snapshot`: write the snapshot file; then write `log.tmp` with the header and the bytes of the records
+  after the snapshot, copied from the current file; sync, rename, sync the directory, reopen.
+- A log without the header comes from an older hammurabi: `load` says so and stops.
+- Server: `--snapshot-every N` (default 10 000; 0: never), passed through `host_config` to the replica. The host
+  logs the snapshot's index at startup.
+- Smoke test: with `--snapshot-every 5`, kill a follower, write enough that the leader compacts past it,
+  restart it, then kill another node: the restarted one is now in every majority, so writes and reads prove it
+  caught up. Finally all restart, and the values are still there.
+- Handbook: the Raft chapter on snapshots, the formats, the tests, the limits; the tour's links; README,
+  ARCHITECTURE.md, Appendix A.
+
+**Check:** `[storage]` tests:
+- A snapshot survives a restart; after compaction the log holds only later entries, and appending continues.
+- The crash between the two steps: a test puts the old log file back after `save_snapshot`, and `load` skips
+  the covered records.
+- A corrupt snapshot is detected; a log without header is rejected.
+
+The smoke test passes, and so do the sanitizer build and clang-tidy.
+
+---
+
+### Phase 11: Membership changes
+
+Section 5.14 explains the design. As in phase 10, the handbook's chapter comes with the last step.
+
+#### Step 11.1: Configurations in the Raft core
+
+**Goal:** The members come from storage and the log, not from the command line. A node counts votes, matches
+and read confirmations only from the voters of its current configuration.
+
+**Build:**
+- Types:
+  ```cpp
+  struct member {
+      node_id id = 0;
+      std::string raft_address;   // "HOST:PORT"; the core never parses it
+      std::string client_address; // "HOST:PORT", for leader hints
+      bool voter = true;          // false: a learner
+  };
+  struct configuration {
+      std::vector<member> members{}; // ascending ids, each once
+  };
+  ```
+  with small helpers (`find`, `is_voter`, `voter_count`).
+- `entry_kind::configuration` (3). Its data is the encoded configuration:
+  `[u32 count]` then per member `[u32 id][string raft address][string client address][bool voter]`.
+- `snapshot` gains `configuration config`: the configuration as of its last index. The snapshot's chunked
+  payload becomes `[configuration][state bytes]`; the snapshot file's version goes to 2. `wire_version` 4.
+- `config::members` is replaced by `std::optional<configuration> bootstrap`. On an empty storage (no snapshot,
+  no entries) the node saves `snapshot{.last_index = 0, .last_term = 0, .config = *bootstrap}` and uses it.
+  Without `bootstrap` it starts without members and waits for a leader.
+- The node keeps `configuration_` and `configuration_index_`: the latest configuration entry in its log, else
+  its snapshot's. `append_to_log`, `truncate_log_from` (search back), `compact` and installing keep them
+  current.
+- Counting: `majority()` of the voters; `maybe_advance_commit` counts the voters' match indexes, the leader's
+  own only if it votes; `become_leader_if_won` counts votes of voters; `confirmed()` counts rounds of voters.
+  Only a voter starts an election. A leader sends to every member but itself, and adds or drops peers in its
+  maps when its configuration changes.
+- The replica takes leader hints from `node_.configuration()`; its `client_addresses` parameter goes.
+- The host parses the members' addresses from the node's configuration and parses again when
+  `configuration_index()` changes. The server gets `--bootstrap`; `cluster.sh start` passes it.
+- The simulation bootstraps every node with voters 1…n.
+
+**Check:** `[membership]` tests:
+- Bootstrap writes the snapshot at index 0 once; a restart with a different `bootstrap` keeps the stored one.
+- A configuration entry takes effect when appended and reverts when truncated away.
+- A learner is sent entries but counts neither for commits nor for votes; a vote from a non-member does not count.
+- A non-voter never starts an election.
+- A snapshot carries the configuration as of its index.
+- Codec round trips; every earlier test passes with a bootstrap configuration.
+
+#### Step 11.2: Changing the configuration
+
+**Goal:** A leader changes its members one server at a time, following the rules of section 5.14.
+
+**Build:**
+- `[[nodiscard]] std::expected<log_index, change_error> node::propose_configuration(configuration next)`, where
+  `change_error` says why not: not the leader (with a hint), the previous change is not committed yet, no entry
+  of this term is committed yet, or the change is invalid (more than one voter differs, no voter left, ids out
+  of order or twice).
+- Promotion: whenever a match index grows, the leader promotes the first learner whose match index has reached
+  the commit index, if a change may be proposed now.
+- A leader whose committed configuration no longer lists it as a voter steps down, and never starts an
+  election afterwards.
+- `receive` ignores `request_vote` while this node leads, or follows a known leader and
+  `election_elapsed_ < election_timeout_ticks`.
+
+**Example (the 2015 bug).** Four voters S1–S4, S1 leads term 1, S5 is a learner.
+1. S1 appends a configuration that makes S5 a voter. It reaches only S5.
+2. S2 wins term 2 with the votes of S2, S3 and S4. Without rule 3 it at once proposes removing S4; the new
+   configuration {S1, S2, S3} needs 2 of 3, so S2 and S3 commit it.
+3. S1 times out and asks for votes in term 3, counting with its own configuration of five voters. S4 (which
+   never saw an entry of term 2) and S5 vote for it: S1, S4 and S5 are 3 of 5. S1 leads term 3 and overwrites
+   the committed entry.
+
+With rule 3, S2 first commits its no-op, on three of S1–S4. If S1 is among them, the no-op replaces S1's
+configuration entry (rule 1), and S1 counts four voters again. If not, S3 and S4 both hold an entry of term 2
+and refuse S1's older log, so S1 cannot reach three votes.
+
+**Check:** `[membership]` tests:
+- Each refusal reason; a valid change appends one entry.
+- A learner is promoted once it has caught up, and not before.
+- A leader that removes itself steps down after the commit, not before, and meanwhile does not count itself.
+- Followers and the leader ignore `request_vote` within the lease; a removed server cannot depose the leader.
+- The example above with five nodes and delivery by hand: S1 never gets three votes.
+
+#### Step 11.3: Adding and removing servers from outside
+
+**Goal:** An operator adds and removes servers with `hammurabi-cli`, and `cluster.sh` does it for a local
+cluster.
+
+**Build:**
+- Client protocol version 2. A request is either a key-value request or an admin request: `add_member{id, raft
+  address, client address}`, `remove_member{id}`, `get_members{}`. New answers: the member list, and two
+  rejections, `change_in_progress` and `invalid_change`.
+- The replica turns admin requests into `propose_configuration`: `add_member` adds a learner, `remove_member`
+  drops the member. It answers `ok` when the entry commits, or at once if nothing needs to change.
+  `get_members` answers from the leader's configuration, with a flag if a change is not committed yet.
+- The host accepts datagrams from senders outside the configuration and answers them at the source address.
+- `hammurabi-cli add-node ID=HOST:RAFT_PORT:CLIENT_PORT`, `remove-node ID`, `members`.
+- `cluster.sh add ID` starts a node without `--bootstrap` and adds it; `cluster.sh remove ID` removes it and
+  stops it. The list of nodes replaces the fixed size.
+- Smoke test: add node 4 and wait until `members` lists it as a voter; remove node 1; write and read; restart
+  all; the values are still there.
+
+**Check:** protocol and replica tests for the admin requests; an integration test with real hosts in which a
+fourth host joins, catches up and votes, and one host is removed; the smoke test.
+
+#### Step 11.4: Membership changes under chaos
+
+**Goal:** The simulation changes members at random, under faults, and every safety property and
+linearizability hold. The handbook explains all of phase 11.
+
+**Build:**
+- The cluster can add a node (empty storage, no bootstrap) and send admin requests. Removed nodes stop.
+- The invariant checker checks that consecutive configurations in a log differ in at most one voter.
+- A chaos test adds and removes nodes at random while nodes crash, the network splits, drops and duplicates,
+  snapshots are taken, and clients run. At the end: heal, a stable leader, all caught up, equal state machines,
+  a linearizable history.
+- 1000 seeds of every chaos test.
+- Handbook: the Raft chapter on membership changes, the formats, the tests, the limits; the tour's links;
+  README, ARCHITECTURE.md, Appendix A.
+
+**Check:** the new chaos test and the long run pass, and so do the sanitizer build, clang-tidy and the fuzzer.
+
+---
+
 ## Appendix A: Raft rules and where they live
 
 Test names are quoted from `tests/unit/raft_node_tests.cpp` unless a file is named. Run one with
@@ -2877,8 +3333,9 @@ this node is not the leader.
 |---|---|
 | Pre-vote (dissertation §9.6) | A node that was cut off would no longer disrupt a healthy leader with a higher term when it returns. This is a liveness improvement only; safety does not change. |
 | Check-quorum | A leader that cannot reach a majority steps down by itself, so clients find the real leader faster. |
-| Snapshots / log compaction | Bounded log size and fast restarts. Needs a snapshot format for the state machine and an `InstallSnapshot` message. |
-| Membership changes | Adding and removing nodes at runtime (joint consensus or single-server changes). |
+| Joint consensus (paper §6) | Changing several servers in one step. Phase 11 changes one at a time. |
+| Leadership transfer (dissertation §3.10) | A leader that is about to be removed or stopped hands over at once, instead of the cluster waiting an election timeout. |
+| Entries kept behind the snapshot | A follower that is only a little behind would get entries instead of the whole snapshot. |
 | Leader leases | Even faster reads, at the cost of assuming bounded clock drift. |
 | Code coverage report in CI | `llvm-cov`/`gcovr` to show which branches the simulation reaches. |
 | Benchmarks | Throughput and latency with `hammurabi-cli` in a loop, or a small load generator. |
