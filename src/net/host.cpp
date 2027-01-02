@@ -281,10 +281,17 @@ asio::awaitable<void> host::serve_client(asio::ip::tcp::socket socket) {
             break;
         }
         const auto request = kv::decode_request(*frame);
-        // A malformed request still had a valid frame around it, so the connection stays usable.
-        const auto response = !request                     ? kv::response{kv::rejection::malformed}
-                              : !addresses_valid(*request) ? kv::response{kv::rejection::invalid_change}
-                                                           : co_await async_submit(*request, asio::use_awaitable);
+        // A malformed request still had a valid frame around it, so the connection stays usable. Plain ifs, not ?:
+        // GCC 14 runs a co_await in the last branch of a nested ?: whenever the outer condition picks the inner ?:, so
+        // a member with addresses the host cannot parse reached the replica, and the client heard invalid_change.
+        kv::response response;
+        if (!request) {
+            response = kv::response{kv::rejection::malformed};
+        } else if (!addresses_valid(*request)) {
+            response = kv::response{kv::rejection::invalid_change};
+        } else {
+            response = co_await async_submit(*request, asio::use_awaitable);
+        }
         if (stopped_ || !co_await connection->write(kv::encode(response))) {
             break;
         }
