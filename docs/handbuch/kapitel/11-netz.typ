@@ -55,7 +55,7 @@ Nach dem ersten Fehler fasst `read` den Socket nicht mehr an und liefert sofort 
 
 #achtung[Unter Linux benutzt Asio epoll _flankengesteuert_: Der Kernel meldet nur Änderungen, etwa „jetzt sind Daten da“. Liefert ein Lesen 0 Bytes, schließt Asio daraus, dass nichts mehr da ist, und versucht das nächste Lesen erst nach der nächsten Meldung. Hat die Gegenseite aufgelegt, kommt keine mehr. Unter macOS mit kqueue versucht Asio jedes Lesen zuerst sofort und bekommt wieder das Ende des Stroms. Aufgefallen ist das erst im ersten CI-Lauf unter Linux: Ein Test las nach einem abgeschnittenen Frame ein zweites Mal und hing dort. `serve_client` und der Client lesen nach einem Fehler nie weiter; im Betrieb hing also nichts.]
 
-== Der Host im Detail
+== Der Host im Detail <kap-netz-host>
 
 @kap-architektur hat den Host als Ganzes gezeigt (@abb-host). Hier folgen die Einzelheiten.
 
@@ -83,7 +83,9 @@ Die Lambda startet die Operation: Sie gibt der Anfrage eine `request_id`, überg
 
 - *Zeilen #zeilen(host-cpp, "if (stopped_) {", nach: "asio::awaitable<void> host::serve_client("):* Nach jedem `co_await` prüft die Koroutine `stopped_`. Ein angehaltener Server antwortet nicht mehr, wie ein abgestürzter.
 - *Zeilen #zeilen(host-cpp, "if (!frame) {"):* Ein zu großer Frame bekommt `too_large`, dann wird aufgelegt: Der Rest des Frames steht noch im Strom, und niemand liest ihn.
-- *Zeilen #zeilen(host-cpp, "const auto request = kv::decode_request(*frame);", bis: "co_await async_submit(*request, asio::use_awaitable);"):* Eine Anfrage, die sich nicht dekodieren lässt, bekommt `malformed`, aber die Verbindung bleibt offen, denn der Frame drumherum war gültig. Eine Admin-Anfrage, die einen Server mit Adressen aufnehmen soll, die der Host nicht in seiner Schreibweise lesen kann, bekommt `invalid_change` (@kap-mitglieder-fremde). Alles andere geht an die Replica.
+- *Zeilen #zeilen(host-cpp, "const auto request = kv::decode_request(*frame);", bis: ("} else {", "}")):* Eine Anfrage, die sich nicht dekodieren lässt, bekommt `malformed`, aber die Verbindung bleibt offen, denn der Frame drumherum war gültig. Eine Admin-Anfrage, die einen Server mit Adressen aufnehmen soll, die der Host nicht in seiner Schreibweise lesen kann, bekommt `invalid_change` (@kap-mitglieder-fremde). Alles andere geht an die Replica.
+
+#achtung[Die Antwort wählen einfache `if`. Bis nach Schritt 11.4 stand dort ein verschachteltes `?:`, mit `co_await async_submit(…)` im letzten Zweig. GCC 14 führt dieses `co_await` aus, sobald die äußere Bedingung den inneren Ausdruck wählt, auch wenn der dann `invalid_change` wählt. So erreichte ein Mitglied mit Adressen, die der Host nicht lesen kann, doch die Replica und wurde committed, während der Client `invalid_change` hörte. Clang übersetzt den Ausdruck richtig; aufgefallen ist es erst in den GCC-Jobs der CI (@kap-tests-ci). Ein kleines Programm ohne Asio zeigt, wann GCC so handelt: nur bei der verschachtelten Form mit Klassentypen als Ergebnis, nicht bei einem einfachen `?:` und nicht bei `int`. Seitdem steht kein `co_await` in einem `?:`.]
 
 === `flush` und die Reentranz
 
@@ -223,6 +225,7 @@ Umgebungsvariablen ändern Verzeichnis, Ports und Programme; `HAMMURABI_SNAPSHOT
   [Warum liefert `frame_stream::read` nach dem ersten Fehler sofort `closed`, ohne den Socket noch einmal zu lesen?],
   [Warum muss `storage_` in `host` vor `replica_` deklariert sein?],
   [Was würde passieren, wenn `tick_loop` nach einer Pause von zehn Sekunden alle verpassten Ticks nachholte?],
+  [Warum wählt `serve_client` seine Antwort mit einfachen `if` und nicht mit einem verschachtelten `?:`?],
   [Warum postet `flush` die Handler? Beschreibe, was ohne `asio::post` passieren könnte.],
   [Wann meldet der Client `unavailable`, wann `outcome_unknown`? Was darf der Aufrufer jeweils tun?],
 )

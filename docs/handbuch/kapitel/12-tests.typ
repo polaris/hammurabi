@@ -408,7 +408,7 @@ Zwei Dinge machen aus einer Eingabe einen Fund. Erstens die Sanitizer: AddressSa
 
 libFuzzer gibt es nur mit LLVM-Clang; GCC hat ihn nicht, und Apple-Clang liefert ihn nicht mit. Der Fuzzer läuft deshalb in einem eigenen CI-Job unter Linux.
 
-== Werkzeuge und CI
+== Werkzeuge und CI <kap-tests-ci>
 
 - *Sanitizer.* Mit `-DHAMMURABI_SANITIZERS=address,undefined` laufen alle Tests und der Smoke-Test unter ASan und UBSan. `UBSAN_OPTIONS=halt_on_error=1` macht aus jedem Befund einen Fehlschlag.
 - *clang-tidy* prüft beim Bauen, Warnungen gelten als Fehler. Jede Ausnahme (`NOLINT`) nennt ihren Grund.
@@ -429,7 +429,7 @@ libFuzzer gibt es nur mit LLVM-Clang; GCC hat ihn nicht, und Apple-Clang liefert
   caption: [Die CI-Jobs in `.github/workflows/ci.yml`. Jeder der ersten fünf baut mit Warnungen als Fehlern, führt alle `ctest`-Tests aus und danach den Smoke-Test.],
 ) <tab-ci>
 
-Zwei Betriebssysteme in der CI sind kein Selbstzweck. Ein Test von `frame_stream` hing nur unter Linux: Asio liest dort mit epoll, unter macOS mit kqueue, und nach dem Ende eines TCP-Stroms verhalten sich die beiden verschieden (@kap-netz).
+Zwei Betriebssysteme in der CI sind kein Selbstzweck. Ein Test von `frame_stream` hing nur unter Linux: Asio liest dort mit epoll, unter macOS mit kqueue, und nach dem Ende eines TCP-Stroms verhalten sich die beiden verschieden (@kap-netz). Zwei Compiler ebenso wenig: Ein Integrationstest der Mitglieder scheiterte nur mit GCC 14. GCC führte in `serve_client` ein `co_await` aus, dessen Zweig die Bedingung gar nicht gewählt hatte (@kap-netz-host).
 
 #fragen(
   [Warum entscheidet das simulierte Netz alle Fehler beim Senden? Was wäre anders, wenn es eine Teilung erst beim Zustellen prüfte?],

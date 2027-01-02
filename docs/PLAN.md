@@ -3494,6 +3494,19 @@ fourth host joins, catches up and votes, and one host is removed; the smoke test
   16, Appendix A (client protocol version 2), the glossary and the answers follow; so do README, ARCHITECTURE.md
   section 7 and TOUR.md.
 
+**Correction, found by the first CI run of pull request #2 (after step 11.4):** the integration test "an admin
+request with an address the host cannot parse is an invalid change" failed in both gcc-14 jobs. The configuration
+had two members instead of one, and the host warned about node 4's address `localhost:7004`. `serve_client` chose
+its answer with a nested `?:`, with `co_await async_submit(...)` in the last branch, and GCC 14 runs that
+`co_await` whenever the outer condition picks the inner `?:`, even when the inner one then picks `invalid_change`.
+The request reached the replica and was committed, while the client heard `invalid_change`. Clang and Apple Clang
+compile the expression as written. A small program without Asio shows it with g++-14 14.2 at `-O0` and `-O2`:
+only the nested form with class-type results runs the `co_await`, not a single `?:` with them, not a nested one
+with `int` results, and not the `stopped_ || !co_await write(...)` after it. Plain `if` statements now choose the
+answer. Built with GCC 14 in Ubuntu 24.04, like the CI, the test fails without the change and passes with it, and
+all 335 tests and the smoke test pass. This step had added the second condition; before it, a single `?:` chose
+between `malformed` and the replica.
+
 #### Step 11.4: Membership changes under chaos
 
 **Goal:** The simulation changes members at random, under faults, and every safety property and
@@ -3569,6 +3582,7 @@ linearizability hold. The handbook explains all of phase 11.
   two questions; chapter 12 the simulation of members, the checker's configurations, the membership chaos test
   with its three versions and the mutation table. Chapters 1, 15, 16 and the answers follow; so do README,
   ARCHITECTURE.md, Appendix A and TOUR.md.
+- The first CI run of pull request #2 found a bug of step 11.3 that only GCC shows; see the correction there.
 
 ---
 
