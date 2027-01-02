@@ -517,7 +517,7 @@ Ein Mitglied muss weiter von seiner Adresse aus der Konfiguration senden. Ein *F
   preis: [Die Prüfung der Absenderadresse schützt nur noch vor falsch eingerichteten Mitgliedern. Ein Server eines anderen Clusters, dessen Id hier kein Mitglied ist, wird als Fremder gehört, und der Kern verarbeitet seine Nachrichten wie die eines Leaders, den er noch nicht kennt. Dagegen hülfe eine Cluster-Id in jedem Umschlag (@kap-grenzen).],
 )
 
-Die Adressen eines neuen Mitglieds kann die Replica nicht prüfen; sie liest sie so wenig wie der Kern. Also prüft der Host sie, bevor die Anfrage die Replica erreicht (Zeile #zeile(host-cpp, ": !addresses_valid(*request)")):
+Die Adressen eines neuen Mitglieds kann die Replica nicht prüfen; sie liest sie so wenig wie der Kern. Also prüft der Host sie, bevor die Anfrage die Replica erreicht (Zeile #zeile(host-cpp, "} else if (!addresses_valid(*request)) {")):
 
 #auszug(host-cpp, "// An address the way the host writes it", bis: ("bool addresses_valid(const kv::client_request& req) {", "}"))
 

@@ -487,8 +487,8 @@ Anhang A des Handbuchs Byte für Byte lesen. Die ersten 17 Byte des Logs sind se
 - [Konstruktor](../src/net/host.cpp#L132-L168), [`stop`](../src/net/host.cpp#L176-L189),
   [`spawn`](../src/net/host.cpp#L195-L203).
 - Die Koroutinen: [`tick_loop`](../src/net/host.cpp#L205-L218), [`receive_loop`](../src/net/host.cpp#L220-L232),
-  [`accept_loop`](../src/net/host.cpp#L234-L249), [`serve_client`](../src/net/host.cpp#L266-L295).
-- [`async_submit`](../src/net/host.cpp#L251-L264) und [`flush`](../src/net/host.cpp#L332-L358).
+  [`accept_loop`](../src/net/host.cpp#L234-L249), [`serve_client`](../src/net/host.cpp#L266-L302).
+- [`async_submit`](../src/net/host.cpp#L251-L264) und [`flush`](../src/net/host.cpp#L339-L365).
 
 **Fragen**
 
@@ -648,7 +648,7 @@ Snapshot entsteht, und die beiden Dateien, die auch nach einem Absturz zusammenp
   [Zeilen 295–300](../src/storage/file_storage.cpp#L295-L300); dazu
   [`read_log_header`](../src/storage/file_storage.cpp#L141-L162) und der Test für den
   [Absturz zwischen den beiden Schritten](../tests/unit/file_storage_tests.cpp#L342-L378).
-- Der Server: [`log_changes`](../src/net/host.cpp#L360-L375) und der Abschnitt des Smoke-Tests, in dem
+- Der Server: [`log_changes`](../src/net/host.cpp#L367-L382) und der Abschnitt des Smoke-Tests, in dem
   [ein Follower über den Snapshot des Leaders aufholt](../scripts/smoke_test.sh#L105-L125).
 
 **Achte auf:** die Reihenfolge der Speicheraufrufe in `compact` und in `install`; sie ist verschieden, und beide
@@ -748,8 +748,8 @@ Kapitel 14 und 12.*
   [Zeilen 282–286](../src/raft/node.cpp#L282-L286).
 - Der Host: [`raft_config`](../src/net/host.cpp#L79-L89), im [Konstruktor](../src/net/host.cpp#L132-L168) die
   Prüfung der eigenen Adressen in [Zeilen 152–163](../src/net/host.cpp#L152-L163),
-  [`accept_from`](../src/net/host.cpp#L297-L311), [`follow_configuration`](../src/net/host.cpp#L321-L330) und
-  der Anfang von [`flush`](../src/net/host.cpp#L332-L358). Dazu
+  [`accept_from`](../src/net/host.cpp#L304-L318), [`follow_configuration`](../src/net/host.cpp#L328-L337) und
+  der Anfang von [`flush`](../src/net/host.cpp#L339-L365). Dazu
   [`replica::to_response`](../src/replica/replica.cpp#L297-L305), das die Client-Adresse des Leaders aus der
   Konfiguration nimmt.
 - Eine Änderung: [`change_refused` und `change_error`](../include/hammurabi/raft/node.h#L87-L95),
@@ -769,7 +769,7 @@ Kapitel 14 und 12.*
   [`to_response(change_error)`](../src/replica/replica.cpp#L315-L330). In `take_output` beantwortet
   [Zeile 208](../src/replica/replica.cpp#L208) einen committeten Konfigurationseintrag.
 - Im Host: [`addresses_valid`](../src/net/host.cpp#L105-L116), bevor die Replica die Anfrage sieht, und
-  [`accept_from` und `endpoint_of`](../src/net/host.cpp#L297-L319) mit der Tabelle der Fremden, die höchstens
+  [`accept_from` und `endpoint_of`](../src/net/host.cpp#L304-L326) mit der Tabelle der Fremden, die höchstens
   [64](../src/net/host.cpp#L49) Einträge hält.
 - Im Client [`administer`](../src/net/client.cpp#L145-L164), in der Kommandozeile die Unterbefehle `add-node`,
   `remove-node` und `members` in [`main`](../apps/cli/main.cpp#L148-L246) mit
@@ -948,14 +948,14 @@ Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
    [`client::execute`](../src/net/client.cpp#L96-L124).
 2. `execute` meldet eine Session an und schickt dann die Anfrage mit Nummer 1 über
    [`send`](../src/net/client.cpp#L166-L210) und [`try_server`](../src/net/client.cpp#L219-L248).
-3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L266-L295) den Frame, dekodiert die Anfrage und wartet
+3. Auf Knoten 1 liest [`serve_client`](../src/net/host.cpp#L266-L302) den Frame, dekodiert die Anfrage und wartet
    in [`async_submit`](../src/net/host.cpp#L251-L264).
 4. [`replica::submit`](../src/replica/replica.cpp#L95-L121) kodiert den Befehl und ruft
    [`node::propose`](../src/raft/node.cpp#L511-L523).
 5. `propose` hängt den Eintrag über [`append_to_log`](../src/raft/node.cpp#L323-L330) an; das landet in
    [`file_storage::append`](../src/storage/file_storage.cpp#L308-L319) mit einem `fsync`.
 6. [`send_append_entries`](../src/raft/node.cpp#L586-L614) erzeugt die Nachrichten; nach
-   [`flush`](../src/net/host.cpp#L332-L358) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
+   [`flush`](../src/net/host.cpp#L339-L365) schickt [`udp_transport::send`](../src/net/udp_transport.cpp#L47-L55)
    sie ab.
 7. Auf Knoten 2 nimmt [`receive_loop`](../src/net/host.cpp#L220-L232) das Datagramm an;
    [`handle(append_entries)`](../src/raft/node.cpp#L196-L242) speichert den Eintrag und antwortet.
@@ -963,7 +963,7 @@ Der Weg von `hammurabi-cli put city Ur` bei drei Servern, Knoten 1 als Leader:
    [`maybe_advance_commit`](../src/raft/node.cpp#L444-L465) erkennt die Mehrheit.
 9. [`replica::take_output`](../src/replica/replica.cpp#L171-L269) wendet den Eintrag mit
    [`state_machine::apply`](../src/kv/state_machine.cpp#L90-L135) an und findet den wartenden Client in `pending_`.
-10. [`flush`](../src/net/host.cpp#L332-L358) postet den Handler, `serve_client` schreibt die Antwort, und
+10. [`flush`](../src/net/host.cpp#L339-L365) postet den Handler, `serve_client` schreibt die Antwort, und
     [`report`](../apps/cli/main.cpp#L68-L93) druckt „ok“.
 
 **Zum Schluss:** Erkläre jemandem in fünf Minuten, ohne Notizen,
