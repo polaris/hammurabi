@@ -498,6 +498,8 @@ Anhang A des Handbuchs Byte für Byte lesen. Die ersten 17 Byte des Logs sind se
 3. Was passiert, wenn `submit` in `async_submit` wegen eines Plattenfehlers wirft?
 4. Warum liefert `frame_stream::read` nach dem ersten Fehler sofort `closed`, ohne den Socket noch einmal zu lesen?
    Und warum fiel das Problem, das diese Regel löst, nur unter Linux auf?
+5. Warum wählt `serve_client` seine Antwort mit einfachen `if` und nicht mit einem verschachtelten `?:`? Und warum
+   fiel das nur mit GCC auf?
 
 <details><summary>Antworten</summary>
 
@@ -515,6 +517,11 @@ Anhang A des Handbuchs Byte für Byte lesen. Die ersten 17 Byte des Logs sind se
    Gegenseite aufgelegt, kommt keine mehr. Unter macOS (kqueue) versucht Asio das Lesen sofort und bekommt wieder
    das Ende des Stroms. Ein Test, der nach einem abgeschnittenen Frame zweimal liest, hing deshalb nur in der CI
    unter Linux. `serve_client` und der Client lesen nach einem Fehler nie weiter; im Betrieb hing also nichts.
+5. Im verschachtelten `?:` stand `co_await async_submit(…)` im letzten Zweig. GCC 14 führt dieses `co_await` aus,
+   sobald die äußere Bedingung den inneren Ausdruck wählt, auch wenn der dann `invalid_change` wählt. So erreichte
+   ein Mitglied mit Adressen, die der Host nicht lesen kann, doch die Replica und wurde committed, während der
+   Client `invalid_change` hörte. Clang übersetzt den Ausdruck richtig, deshalb scheiterte der Integrationstest
+   nur in den GCC-Jobs der CI (Pull Request #2). Einfache `if` behandeln beide Compiler gleich.
 
 </details>
 

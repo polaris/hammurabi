@@ -256,7 +256,9 @@ work per message; the disk is the limit. The coroutines are:
 All of them are spawned with a completion handler that rethrows exceptions, so a disk error leaves
 `io_context::run()` and stops the server. Socket errors, in contrast, are values (`std::expected`, `bool`), so a
 client hanging up can never be mistaken for a disk error. While a coroutine is suspended, other code runs and may
-change state; the code re-checks what it needs after every `co_await`.
+change state; the code re-checks what it needs after every `co_await`. No `co_await` stands inside a `?:`: GCC 14
+ran one in the last branch of a nested conditional operator in `serve_client` although the condition had picked
+another branch (found by the CI of pull request #2).
 
 ## 10. How the tests are organized
 
